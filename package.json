@@ -1,0 +1,24 @@
+{
+  "name": "weslack",
+  "private": true,
+  "version": "0.1.0",
+  "description": "WeSlack — 桌面微信旁路式只读认知副驾驶（Tauri 2.0 + Rust SQLite Hybrid RAG）",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview:sidecar": "node scripts/preview-server.mjs",
+    "test": "tsc --noEmit && node --test tests/frontend-rpc.test.mjs"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7"
+  }
+}

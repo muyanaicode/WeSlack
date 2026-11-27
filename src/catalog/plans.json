@@ -1,0 +1,91 @@
+{
+  "catalog_version": "2026.11",
+  "brand": "沐言 AI",
+  "repo_url": "https://github.com/muyanaicode/WeSlack",
+  "waitlist": {
+    "endpoint": "",
+    "github_issue_url": "https://github.com/muyanaicode/WeSlack/issues/new",
+    "issue_label": "cloud-managed"
+  },
+  "compliance_pledge": "无论使用开源自托管还是 WeSlack Cloud 托管版，微信原始数据库与未授权会话均 100% 驻留本机，绝不上传中心化服务器；云端仅处理脱敏后的摘要推理与端到端加密（AES-256-GCM）结构化待办卡片。",
+  "scenarios": [
+    { "value": "foreign_trade", "label": "外贸业务跟单与询盘追踪" },
+    { "value": "executive_search", "label": "猎头人才寻访与面试推进" },
+    { "value": "mcn_agency", "label": "MCN 媒介与商务合作排期" },
+    { "value": "consulting_opc", "label": "独立咨询顾问与一人公司（OPC）" },
+    { "value": "team_enterprise", "label": "多人销售团队或企业私有化网关" }
+  ],
+  "plans": [
+    {
+      "id": "community",
+      "name": "Community 开源自托管版",
+      "badge": "MIT 开源",
+      "price_label": "¥0",
+      "billing_unit": "永久免费",
+      "annual_note": "本地自托管核心能力完整不阉割",
+      "quota_note": "自备 OpenAI 或 DeepSeek 兼容 API Key，按实际消耗直付模型商",
+      "target_audience": "适合开发者、Claude / Cursor / DSH 等 MCP 用户与本地自托管极客",
+      "highlights": [
+        "完整 Tauri 2.0 桌面贴边检视器与本地只读白名单接入",
+        "单文件 SQLite WAL + 结巴中文分词 FTS5 + 向量 RRF 毫秒级混合检索",
+        "内置 5 个标准只读 MCP 工具供桌面智能体按需查询",
+        "基础飞书多维表格与 Notion 单向 Webhook 推送"
+      ],
+      "cta_label": "正在运行开源核心",
+      "cta_mode": "active_oss"
+    },
+    {
+      "id": "cloud_pro",
+      "name": "Cloud Pro 个人托管版",
+      "badge": "免配置推荐",
+      "price_label": "¥49",
+      "billing_unit": "每月",
+      "annual_note": "年付折合 ¥39 / 月，开通即享 14 天托管体验额度",
+      "quota_note": "含每月 3,000 次群聊话题折叠与 50,000 条高维语义向量托管配额",
+      "target_audience": "适合外贸业务员、独立猎头、MCN 媒介与一人公司主理人",
+      "highlights": [
+        "开箱即用职场专调中文聚类与行动项抽取网关，免配 API Key（出站本地脱敏，零服务端留存）",
+        "端到端加密（AES-256-GCM）跨设备同步结构化待办卡片与手机端每日晨报",
+        "飞书多维表格与 Notion 官方 OAuth 一键授权及完成态双向回写，免手配 Webhook",
+        "内置外贸询盘（FOB 船期）、猎头寻访（薪资到岗期）、咨询交付三大行业提取模板"
+      ],
+      "cta_label": "预约 Cloud Pro 托管席位",
+      "cta_mode": "waitlist"
+    },
+    {
+      "id": "cloud_team",
+      "name": "Cloud Team 团队协同版",
+      "badge": "业务组协同",
+      "price_label": "¥129",
+      "billing_unit": "每席每月",
+      "annual_note": "3 席起订，年付折合 ¥99 / 席 / 月",
+      "quota_note": "团队共享双倍算力配额池与商机进展共享看板",
+      "target_audience": "适合 3–50 人外贸销售组、精品猎头团队与咨询项目组",
+      "highlights": [
+        "包含 Cloud Pro 全部能力，成员私聊与原始微信库仍 100% 留存各自电脑",
+        "逐卡片显式点选同步至团队共享商机与候选人看板，主管透明跟进交期而不触碰员工私聊",
+        "团队统一飞书多维表格及 CRM 字段映射模板、共享额度账本与角色权限审计",
+        "无缝衔接企业级商机跟进智能体工作台"
+      ],
+      "cta_label": "预约团队协同版演示",
+      "cta_mode": "waitlist"
+    },
+    {
+      "id": "enterprise",
+      "name": "Enterprise 私有网关与定制",
+      "badge": "企业合规",
+      "price_label": "按需定制",
+      "billing_unit": "专属方案",
+      "annual_note": "支持年度采购合同、增值税专用发票与专属 SLA",
+      "quota_note": "独享 VPC 模型推理网关与自定义业务系统连接器",
+      "target_audience": "适合中大型出海企业、律所财税咨询机构与高敏合规组织",
+      "highlights": [
+        "企业专属 VPC 模型网关接入与强制屏幕视觉 OCR 零落盘合规策略锁",
+        "提供 Skill、MCP、A2A 与 CLI 四大标准受控入口，共用租户鉴权、计费与安全审计",
+        "定制打通自建外贸 ERP、用友金蝶或专属客情管理中台"
+      ],
+      "cta_label": "联系架构师定制方案",
+      "cta_mode": "waitlist"
+    }
+  ]
+}

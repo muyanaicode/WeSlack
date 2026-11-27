@@ -1,0 +1,44 @@
+{
+  "factory": "software",
+  "task_id": "weslack-mvp-20261127",
+  "title": "WeSlack 微信旁路式 AI 副驾驶 MVP 端到端组装",
+  "allowed_paths": [
+    ".gitignore",
+    ".env.example",
+    ".github/**",
+    "LICENSE",
+    "README.md",
+    "AGENTS.md",
+    "Cargo.toml",
+    "Cargo.lock",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "vite.config.ts",
+    "index.html",
+    ".design-workflow/**",
+    "design/**",
+    "docs/**",
+    "factory/**",
+    "crates/**",
+    "src/**",
+    "src-tauri/**",
+    "scripts/**",
+    "tests/**"
+  ],
+  "protected_paths": [
+    ".env",
+    ".env.local",
+    ".env.production"
+  ],
+  "knownFailureModes": [
+    "FM-005: 字标/导航/标题跨视图不一致 -> 全站严格引用 design/tokens.css 4 档字号与统一标题行高",
+    "FM-006: auto-fit minmax 在窄侧边栏塌成多列导致数字错位 -> 侧边栏主列采用单轴显式栅格与 tabular-nums",
+    "FM-007: 属性选择器权重高于媒体查询导致窄屏横向溢出 -> 使用一致类选择器并在 375/768/1280/1440 实测 scrollWidth <= clientWidth",
+    "FM-008: 固定宽度容器装不下长英文单词或 URL -> flex/grid 子项统一设置 min-inline-size: 0 与 overflow-wrap: anywhere",
+    "FM-009: 窄视口顶栏长按钮换行错位 -> 顶栏采用紧凑动作按钮与 flex-wrap: wrap + align-items: safe center",
+    "FM-010: auto-fit 缺 min(100%, ...) 下限 -> 所有自适应轨道强制 minmax(min(100%, ...), 1fr)",
+    "FM-015/FM-025: 内部流程话术或状态词泄漏到用户可见界面 -> 运行 gate.py status-words 全量扫描 src/ 与 docs/help/",
+    "FM-028: HANDOFF 重复标题 -> 运行 gate.py dup-headers docs/HANDOFF.md"
+  ]
+}

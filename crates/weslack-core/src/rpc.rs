@@ -1,0 +1,403 @@
+use crate::cognitive::analyze_session_messages;
+use crate::connectors::{
+    build_cluster_webhook_payload, build_feishu_todo_payload, build_notion_todo_payload,
+    deliver_webhook_json,
+};
+use crate::degrade::VisualOcrDeduplicator;
+use crate::demo_seed::seed_demo_workspace;
+use crate::error::{Result, WeSlackError};
+use crate::models::{AppSettings, RawChatMessage};
+use crate::storage::HybridStore;
+use crate::vault_adapter::WechatVaultAdapter;
+use crate::window_tracker::probe_desktop_wechat_snap;
+use serde_json::{json, Value};
+use std::path::Path;
+
+/// 桌面 Tauri IPC 与本地验证预览服务共用的确定性 RPC 分发器。
+pub fn dispatch_rpc(db_path: &Path, method: &str, params: &Value) -> Value {
+    match execute_rpc(db_path, method, params) {
+        Ok(data) => json!({ "ok": true, "data": data }),
+        Err(err) => json!({
+            "ok": false,
+            "error": err.to_self_healing()
+        }),
+    }
+}
+
+fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
+    let mut store = HybridStore::open(db_path)?;
+
+    match method {
+        "bootstrap" => {
+            let mut sessions = store.list_sessions()?;
+            let auto_seed = params.get("auto_seed").and_then(|v| v.as_bool()).unwrap_or(true);
+            if sessions.is_empty() && auto_seed {
+                seed_demo_workspace(&mut store)?;
+                sessions = store.list_sessions()?;
+            }
+            let settings = store.load_settings()?;
+            let active_sid = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    sessions
+                        .iter()
+                        .find(|s| s.whitelisted && !s.blacklisted)
+                        .map(|s| s.session_id.clone())
+                });
+
+            let (clusters, messages) = match active_sid.as_deref() {
+                Some(sid) => {
+                    let cls = store.list_clusters(sid).unwrap_or_default();
+                    let msgs = store.get_session_messages(sid, 100).unwrap_or_default();
+                    (cls, msgs)
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            let todos = store.list_todos(active_sid.as_deref())?;
+            let snap = probe_desktop_wechat_snap(390);
+            let vault = build_vault_adapter(&settings);
+            let vault_status = vault.status();
+            Ok(json!({
+                "sessions": sessions,
+                "active_session_id": active_sid,
+                "clusters": clusters,
+                "messages": messages,
+                "todos": todos,
+                "settings": settings,
+                "snap": snap,
+                "vault_status": vault_status,
+                "total_indexed": store.total_whitelisted_messages()?
+            }))
+        }
+        "seed_demo" => {
+            let count = seed_demo_workspace(&mut store)?;
+            Ok(json!({ "inserted": count }))
+        }
+        "select_session" => {
+            let sid = req_str(params, "session_id")?;
+            let clusters = store.list_clusters(&sid)?;
+            let messages = store.get_session_messages(&sid, 100)?;
+            let todos = store.list_todos(Some(&sid))?;
+            Ok(json!({
+                "session_id": sid,
+                "clusters": clusters,
+                "messages": messages,
+                "todos": todos
+            }))
+        }
+        "refresh_clusters" => {
+            let sid = req_str(params, "session_id")?;
+            let messages = store.get_session_messages(&sid, 200)?;
+            let settings = store.load_settings()?;
+            let out = analyze_session_messages(&sid, &messages, &settings)?;
+            store.save_clusters(&sid, &out.clusters)?;
+            for todo in &out.todos {
+                store.upsert_todo(todo)?;
+            }
+            let todos = store.list_todos(Some(&sid))?;
+            Ok(json!({
+                "clusters": out.clusters,
+                "todos": todos,
+                "fallback_notice": out.fallback_notice
+            }))
+        }
+        "set_session_whitelist" => {
+            let sid = req_str(params, "session_id")?;
+            let whitelisted = params
+                .get("whitelisted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            store.set_session_whitelist(&sid, whitelisted)?;
+            if whitelisted {
+                let msgs = store.get_session_messages(&sid, 200)?;
+                if !msgs.is_empty() {
+                    let settings = store.load_settings()?;
+                    let out = analyze_session_messages(&sid, &msgs, &settings)?;
+                    store.save_clusters(&sid, &out.clusters)?;
+                }
+            }
+            Ok(json!({ "sessions": store.list_sessions()? }))
+        }
+        "hybrid_search" => {
+            let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let top_k = params.get("top_k").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
+            let res = store.hybrid_search(query, sid, top_k)?;
+            Ok(serde_json::to_value(res).unwrap_or_default())
+        }
+        "update_todo" => {
+            let todo_id = req_str(params, "todo_id")?;
+            let completed = params.get("completed").and_then(|v| v.as_bool());
+            let title = params.get("title").and_then(|v| v.as_str());
+            let updated = store.update_todo_state(&todo_id, completed, title)?;
+            Ok(serde_json::to_value(updated).unwrap_or_default())
+        }
+        "delete_todo" => {
+            let todo_id = req_str(params, "todo_id")?;
+            store.delete_todo(&todo_id)?;
+            Ok(json!({ "deleted": todo_id }))
+        }
+        "push_todo_external" => {
+            let todo_id = req_str(params, "todo_id")?;
+            let target = req_str(params, "target")?;
+            let dry_run = params.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+            let todo = store.get_todo(&todo_id)?;
+            let settings = store.load_settings()?;
+
+            let (url, payload, label) = match target.as_str() {
+                "feishu" => (
+                    settings.feishu_webhook_url.clone(),
+                    build_feishu_todo_payload(&todo),
+                    "飞书多维表格",
+                ),
+                "notion" => (
+                    settings.notion_webhook_url.clone(),
+                    build_notion_todo_payload(&todo),
+                    "Notion 数据库",
+                ),
+                other => {
+                    return Err(WeSlackError::InvalidInput(format!(
+                        "不支持的目标连接器: {}",
+                        other
+                    )))
+                }
+            };
+
+            if dry_run {
+                let updated = store.mark_todo_pushed(&todo_id, label)?;
+                return Ok(json!({
+                    "receipt": {
+                        "target": label,
+                        "status_code": 200,
+                        "delivered_at": chrono::Utc::now().to_rfc3339(),
+                        "mapped_payload": payload,
+                        "mode": "template_preview"
+                    },
+                    "todo": updated
+                }));
+            }
+
+            let receipt = deliver_webhook_json(label, &url, payload)?;
+            let updated = store.mark_todo_pushed(&todo_id, label)?;
+            Ok(json!({ "receipt": receipt, "todo": updated }))
+        }
+        "push_cluster_external" => {
+            let sid = req_str(params, "session_id")?;
+            let cluster_id = req_str(params, "cluster_id")?;
+            let target = req_str(params, "target")?;
+            let dry_run = params.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+            let cards = store.list_clusters(&sid)?;
+            let card = cards
+                .into_iter()
+                .find(|c| c.cluster_id == cluster_id)
+                .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到聚类卡片 {}", cluster_id)))?;
+            let settings = store.load_settings()?;
+            let url = if target == "notion" {
+                settings.notion_webhook_url
+            } else {
+                settings.feishu_webhook_url
+            };
+            let label = if target == "notion" {
+                "Notion 数据库"
+            } else {
+                "飞书多维表格"
+            };
+            let payload = build_cluster_webhook_payload(label, &card);
+            if dry_run {
+                return Ok(json!({
+                    "receipt": {
+                        "target": label,
+                        "status_code": 200,
+                        "delivered_at": chrono::Utc::now().to_rfc3339(),
+                        "mapped_payload": payload,
+                        "mode": "template_preview"
+                    }
+                }));
+            }
+            let receipt = deliver_webhook_json(label, &url, payload)?;
+            Ok(json!({ "receipt": receipt }))
+        }
+        "save_settings" => {
+            let next: AppSettings = serde_json::from_value(
+                params
+                    .get("settings")
+                    .cloned()
+                    .ok_or_else(|| WeSlackError::InvalidInput("缺少 settings 对象".into()))?,
+            )
+            .map_err(|e| WeSlackError::InvalidInput(format!("设置字段格式错误: {}", e)))?;
+            store.save_settings(&next)?;
+            Ok(json!({ "settings": store.load_settings()? }))
+        }
+        "rebuild_vectors" => {
+            let new_dim = params
+                .get("embedding_dim")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(64) as usize;
+            let rebuilt = store.rebuild_vector_index(new_dim)?;
+            Ok(json!({
+                "rebuilt_count": rebuilt,
+                "embedding_dim": store.locked_embedding_dim()?,
+                "settings": store.load_settings()?
+            }))
+        }
+        "ingest_ocr_batch" => {
+            let sid = req_str(params, "session_id")?;
+            let title = params
+                .get("session_title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("视觉捕获会话");
+            let lines = params
+                .get("lines")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| WeSlackError::InvalidInput("缺少 OCR 文本数组 lines".into()))?;
+
+            let mut dedup = VisualOcrDeduplicator::new(32, 0.85);
+            let mut accepted = 0usize;
+            let now_ts = chrono::Utc::now().timestamp();
+            for (idx, line_val) in lines.iter().enumerate() {
+                if let Some(line) = line_val.as_str() {
+                    if dedup.should_accept(&sid, line) {
+                        let (sender, body) = line
+                            .split_once(':')
+                            .or_else(|| line.split_once('：'))
+                            .map(|(s, b)| (s.trim(), b.trim()))
+                            .unwrap_or(("视觉捕获成员", line.trim()));
+                        let raw = RawChatMessage {
+                            message_id: format!("ocr-{}-{}-{}", sid, now_ts, idx),
+                            session_id: sid.clone(),
+                            session_title: title.to_string(),
+                            sender_id: format!("ocr-{}", sender),
+                            sender_name: sender.to_string(),
+                            timestamp: now_ts + idx as i64,
+                            msg_type: "text".into(),
+                            content: body.to_string(),
+                            quoted_sender: None,
+                            quoted_preview: None,
+                            transcript: None,
+                            source_channel: "visual_ocr".into(),
+                        };
+                        if store.ingest_raw_message(&raw, None)?.is_some() {
+                            accepted += 1;
+                        }
+                    }
+                }
+            }
+            let msgs = store.get_session_messages(&sid, 200)?;
+            let settings = store.load_settings()?;
+            let out = analyze_session_messages(&sid, &msgs, &settings)?;
+            store.save_clusters(&sid, &out.clusters)?;
+            for todo in &out.todos {
+                store.upsert_todo(todo)?;
+            }
+            Ok(json!({
+                "accepted": accepted,
+                "clusters": out.clusters,
+                "todos": store.list_todos(Some(&sid))?,
+                "messages": msgs
+            }))
+        }
+        "probe_snap" => {
+            let width = params.get("width").and_then(|v| v.as_i64()).unwrap_or(390) as i32;
+            Ok(serde_json::to_value(probe_desktop_wechat_snap(width)).unwrap_or_default())
+        }
+        "vault_status" => {
+            let settings = store.load_settings()?;
+            let vault = build_vault_adapter(&settings);
+            Ok(serde_json::to_value(vault.status()).unwrap_or_default())
+        }
+        "sync_vault_sessions" => {
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+            let settings = store.load_settings()?;
+            let vault = build_vault_adapter(&settings);
+            let discovered = vault.fetch_recent_sessions(limit)?;
+            let existing = store.list_sessions()?;
+            let mut imported = 0usize;
+            for item in &discovered {
+                let prev = existing.iter().find(|s| s.session_id == item.session_id);
+                let keep_wl = prev.map(|s| s.whitelisted).unwrap_or(false);
+                let keep_bl = prev.map(|s| s.blacklisted).unwrap_or(false);
+                store.upsert_session(
+                    &item.session_id,
+                    &item.title,
+                    item.is_group,
+                    if item.is_group { 10 } else { 2 },
+                    keep_wl,
+                    keep_bl,
+                )?;
+                imported += 1;
+            }
+            Ok(json!({
+                "imported": imported,
+                "sessions": store.list_sessions()?,
+                "vault_status": vault.status()
+            }))
+        }
+        "sync_vault_history" => {
+            let sid = req_str(params, "session_id")?;
+            store.ensure_session_whitelisted(&sid)?;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(120) as usize;
+            let start_time = params.get("start_time").and_then(|v| v.as_str());
+            let refresh = params.get("refresh_incremental").and_then(|v| v.as_bool()).unwrap_or(false);
+            let settings = store.load_settings()?;
+            let vault = build_vault_adapter(&settings);
+            if refresh {
+                vault.refresh_incremental()?;
+            }
+            let raw_msgs = vault.fetch_chat_history(&sid, start_time, limit)?;
+            let mut inserted = 0usize;
+            for raw in &raw_msgs {
+                // 若 vault 解析出的 canonical username 与传入 query 不同，确保会话记录一致
+                if raw.session_id != sid {
+                    store.upsert_session(&raw.session_id, &raw.session_title, true, 10, true, false)?;
+                }
+                if store.ingest_raw_message(raw, None)?.is_some() {
+                    inserted += 1;
+                }
+            }
+            let target_sid = raw_msgs
+                .first()
+                .map(|m| m.session_id.clone())
+                .unwrap_or(sid);
+            let messages = store.get_session_messages(&target_sid, 200)?;
+            let out = analyze_session_messages(&target_sid, &messages, &settings)?;
+            store.save_clusters(&target_sid, &out.clusters)?;
+            for todo in &out.todos {
+                store.upsert_todo(todo)?;
+            }
+            Ok(json!({
+                "session_id": target_sid,
+                "fetched": raw_msgs.len(),
+                "inserted": inserted,
+                "clusters": out.clusters,
+                "messages": messages,
+                "todos": store.list_todos(Some(&target_sid))?,
+                "total_indexed": store.total_whitelisted_messages()?
+            }))
+        }
+        other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),
+    }
+}
+
+fn build_vault_adapter(settings: &AppSettings) -> WechatVaultAdapter {
+    WechatVaultAdapter::new(
+        Some(settings.vault_cli_path.as_str()),
+        None,
+        Some(settings.windows_snapshot_dir.as_str()).filter(|s| !s.trim().is_empty()),
+    )
+}
+
+fn req_str(params: &Value, key: &str) -> Result<String> {
+    params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| WeSlackError::InvalidInput(format!("缺少必填参数 `{}`", key)))
+}

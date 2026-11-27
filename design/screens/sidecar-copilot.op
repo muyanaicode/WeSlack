@@ -1,0 +1,72 @@
+{
+  "version": "0.8.5",
+  "name": "WeSlack Sidecar Copilot",
+  "pages": [
+    {
+      "id": "page-sidecar-main",
+      "name": "Sidecar Copilot Flows",
+      "children": [
+        {
+          "id": "frame-390-success",
+          "type": "frame",
+          "name": "Sidecar 390 · Success（话题聚类与待办正常态）",
+          "x": 0,
+          "y": 0,
+          "width": 390,
+          "height": 844,
+          "children": []
+        },
+        {
+          "id": "frame-390-empty",
+          "type": "frame",
+          "name": "Sidecar 390 · Empty（未选白名单会话空态）",
+          "x": 440,
+          "y": 0,
+          "width": 390,
+          "height": 844,
+          "children": []
+        },
+        {
+          "id": "frame-390-loading",
+          "type": "frame",
+          "name": "Sidecar 390 · Loading（混合索引与聚类加载态）",
+          "x": 880,
+          "y": 0,
+          "width": 390,
+          "height": 844,
+          "children": []
+        },
+        {
+          "id": "frame-390-error",
+          "type": "frame",
+          "name": "Sidecar 390 · Error（结构化错误码与自愈引导态）",
+          "x": 1320,
+          "y": 0,
+          "width": 390,
+          "height": 844,
+          "children": []
+        },
+        {
+          "id": "frame-1024-success",
+          "type": "frame",
+          "name": "Sidecar Expanded 1024 · Success（双栏聚类与上下文对照）",
+          "x": 0,
+          "y": 920,
+          "width": 1024,
+          "height": 768,
+          "children": []
+        },
+        {
+          "id": "frame-1440-success",
+          "type": "frame",
+          "name": "Desktop Companion 1440 · Success（贴靠桌面窗口全景检视）",
+          "x": 0,
+          "y": 1760,
+          "width": 1440,
+          "height": 900,
+          "children": []
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+done
+root="$(cd -P "$(dirname "$src")/.." && pwd)"
+# 调用 OpenPencil CLI，自动避开 PATH 上同名的 1Password op。
+exec "${DESIGN_PYTHON:-python3}" "$root/lib/design_cli.py" op "$@"

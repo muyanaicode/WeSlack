@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "product": "{{PRODUCT}}",
+  "stage": "bootstrap",
+  "direction": {
+    "options": [],
+    "chosen": null,
+    "decided_by": null,
+    "decided_at": null
+  },
+  "flows": [],
+  "contract_overrides": {},
+  "code": {
+    "paths": []
+  },
+  "sources": []
+}

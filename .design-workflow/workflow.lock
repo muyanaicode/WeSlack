@@ -1,0 +1,8 @@
+{
+  "workflow": "design-workflow",
+  "workflow_version": "0.1.2",
+  "source": "vendored:design-workflow",
+  "source_commit": "aeed266bf4262606ae34269117471c915964f165",
+  "openpencil": "0.8.5",
+  "vendored_at": "2026-11-27T01:45:17+00:00"
+}

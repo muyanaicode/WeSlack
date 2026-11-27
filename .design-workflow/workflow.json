@@ -1,0 +1,85 @@
+{
+  "name": "design-workflow",
+  "version": "0.1.2",
+  "openpencil": {
+    "version": "0.8.5",
+    "role": "高保真 UI 真源（.op）、headless 导出与 codegen；Mac 桌面 + Linux CLI"
+  },
+  "opendesign": {
+    "role": "仅 Mac 本地 Studio：方向发散与可测原型；产物必须提交进仓库，云端不依赖"
+  },
+  "stages": [
+    "bootstrap",
+    "direction",
+    "system",
+    "hifi",
+    "validate",
+    "handoff",
+    "build"
+  ],
+  "gates": {
+    "bootstrap": [],
+    "direction": [
+      "direction_chosen"
+    ],
+    "system": [
+      "tokens_complete",
+      "design_md_complete"
+    ],
+    "hifi": [
+      "flows_defined",
+      "breakpoints_covered",
+      "states_covered"
+    ],
+    "validate": [
+      "prototype_present",
+      "usability_recorded"
+    ],
+    "handoff": [
+      "exports_fresh",
+      "handoff_complete"
+    ],
+    "build": [
+      "no_raw_hex"
+    ]
+  },
+  "contract": {
+    "required_files": [
+      "design/README.md",
+      "design/DESIGN.md",
+      "design/tokens.css",
+      "design/manifest.json",
+      "design/handoff.json"
+    ],
+    "token_groups": [
+      "color",
+      "font",
+      "space",
+      "radius"
+    ],
+    "design_md_sections": [
+      "设计原则",
+      "色彩",
+      "字体",
+      "间距",
+      "组件",
+      "状态",
+      "可访问性"
+    ],
+    "breakpoints": [
+      1440,
+      1024,
+      390
+    ],
+    "states": [
+      "empty",
+      "loading",
+      "error",
+      "success"
+    ],
+    "usability_min_participants": 5,
+    "overridable_keys": [
+      "usability_min_participants"
+    ]
+  }
+}

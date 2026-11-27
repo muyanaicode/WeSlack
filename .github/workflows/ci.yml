@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    name: Rust Core + Web UI + Design Contract
+    runs-on: macos-latest # guard: allow public-hosted (free GitHub-hosted runner on public MIT repo)
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Design workflow strict gate
+        run: ./.design-workflow/bin/design doctor --strict
+
+      - name: Build frontend assets (required before Tauri generate_context & preview test)
+        run: npm run build
+
+      - name: Rust workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build weslack-cli binary for RPC integration test
+        run: cargo build -p weslack-cli
+
+      - name: Frontend TypeScript & RPC e2e integration test
+        run: npm test
+
+      - name: Tauri 2.0 desktop host compile check
+        run: cargo check --manifest-path src-tauri/Cargo.toml

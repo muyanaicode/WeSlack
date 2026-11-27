@@ -1,0 +1,13 @@
+{
+  "key": "weslack",
+  "name": "WeSlack 微信旁路式 AI 副驾驶（独立单兵桌面产品）",
+  "adapter": "agy",
+  "repo_url": "https://github.com/muyanaicode/WeSlack.git",
+  "repo_path_container": "/workspace/WeSlack",
+  "deploy_key_env": "WESLACK_DEPLOY_KEY",
+  "container_prefix": "weslack-",
+  "web_surface": false,
+  "self_service_required": true,
+  "feedlog_org": "weslack",
+  "human_gate": "WESLACK_RELEASE_APPROVAL_ID"
+}

@@ -1,0 +1,811 @@
+{
+  "spaceId": 22,
+  "viewports": {
+    "1440x900": {
+      "screenshot": "docs/evidence/screenshots/success-1440.png",
+      "probe": {
+        "viewport": 1440,
+        "scrollWidth": 1440,
+        "bodyScrollWidth": 1440,
+        "pageOverflow": false,
+        "overflowing": [],
+        "fontFamilies": [
+          "PingFang SC",
+          "SF Mono"
+        ],
+        "fontSizes": [
+          "12px",
+          "13px",
+          "15px",
+          "18px"
+        ],
+        "radiiGe16Count": 0,
+        "totalRadiiSamples": 22,
+        "distinctRadii": [
+          4,
+          8,
+          14
+        ],
+        "elevationCount": 0,
+        "maxShadowLayers": 0,
+        "gradientCount": 0,
+        "svgStrokes": [
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          }
+        ],
+        "selects": [
+          {
+            "id": "session-select",
+            "appearance": "none",
+            "svgCount": 1,
+            "hasTextArrow": false
+          }
+        ],
+        "buzzHits": [],
+        "emojiHits": [],
+        "auditErrors": []
+      }
+    },
+    "1280x840": {
+      "screenshot": "docs/evidence/screenshots/success-1280.png",
+      "probe": {
+        "viewport": 1280,
+        "scrollWidth": 1280,
+        "bodyScrollWidth": 1280,
+        "pageOverflow": false,
+        "overflowing": [],
+        "fontFamilies": [
+          "PingFang SC",
+          "SF Mono"
+        ],
+        "fontSizes": [
+          "12px",
+          "13px",
+          "15px",
+          "18px"
+        ],
+        "radiiGe16Count": 0,
+        "totalRadiiSamples": 22,
+        "distinctRadii": [
+          4,
+          8,
+          14
+        ],
+        "elevationCount": 0,
+        "maxShadowLayers": 0,
+        "gradientCount": 0,
+        "svgStrokes": [
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          }
+        ],
+        "selects": [
+          {
+            "id": "session-select",
+            "appearance": "none",
+            "svgCount": 1,
+            "hasTextArrow": false
+          }
+        ],
+        "buzzHits": [],
+        "emojiHits": [],
+        "auditErrors": []
+      }
+    },
+    "768x900": {
+      "screenshot": "docs/evidence/screenshots/success-768.png",
+      "probe": {
+        "viewport": 768,
+        "scrollWidth": 768,
+        "bodyScrollWidth": 768,
+        "pageOverflow": false,
+        "overflowing": [],
+        "fontFamilies": [
+          "PingFang SC",
+          "SF Mono"
+        ],
+        "fontSizes": [
+          "12px",
+          "13px",
+          "15px",
+          "18px"
+        ],
+        "radiiGe16Count": 0,
+        "totalRadiiSamples": 22,
+        "distinctRadii": [
+          4,
+          8,
+          14
+        ],
+        "elevationCount": 0,
+        "maxShadowLayers": 0,
+        "gradientCount": 0,
+        "svgStrokes": [
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          }
+        ],
+        "selects": [
+          {
+            "id": "session-select",
+            "appearance": "none",
+            "svgCount": 1,
+            "hasTextArrow": false
+          }
+        ],
+        "buzzHits": [],
+        "emojiHits": [],
+        "auditErrors": []
+      }
+    },
+    "375x812": {
+      "screenshot": "docs/evidence/screenshots/success-375.png",
+      "probe": {
+        "viewport": 375,
+        "scrollWidth": 375,
+        "bodyScrollWidth": 375,
+        "pageOverflow": false,
+        "overflowing": [],
+        "fontFamilies": [
+          "PingFang SC",
+          "SF Mono"
+        ],
+        "fontSizes": [
+          "12px",
+          "13px",
+          "15px",
+          "18px"
+        ],
+        "radiiGe16Count": 0,
+        "totalRadiiSamples": 22,
+        "distinctRadii": [
+          4,
+          8,
+          14
+        ],
+        "elevationCount": 0,
+        "maxShadowLayers": 0,
+        "gradientCount": 0,
+        "svgStrokes": [
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          },
+          {
+            "w": 16,
+            "h": 16,
+            "strokeWidth": "1.5px"
+          }
+        ],
+        "selects": [
+          {
+            "id": "session-select",
+            "appearance": "none",
+            "svgCount": 1,
+            "hasTextArrow": false
+          }
+        ],
+        "buzzHits": [],
+        "emojiHits": [],
+        "auditErrors": []
+      }
+    }
+  },
+  "states": {
+    "context_expanded_1280": {
+      "viewport": 1280,
+      "scrollWidth": 1280,
+      "bodyScrollWidth": 1280,
+      "pageOverflow": false,
+      "overflowing": [],
+      "fontFamilies": [
+        "PingFang SC",
+        "SF Mono"
+      ],
+      "fontSizes": [
+        "12px",
+        "13px",
+        "15px",
+        "18px"
+      ],
+      "radiiGe16Count": 0,
+      "totalRadiiSamples": 25,
+      "distinctRadii": [
+        4,
+        8,
+        14
+      ],
+      "elevationCount": 0,
+      "maxShadowLayers": 0,
+      "gradientCount": 0,
+      "svgStrokes": [
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        }
+      ],
+      "selects": [
+        {
+          "id": "session-select",
+          "appearance": "none",
+          "svgCount": 1,
+          "hasTextArrow": false
+        }
+      ],
+      "buzzHits": [],
+      "emojiHits": [],
+      "auditErrors": []
+    },
+    "todos_feishu": {
+      "viewport": 390,
+      "scrollWidth": 390,
+      "bodyScrollWidth": 390,
+      "pageOverflow": false,
+      "overflowing": [],
+      "fontFamilies": [
+        "PingFang SC",
+        "SF Mono"
+      ],
+      "fontSizes": [
+        "12px",
+        "13px",
+        "15px",
+        "18px"
+      ],
+      "radiiGe16Count": 0,
+      "totalRadiiSamples": 27,
+      "distinctRadii": [
+        4,
+        8,
+        14
+      ],
+      "elevationCount": 0,
+      "maxShadowLayers": 0,
+      "gradientCount": 0,
+      "svgStrokes": [
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        }
+      ],
+      "selects": [
+        {
+          "id": "session-select",
+          "appearance": "none",
+          "svgCount": 1,
+          "hasTextArrow": false
+        }
+      ],
+      "buzzHits": [],
+      "emojiHits": [],
+      "auditErrors": []
+    },
+    "hybrid_search": {
+      "viewport": 390,
+      "scrollWidth": 390,
+      "bodyScrollWidth": 390,
+      "pageOverflow": false,
+      "overflowing": [],
+      "fontFamilies": [
+        "PingFang SC",
+        "SF Mono"
+      ],
+      "fontSizes": [
+        "12px",
+        "13px",
+        "15px",
+        "18px"
+      ],
+      "radiiGe16Count": 0,
+      "totalRadiiSamples": 23,
+      "distinctRadii": [
+        4,
+        8,
+        14
+      ],
+      "elevationCount": 0,
+      "maxShadowLayers": 0,
+      "gradientCount": 0,
+      "svgStrokes": [
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        }
+      ],
+      "selects": [
+        {
+          "id": "session-select",
+          "appearance": "none",
+          "svgCount": 1,
+          "hasTextArrow": false
+        }
+      ],
+      "buzzHits": [],
+      "emojiHits": [],
+      "auditErrors": []
+    },
+    "settings_dialog": {
+      "viewport": 390,
+      "scrollWidth": 390,
+      "bodyScrollWidth": 390,
+      "pageOverflow": false,
+      "overflowing": [],
+      "fontFamilies": [
+        "PingFang SC",
+        "SF Mono"
+      ],
+      "fontSizes": [
+        "12px",
+        "13px",
+        "15px",
+        "18px"
+      ],
+      "radiiGe16Count": 0,
+      "totalRadiiSamples": 36,
+      "distinctRadii": [
+        4,
+        8,
+        14
+      ],
+      "elevationCount": 1,
+      "maxShadowLayers": 1,
+      "gradientCount": 0,
+      "svgStrokes": [
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        }
+      ],
+      "selects": [
+        {
+          "id": "session-select",
+          "appearance": "none",
+          "svgCount": 1,
+          "hasTextArrow": false
+        },
+        {
+          "id": "ingestion-mode-select",
+          "appearance": "none",
+          "svgCount": 1,
+          "hasTextArrow": false
+        },
+        {
+          "id": "theme-select",
+          "appearance": "none",
+          "svgCount": 1,
+          "hasTextArrow": false
+        }
+      ],
+      "buzzHits": [],
+      "emojiHits": [],
+      "auditErrors": []
+    },
+    "help_dialog": {
+      "viewport": 390,
+      "scrollWidth": 390,
+      "bodyScrollWidth": 390,
+      "pageOverflow": false,
+      "overflowing": [],
+      "fontFamilies": [
+        "PingFang SC",
+        "SF Mono"
+      ],
+      "fontSizes": [
+        "12px",
+        "13px",
+        "15px",
+        "18px"
+      ],
+      "radiiGe16Count": 0,
+      "totalRadiiSamples": 37,
+      "distinctRadii": [
+        4,
+        8,
+        14
+      ],
+      "elevationCount": 1,
+      "maxShadowLayers": 1,
+      "gradientCount": 0,
+      "svgStrokes": [
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        }
+      ],
+      "selects": [
+        {
+          "id": "session-select",
+          "appearance": "none",
+          "svgCount": 1,
+          "hasTextArrow": false
+        }
+      ],
+      "buzzHits": [],
+      "emojiHits": [],
+      "auditErrors": []
+    },
+    "empty_375": {
+      "viewport": 375,
+      "scrollWidth": 375,
+      "bodyScrollWidth": 375,
+      "pageOverflow": false,
+      "overflowing": [],
+      "fontFamilies": [
+        "PingFang SC",
+        "SF Mono"
+      ],
+      "fontSizes": [
+        "12px",
+        "13px",
+        "15px",
+        "18px"
+      ],
+      "radiiGe16Count": 0,
+      "totalRadiiSamples": 14,
+      "distinctRadii": [
+        4,
+        8,
+        14
+      ],
+      "elevationCount": 0,
+      "maxShadowLayers": 0,
+      "gradientCount": 0,
+      "svgStrokes": [
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        }
+      ],
+      "selects": [
+        {
+          "id": "session-select",
+          "appearance": "none",
+          "svgCount": 1,
+          "hasTextArrow": false
+        }
+      ],
+      "buzzHits": [],
+      "emojiHits": [],
+      "auditErrors": []
+    },
+    "loading_375": {
+      "viewport": 375,
+      "scrollWidth": 375,
+      "bodyScrollWidth": 375,
+      "pageOverflow": false,
+      "overflowing": [],
+      "fontFamilies": [
+        "PingFang SC",
+        "SF Mono"
+      ],
+      "fontSizes": [
+        "12px",
+        "13px",
+        "15px",
+        "18px"
+      ],
+      "radiiGe16Count": 0,
+      "totalRadiiSamples": 12,
+      "distinctRadii": [
+        4,
+        8,
+        14
+      ],
+      "elevationCount": 0,
+      "maxShadowLayers": 0,
+      "gradientCount": 0,
+      "svgStrokes": [
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        }
+      ],
+      "selects": [
+        {
+          "id": "session-select",
+          "appearance": "none",
+          "svgCount": 1,
+          "hasTextArrow": false
+        }
+      ],
+      "buzzHits": [],
+      "emojiHits": [],
+      "auditErrors": []
+    },
+    "error_375": {
+      "viewport": 375,
+      "scrollWidth": 375,
+      "bodyScrollWidth": 375,
+      "pageOverflow": false,
+      "overflowing": [],
+      "fontFamilies": [
+        "PingFang SC",
+        "SF Mono"
+      ],
+      "fontSizes": [
+        "12px",
+        "13px",
+        "15px",
+        "18px"
+      ],
+      "radiiGe16Count": 0,
+      "totalRadiiSamples": 15,
+      "distinctRadii": [
+        4,
+        8,
+        14
+      ],
+      "elevationCount": 0,
+      "maxShadowLayers": 0,
+      "gradientCount": 0,
+      "svgStrokes": [
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "strokeWidth": "1.5px"
+        }
+      ],
+      "selects": [
+        {
+          "id": "session-select",
+          "appearance": "none",
+          "svgCount": 1,
+          "hasTextArrow": false
+        }
+      ],
+      "buzzHits": [],
+      "emojiHits": [],
+      "auditErrors": []
+    }
+  }
+}

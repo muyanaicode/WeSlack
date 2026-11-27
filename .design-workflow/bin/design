@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+done
+root="$(cd -P "$(dirname "$src")/.." && pwd)"
+# design CLI 入口（全局软链与项目 vendored 副本通用）。
+exec "${DESIGN_PYTHON:-python3}" "$root/lib/design_cli.py" "$@"

@@ -1,0 +1,217 @@
+/* WeSlack 唯一设计 Token 源（Baseline Widely Available + light-dark 渐进增强）
+ * 方向：Linear 侧边检视器 + 微信生态青绿主色 + 唯一焦点「当前会话话题聚类卡片流」
+ * 实现层严禁硬编码裸色值、字号、间距、圆角或阴影，一律引用本文件变量。
+ */
+:root {
+  color-scheme: light dark;
+
+  /* 1. Primitive Color Palette (Light & Dark pairs) */
+  --color-bg-light: #f6f7f8;
+  --color-bg-dark: #111315;
+
+  --color-surface-light: #ffffff;
+  --color-surface-dark: #181b1e;
+
+  --color-surface-subtle-light: #eef1f3;
+  --color-surface-subtle-dark: #21262b;
+
+  --color-text-light: #14171a;
+  --color-text-dark: #f1f3f5;
+
+  --color-text-secondary-light: #525960;
+  --color-text-secondary-dark: #9aa2ab;
+
+  --color-border-light: rgba(20, 23, 26, 0.11);
+  --color-border-dark: rgba(241, 243, 245, 0.12);
+
+  --color-border-strong-light: rgba(20, 23, 26, 0.22);
+  --color-border-strong-dark: rgba(241, 243, 245, 0.24);
+
+  /* Primary Brand: WeChat Ecosystem Emerald (contrast >= 4.5:1 for filled CTA) */
+  --color-brand-mark-light: #07c160;
+  --color-brand-mark-dark: #22d376;
+
+  --color-accent-light: #058843;
+  --color-accent-dark: #22d376;
+
+  --color-accent-hover-light: #046e36;
+  --color-accent-hover-dark: #3be089;
+
+  --color-accent-contrast-light: #ffffff;
+  --color-accent-contrast-dark: #07190f;
+
+  --color-accent-soft-light: rgba(7, 193, 96, 0.11);
+  --color-accent-soft-dark: rgba(34, 211, 118, 0.15);
+
+  /* Semantic Status (no purple/blue gradients) */
+  --color-danger-light: #c92a2a;
+  --color-danger-dark: #ff6b6b;
+  --color-danger-soft-light: rgba(201, 42, 42, 0.09);
+  --color-danger-soft-dark: rgba(255, 107, 107, 0.15);
+
+  --color-warning-light: #b35c00;
+  --color-warning-dark: #fcc419;
+  --color-warning-soft-light: rgba(179, 92, 0, 0.10);
+  --color-warning-soft-dark: rgba(252, 196, 25, 0.14);
+
+  --color-backdrop-light: rgba(15, 18, 21, 0.44);
+  --color-backdrop-dark: rgba(0, 0, 0, 0.66);
+
+  --color-scrollbar-thumb-light: #7c858e;
+  --color-scrollbar-thumb-dark: #6c757d;
+  --color-scrollbar-track-light: transparent;
+  --color-scrollbar-track-dark: transparent;
+
+  /* Default Light Assignments (Baseline Widely Available fallback) */
+  --color-bg: var(--color-bg-light);
+  --color-surface: var(--color-surface-light);
+  --color-surface-subtle: var(--color-surface-subtle-light);
+  --color-text: var(--color-text-light);
+  --color-text-secondary: var(--color-text-secondary-light);
+  --color-border: var(--color-border-light);
+  --color-border-strong: var(--color-border-strong-light);
+  --color-brand-mark: var(--color-brand-mark-light);
+  --color-accent: var(--color-accent-light);
+  --color-accent-hover: var(--color-accent-hover-light);
+  --color-accent-contrast: var(--color-accent-contrast-light);
+  --color-accent-soft: var(--color-accent-soft-light);
+  --color-danger: var(--color-danger-light);
+  --color-danger-soft: var(--color-danger-soft-light);
+  --color-warning: var(--color-warning-light);
+  --color-warning-soft: var(--color-warning-soft-light);
+  --color-backdrop: var(--color-backdrop-light);
+  --color-scrollbar-thumb: var(--color-scrollbar-thumb-light);
+  --color-scrollbar-track: var(--color-scrollbar-track-light);
+
+  /* 2. Typography (<= 2 families, <= 4 sizes >= 12px) */
+  --font-sans: "PingFang SC", -apple-system, BlinkMacSystemFont, "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  --font-size-xs: 0.75rem;   /* 12px: 元数据 / 标签 / 快捷键 / 时间戳 */
+  --font-size-sm: 0.8125rem; /* 13px: 侧边栏正文 / 按钮 / 表单输入 */
+  --font-size-md: 0.9375rem; /* 15px: 聚类卡片标题 / 弹窗标题 */
+  --font-size-lg: 1.125rem;  /* 18px: 侧边栏主标题（负字距） */
+
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+
+  --line-height-heading: 1.22;
+  --line-height-body: 1.56;
+  --letter-spacing-display: -0.02em;
+  --letter-spacing-caps: 0.05em;
+
+  /* 3. Spacing & Sizing Tokens (4/8px Rhythm + Micro Control Tokens) */
+  --space-0: 0px;
+  --space-0-5: 2px;
+  --space-1: 4px;
+  --space-1-5: 6px;
+  --space-2: 8px;
+  --space-2-5: 10px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --size-px: 1px;
+  --size-dot: 6px;
+  --size-icon-sm: 16px;
+  --control-height-xs: 30px;
+  --control-height-sm: 32px;
+  --control-height-md: 34px;
+  --control-height-lg: 36px;
+
+  --layout-max-width: 960px;
+  --layout-single-max: 640px;
+  --layout-scroll-max: 440px;
+  --dialog-max-width: 500px;
+  --select-min-basis: 180px;
+  --search-min-basis: 180px;
+
+  /* 4. Concentric Border Radius (strictly 3 tiers: inner = outer - padding) */
+  --radius-sm: 4px;   /* 按钮 / 输入框 / 内嵌块（14px 外卡 - 10px 内边距 = 4px；8px 分段槽 - 4px 内边距 = 4px） */
+  --radius-md: 8px;   /* 分段导航外槽（8px - 4px padding = 4px inner） */
+  --radius-lg: 14px;  /* 话题聚类主卡片 / 原生模态弹窗（14px - 10px padding = 4px inner） */
+
+  /* 5. Borders, Focus Ring & Elevations (<= 2 elevations, 0.5px hairline / 1px control) */
+  --border-hairline: 0.5px;
+  --border-thin: 1px;
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+  --backdrop-blur: 2px;
+
+  --shadow-sm: 0 1px 2px rgba(15, 18, 21, 0.05);
+  --shadow-lg: 0 12px 32px rgba(15, 18, 21, 0.18);
+
+  /* 6. Motion (state transitions only, single ease-out) */
+  --motion-duration: 150ms;
+  --motion-ease: cubic-bezier(0.16, 1, 0.3, 1);
+
+  accent-color: var(--color-accent);
+  scrollbar-color: var(--color-scrollbar-thumb) var(--color-scrollbar-track);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-bg: var(--color-bg-dark);
+    --color-surface: var(--color-surface-dark);
+    --color-surface-subtle: var(--color-surface-subtle-dark);
+    --color-text: var(--color-text-dark);
+    --color-text-secondary: var(--color-text-secondary-dark);
+    --color-border: var(--color-border-dark);
+    --color-border-strong: var(--color-border-strong-dark);
+    --color-brand-mark: var(--color-brand-mark-dark);
+    --color-accent: var(--color-accent-dark);
+    --color-accent-hover: var(--color-accent-hover-dark);
+    --color-accent-contrast: var(--color-accent-contrast-dark);
+    --color-accent-soft: var(--color-accent-soft-dark);
+    --color-danger: var(--color-danger-dark);
+    --color-danger-soft: var(--color-danger-soft-dark);
+    --color-warning: var(--color-warning-dark);
+    --color-warning-soft: var(--color-warning-soft-dark);
+    --color-backdrop: var(--color-backdrop-dark);
+    --color-scrollbar-thumb: var(--color-scrollbar-thumb-dark);
+    --color-scrollbar-track: var(--color-scrollbar-track-dark);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-lg: 0 16px 36px rgba(0, 0, 0, 0.52);
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --color-bg: light-dark(var(--color-bg-light), var(--color-bg-dark));
+    --color-surface: light-dark(var(--color-surface-light), var(--color-surface-dark));
+    --color-surface-subtle: light-dark(var(--color-surface-subtle-light), var(--color-surface-subtle-dark));
+    --color-text: light-dark(var(--color-text-light), var(--color-text-dark));
+    --color-text-secondary: light-dark(var(--color-text-secondary-light), var(--color-text-secondary-dark));
+    --color-border: light-dark(var(--color-border-light), var(--color-border-dark));
+    --color-border-strong: light-dark(var(--color-border-strong-light), var(--color-border-strong-dark));
+    --color-brand-mark: light-dark(var(--color-brand-mark-light), var(--color-brand-mark-dark));
+    --color-accent: light-dark(var(--color-accent-light), var(--color-accent-dark));
+    --color-accent-hover: light-dark(var(--color-accent-hover-light), var(--color-accent-hover-dark));
+    --color-accent-contrast: light-dark(var(--color-accent-contrast-light), var(--color-accent-contrast-dark));
+    --color-accent-soft: light-dark(var(--color-accent-soft-light), var(--color-accent-soft-dark));
+    --color-danger: light-dark(var(--color-danger-light), var(--color-danger-dark));
+    --color-danger-soft: light-dark(var(--color-danger-soft-light), var(--color-danger-soft-dark));
+    --color-warning: light-dark(var(--color-warning-light), var(--color-warning-dark));
+    --color-warning-soft: light-dark(var(--color-warning-soft-light), var(--color-warning-soft-dark));
+    --color-backdrop: light-dark(var(--color-backdrop-light), var(--color-backdrop-dark));
+    --color-scrollbar-thumb: light-dark(var(--color-scrollbar-thumb-light), var(--color-scrollbar-thumb-dark));
+    --color-scrollbar-track: light-dark(var(--color-scrollbar-track-light), var(--color-scrollbar-track-dark));
+  }
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-duration: 0ms;
+  }
+}

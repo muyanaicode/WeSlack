@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createSidecarPreviewServer } from "../scripts/preview-server.mjs";
+
+// guard: allow inject portable mock WESLACK_VAULT_BIN so clean GitHub Actions runners pass without host ~/.local/bin/wechat-vault
+test("Sidecar preview RPC bridge connects end-to-end to Rust SQLite hybrid store", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "weslack-fe-rpc-"));
+  const dbPath = join(tempDir, "test.db");
+  const mockVaultBin = join(tempDir, "mock-wechat-vault.sh");
+  await writeFile(
+    mockVaultBin,
+    `#!/bin/sh
+if [ "$1" = "status" ]; then
+  echo '{"exists":true,"databases":[{"path":"message/message_0.db","available":true},{"path":"session/session.db","available":true}]}'
+  exit 0
+fi
+echo '[]'
+`,
+    "utf8",
+  );
+  await chmod(mockVaultBin, 0o755);
+  const prevVaultBin = process.env.WESLACK_VAULT_BIN;
+  process.env.WESLACK_VAULT_BIN = mockVaultBin;
+  const server = createSidecarPreviewServer({ dbPath });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Bootstrap seeds demo workspace and returns clusters + todos + snap plan
+    const bootRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: "bootstrap", params: { auto_seed: true } }),
+    });
+    assert.equal(bootRes.status, 200);
+    const bootJson = await bootRes.json();
+    assert.equal(bootJson.ok, true);
+    assert.ok(bootJson.data.clusters.length >= 2);
+    assert.ok(bootJson.data.todos.length >= 2);
+    assert.equal(typeof bootJson.data.vault_status.cli_installed, "boolean");
+    assert.equal(bootJson.data.vault_status.cli_installed, true);
+    assert.equal(bootJson.data.vault_status.vault_ready, true);
+
+    // 2. Non-whitelisted session returns structured self-healing error ERR_SESSION_NOT_WHITELISTED
+    const blockedRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "select_session",
+        params: { session_id: "grp-private-03" },
+      }),
+    });
+    const blockedJson = await blockedRes.json();
+    assert.equal(blockedJson.ok, false);
+    assert.equal(blockedJson.error.error_code, "ERR_SESSION_NOT_WHITELISTED");
+
+    // 3. Hybrid search returns exact FOB quote message via Jieba + Vector RRF
+    const searchRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "hybrid_search",
+        params: { query: "宁波港不锈钢铰链FOB报价", top_k: 5 },
+      }),
+    });
+    const searchJson = await searchRes.json();
+    assert.equal(searchJson.ok, true);
+    assert.equal(searchJson.data.hits[0].message.message_id, "m-101");
+
+    // 4. Push Todo preview generates Feishu Bitable JSON mapping
+    const firstTodoId = bootJson.data.todos[0].todo_id;
+    const pushRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "push_todo_external",
+        params: { todo_id: firstTodoId, target: "feishu", dry_run: true },
+      }),
+    });
+    const pushJson = await pushRes.json();
+    assert.equal(pushJson.ok, true);
+    assert.equal(
+      pushJson.data.receipt.mapped_payload.weslack_schema,
+      "feishu-bitable-bridge/v1",
+    );
+  } finally {
+    if (prevVaultBin === undefined) {
+      delete process.env.WESLACK_VAULT_BIN;
+    } else {
+      process.env.WESLACK_VAULT_BIN = prevVaultBin;
+    }
+    await new Promise((resolve) => server.close(resolve));
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});

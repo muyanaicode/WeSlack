@@ -1,0 +1,360 @@
+pub mod cognitive;
+pub mod connectors;
+pub mod degrade;
+pub mod demo_seed;
+pub mod error;
+pub mod mcp_bridge;
+pub mod models;
+pub mod rpc;
+pub mod security;
+pub mod storage;
+pub mod vault_adapter;
+pub mod window_tracker;
+
+#[cfg(test)]
+mod tests {
+    use crate::degrade::{normalize_raw_message, VisualOcrDeduplicator};
+    use crate::demo_seed::seed_demo_workspace;
+    use crate::error::WeSlackError;
+    use crate::mcp_bridge::handle_mcp_jsonrpc;
+    use crate::models::{DegradationKind, RawChatMessage, Rect};
+    use crate::security::{redact_sensitive_for_llm, verify_secure_permissions};
+    use crate::storage::HybridStore;
+    use crate::window_tracker::compute_sidecar_snap;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn temp_workspace_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "weslack-test-{}-{}",
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        dir
+    }
+
+    #[test]
+    fn test_four_graceful_degradations_and_ocr_dedup() {
+        let voice = RawChatMessage {
+            message_id: "v1".into(),
+            session_id: "s1".into(),
+            session_title: "测试群".into(),
+            sender_id: "u1".into(),
+            sender_name: "王总".into(),
+            timestamp: 100,
+            msg_type: "voice".into(),
+            content: "<msg><voicemsg /></msg>".into(),
+            quoted_sender: None,
+            quoted_preview: None,
+            transcript: None,
+            source_channel: "mcp".into(),
+        };
+        let n_voice = normalize_raw_message(&voice, String::new());
+        assert_eq!(n_voice.degradation, DegradationKind::VoiceUntranscribed);
+        assert_eq!(n_voice.display_text, "[语音消息暂未转写]");
+
+        let quote = RawChatMessage {
+            msg_type: "quote".into(),
+            content: "同意按这个柜期走".into(),
+            quoted_sender: Some("李经理".into()),
+            quoted_preview: Some("周五截关".into()),
+            ..voice.clone()
+        };
+        let n_quote = normalize_raw_message(&quote, String::new());
+        assert_eq!(n_quote.degradation, DegradationKind::QuoteCollapsed);
+        assert!(n_quote.display_text.contains("引用 @李经理: 周五截关"));
+
+        let forward = RawChatMessage {
+            msg_type: "forward".into(),
+            content: "<recorditem><title>供应商议价纪要</title></recorditem>".into(),
+            ..voice.clone()
+        };
+        let n_fwd = normalize_raw_message(&forward, String::new());
+        assert_eq!(n_fwd.degradation, DegradationKind::ForwardSummary);
+        assert!(n_fwd.display_text.starts_with("[合并转发摘要]"));
+
+        let img = RawChatMessage {
+            msg_type: "image".into(),
+            content: "a91c.dat".into(),
+            ..voice
+        };
+        let n_img = normalize_raw_message(&img, String::new());
+        assert_eq!(n_img.degradation, DegradationKind::ImageEncrypted);
+        assert_eq!(n_img.display_text, "[图片消息·端侧未解密]");
+
+        let mut dedup = VisualOcrDeduplicator::new(16, 0.85);
+        assert!(dedup.should_accept("s1", "张明远：宁波港 FOB 报价 USD 1.85"));
+        assert!(!dedup.should_accept("s1", "张明远：宁波港 FOB 报价 USD 1.85 "));
+        assert!(dedup.should_accept("s1", "林晓雯：周五 17:00 前截关"));
+    }
+
+    #[test]
+    fn test_permissions_whitelist_jieba_hybrid_search_and_dim_guard() {
+        let dir = temp_workspace_dir("hybrid");
+        let db_path = dir.join("weslack.db");
+        let mut store = HybridStore::open(&db_path).expect("open store");
+        let inserted = seed_demo_workspace(&mut store).expect("seed workspace");
+        assert_eq!(inserted, 8);
+
+        // 校验 0700 目录权限与 0600 配置文件权限
+        let cfg_file = dir.join("settings.json");
+        let (dir_mode, file_mode) =
+            verify_secure_permissions(&dir, Some(&cfg_file)).expect("verify permissions");
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, Some(0o600));
+
+        // 校验非白名单群聊拦截并返回自愈错误码 ERR_SESSION_NOT_WHITELISTED
+        let blocked = store.get_session_messages("grp-private-03", 10);
+        assert!(matches!(blocked, Err(WeSlackError::SessionNotWhitelisted(_))));
+
+        // 校验连续中文分词 + 向量 RRF 混合检索精准召回
+        let res = store
+            .hybrid_search("宁波港不锈钢铰链FOB报价", None, 5)
+            .expect("hybrid search");
+        assert!(!res.hits.is_empty());
+        assert_eq!(res.hits[0].message.message_id, "m-101");
+        assert!(res.elapsed_ms < 250.0);
+
+        // 校验向量维度不匹配保护门禁 ERR_EMBEDDING_DIM_MISMATCH
+        let bad_raw = RawChatMessage {
+            message_id: "m-bad-dim".into(),
+            session_id: "grp-overseas-01".into(),
+            session_title: "北美商超五金项目交付群".into(),
+            sender_id: "u1".into(),
+            sender_name: "张明远".into(),
+            timestamp: 1_800_000_000,
+            msg_type: "text".into(),
+            content: "测试错配维度".into(),
+            quoted_sender: None,
+            quoted_preview: None,
+            transcript: None,
+            source_channel: "mcp".into(),
+        };
+        let wrong_vec = vec![0.1_f32; 16];
+        let dim_err = store.ingest_raw_message(&bad_raw, Some(&wrong_vec));
+        assert!(matches!(
+            dim_err,
+            Err(WeSlackError::EmbeddingDimMismatch {
+                expected: 64,
+                actual: 16
+            })
+        ));
+
+        // 重建为 32 维后应正常检索
+        let rebuilt = store.rebuild_vector_index(32).expect("rebuild 32d");
+        assert_eq!(rebuilt, 8);
+        assert_eq!(store.locked_embedding_dim().unwrap(), 32);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mcp_five_readonly_tools_and_pii_redaction() {
+        let dir = temp_workspace_dir("mcp");
+        let db_path = dir.join("weslack.db");
+        let mut store = HybridStore::open(&db_path).unwrap();
+        seed_demo_workspace(&mut store).unwrap();
+
+        let tools_resp = handle_mcp_jsonrpc(&store, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        let tools = tools_resp["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "get_recent_sessions",
+                "get_chat_history",
+                "search_messages",
+                "get_contacts",
+                "get_new_messages"
+            ]
+        );
+
+        let search_call = handle_mcp_jsonrpc(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_messages",
+                    "arguments": { "query": "候选人薪酬总包", "top_k": 3 }
+                }
+            }),
+        );
+        assert_eq!(search_call["result"]["isError"], false);
+        let text_out = search_call["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text_out.contains("m-201"));
+
+        let scrubbed = redact_sensitive_for_llm("客户手机 13812345678，临时测试 key sk-abcdef1234567890xyz");
+        assert!(scrubbed.contains("138****5678"));
+        assert!(!scrubbed.contains("sk-abcdef"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_window_snap_geometry_and_loopback_webhook_delivery() {
+        let screen = Rect { x: 0, y: 25, width: 1440, height: 875 };
+        let wechat = Rect { x: 120, y: 60, width: 860, height: 720 };
+        let plan_right = compute_sidecar_snap(Some(wechat), true, screen, 380, 6, false, "test");
+        assert_eq!(plan_right.snapped_edge, "right");
+        assert_eq!(plan_right.sidecar_rect.x, 120 + 860 + 6);
+        assert!(plan_right.should_show_sidecar);
+
+        // 当微信贴近屏幕右边缘时，自动翻转吸附到左侧
+        let wechat_right_edge = Rect { x: 560, y: 60, width: 860, height: 720 };
+        let plan_left = compute_sidecar_snap(Some(wechat_right_edge), true, screen, 380, 6, false, "test");
+        assert_eq!(plan_left.snapped_edge, "left");
+        assert_eq!(plan_left.sidecar_rect.x, 560 - 6 - 380);
+
+        // UIPI 权限不匹配降级提示
+        let plan_uipi = compute_sidecar_snap(Some(wechat), true, screen, 380, 6, true, "win");
+        assert!(plan_uipi.uipi_mismatch);
+        assert_eq!(plan_uipi.snapped_edge, "standalone-uipi-fallback");
+
+        // 本机回环测试飞书 Webhook 真实 HTTP 200 投递
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let mut acc = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            acc.extend_from_slice(&buf[..n]);
+                            if String::from_utf8_lossy(&acc).contains("feishu-bitable-bridge/v1") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&acc).to_string();
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"code\":0}\n";
+                let _ = stream.write_all(resp.as_bytes());
+                req_str
+            } else {
+                String::new()
+            }
+        });
+
+        let dir = temp_workspace_dir("webhook");
+        let db_path = dir.join("weslack.db");
+        let mut store = HybridStore::open(&db_path).unwrap();
+        seed_demo_workspace(&mut store).unwrap();
+        let mut settings = store.load_settings().unwrap();
+        settings.feishu_webhook_url = format!("http://127.0.0.1:{}/feishu-hook", port);
+        store.save_settings(&settings).unwrap();
+
+        let todos = store.list_todos(Some("grp-overseas-01")).unwrap();
+        assert!(!todos.is_empty());
+        let first_id = todos[0].todo_id.clone();
+
+        let rpc_res = crate::rpc::dispatch_rpc(
+            &db_path,
+            "push_todo_external",
+            &json!({ "todo_id": first_id, "target": "feishu", "dry_run": false }),
+        );
+        assert_eq!(rpc_res["ok"], true);
+        assert_eq!(rpc_res["data"]["receipt"]["status_code"], 200);
+        let captured = handle.join().unwrap();
+        assert!(captured.contains("feishu-bitable-bridge/v1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wechat_vault_adapter_reuse_and_optin_whitelist() {
+        use crate::vault_adapter::WechatVaultAdapter;
+
+        // 1. 验证本机真实安装的 ~/.local/bin/wechat-vault 只读状态探测（不读取或输出任何私密原文）
+        let host_vault = WechatVaultAdapter::new(None, None, None);
+        if host_vault.is_installed() {
+            let st = host_vault.status();
+            assert!(st.cli_installed);
+            assert!(st.available_db_count >= 1);
+        }
+
+        // 2. 用合成 mock wechat-vault CLI 验证增量解密 FTS 容错、会话默认未授权隔离与授权后历史拉取
+        let dir = temp_workspace_dir("vault-bridge");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mock_cli = dir.join("mock-wechat-vault.sh");
+        let script = r#"#!/bin/sh
+case "$1" in
+  status)
+    echo '{"decrypted_dir":"/tmp/mock","exists":true,"databases":[{"path":"session/session.db","available":true},{"path":"message/message_0.db","available":true}]}'
+    ;;
+  decrypt)
+    echo "Incremental refresh... Done: 2 databases updated (FTS skipped)"
+    exit 1
+    ;;
+  sessions)
+    echo '[{"chat":"精密模具出口跟单群","username":"room_mold_01@chatroom","is_group":true,"unread":3,"last_message":"周五装柜","msg_type":"文本","sender":"刘经理","timestamp":1795730000,"time":"2026-11-27 10:00:00"}]'
+    ;;
+  history)
+    echo '{"chat":"精密模具出口跟单群","username":"room_mold_01@chatroom","count":2,"messages":[{"db":"message_0.db","table":"Msg_1","local_id":901,"server_id":9001,"type":"文本","local_type":1,"sender":"刘经理","sender_username":"wxid_mock_liu","timestamp":1795730010,"time":"2026-11-27 10:00:10","content":"@我 模具尾款 USD 12,000 水单已到，请周四前安排深圳盐田港订舱"},{"db":"message_0.db","table":"Msg_1","local_id":902,"server_id":9002,"type":"语音","local_type":34,"sender":"王厂长","sender_username":"wxid_mock_wang","timestamp":1795730050,"time":"2026-11-27 10:00:50","content":"[语音，约 11.2 秒]"}]}'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#;
+        std::fs::write(&mock_cli, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let db_path = dir.join("weslack.db");
+        let store = HybridStore::open(&db_path).unwrap();
+        let mut settings = store.load_settings().unwrap();
+        settings.vault_cli_path = mock_cli.to_string_lossy().to_string();
+        store.save_settings(&settings).unwrap();
+        drop(store);
+
+        // 同步会话列表：新导入的真实微信群必须默认 whitelisted=false（严格 opt-in）
+        let sync_sess = crate::rpc::dispatch_rpc(
+            &db_path,
+            "sync_vault_sessions",
+            &json!({ "limit": 10 }),
+        );
+        assert_eq!(sync_sess["ok"], true);
+        assert_eq!(sync_sess["data"]["imported"], 1);
+
+        // 未授权前拉取历史必须被硬闸拦截并返回 ERR_SESSION_NOT_WHITELISTED
+        let blocked = crate::rpc::dispatch_rpc(
+            &db_path,
+            "sync_vault_history",
+            &json!({ "session_id": "room_mold_01@chatroom" }),
+        );
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["error"]["error_code"], "ERR_SESSION_NOT_WHITELISTED");
+
+        // 显式授权白名单后，启用 refresh_incremental（含 FTS 非零退出 Done: 容错）拉取并聚类
+        let _ = crate::rpc::dispatch_rpc(
+            &db_path,
+            "set_session_whitelist",
+            &json!({ "session_id": "room_mold_01@chatroom", "whitelisted": true }),
+        );
+        let hist = crate::rpc::dispatch_rpc(
+            &db_path,
+            "sync_vault_history",
+            &json!({ "session_id": "room_mold_01@chatroom", "refresh_incremental": true, "limit": 50 }),
+        );
+        assert_eq!(hist["ok"], true);
+        assert_eq!(hist["data"]["inserted"], 2);
+        assert!(!hist["data"]["clusters"].as_array().unwrap().is_empty());
+        assert!(!hist["data"]["todos"].as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

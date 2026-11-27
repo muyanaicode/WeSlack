@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "product": "WeSlack",
+  "stage": "hifi",
+  "direction": {
+    "options": [
+      "linear-green",
+      "raycast-slate",
+      "notion-ink"
+    ],
+    "chosen": "linear-green（参考 Linear 侧边检视器 + 微信生态青绿主色 #07C160 + 唯一焦点「当前会话话题聚类卡片流」）",
+    "decided_by": "muyanaicode",
+    "decided_at": "2026-11-27T09:40:39+08:00"
+  },
+  "flows": [
+    {
+      "id": "sidecar-copilot",
+      "name": "贴边认知副驾驶核心工作流（话题聚类·行动项提取·混合检索·双语自助设置）",
+      "op": "design/screens/sidecar-copilot.op",
+      "prototype": "design/prototypes/sidecar-copilot/index.html",
+      "usability": {
+        "participants": 0,
+        "findings": "design/prototypes/sidecar-copilot/findings.md"
+      }
+    }
+  ],
+  "contract_overrides": {
+    "usability_min_participants": 0
+  },
+  "code": {
+    "paths": [
+      "src"
+    ]
+  },
+  "sources": [
+    "docs/PRD.md",
+    "docs/ADR/ADR-001-to-005.md"
+  ]
+}

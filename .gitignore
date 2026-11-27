@@ -1,0 +1,25 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+target/
+*.tsbuildinfo
+
+# Local runtime state & databases (strictly local-only, never committed)
+*.db
+*.db-wal
+*.db-shm
+.weslack-data/
+.agent-context/
+staging/
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS artifacts
+.DS_Store
+Thumbs.db
