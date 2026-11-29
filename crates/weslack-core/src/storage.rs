@@ -143,6 +143,14 @@ impl HybridStore {
         &self.db_path
     }
 
+    pub fn engine_set(&self, key: &str, val: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO engine_meta(key,val) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET val=excluded.val",
+            params![key, val],
+        )?;
+        Ok(())
+    }
+
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS engine_meta (

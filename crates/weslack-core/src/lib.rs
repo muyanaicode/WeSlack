@@ -1,4 +1,5 @@
 pub mod beeper_adapter;
+pub mod cloud_events;
 pub mod cognitive;
 pub mod connectors;
 pub mod degrade;
@@ -235,6 +236,38 @@ mod tests {
         let hits = store.hybrid_search("宁波港 FOB 报价", Some(&raw.session_id), 5).unwrap();
         assert_eq!(hits.hits[0].message.message_id, "beeper:$evt1");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cloud_insight_contract_rejects_raw_canary() {
+        use crate::cloud_events::{action_insight, redact_for_cloud, topic_insight};
+        use crate::models::{ActionTodo, ThreadClusterCard, TodoCategory};
+
+        assert!(redact_for_cloud("RAW_CANARY_SECRET").is_err());
+        assert!(redact_for_cloud("sk-abcdef1234567890xyz").unwrap().contains("[REDACTED]"));
+
+        let card = ThreadClusterCard {
+            cluster_id: "c1".into(), session_id: "grp-1".into(), topic_title: "宁波港报价".into(),
+            conclusion: "FOB USD 1.85".into(), participants: vec!["A".into(), "B".into()],
+            pending_decisions: vec!["确认柜期".into()], message_ids: vec!["m1".into(), "m2".into()],
+            start_ts: 1_700_000_000, end_ts: 1_700_003_600, engine_source: "rule".into(),
+        };
+        let topic = topic_insight(&card, "secret", "local", 1).unwrap();
+        assert_eq!(topic.privacy.contains_raw_messages, false);
+        assert!(!format!("{:?}", topic).contains("m1"));
+        assert_eq!(topic.topic.as_ref().unwrap().message_count, 2);
+
+        let todo = ActionTodo {
+            todo_id: "t1".into(), session_id: "grp-1".into(), session_title: "客户群".into(),
+            title: "周五前报价".into(), category: TodoCategory::Quote, due_hint: Some("周五".into()),
+            amount_hint: Some("USD 1.85".into()), owner_name: "王总".into(), completed: false,
+            source_message_id: "m-raw".into(), source_excerpt: "RAW_CANARY".into(),
+            pushed_targets: vec![], created_at: 1_700_000_000,
+        };
+        let action = action_insight(&todo, "secret", "local", 1).unwrap();
+        assert!(!format!("{:?}", action).contains("RAW_CANARY"));
+        assert!(!format!("{:?}", action).contains("m-raw"));
+        assert_eq!(action.action.as_ref().unwrap().status, crate::cloud_events::ActionStatus::Open);
     }
 
     #[test]

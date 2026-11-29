@@ -376,6 +376,21 @@ export function App(): ReactElement {
     setNoticeBanner(`已从本机同步 ${res.data.inserted} 条消息并重新折叠话题卡。`);
   };
 
+  const handleSyncInsight = async (kind: "topic" | "action", id: string, preview: string) => {
+    if (!window.confirm(`将以下脱敏派生快照同步到团队？\n\n${preview}\n\n原始聊天记录不会上传。`)) return;
+    setBusyAction(`sync-${id}`);
+    const res = await callBackendRpc<{ event_id: string }>("sync_insight", {
+      kind, id, session_id: activeSessionId,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setNoticeBanner(`已同步团队快照 ${res.data.event_id.slice(0, 12)}…`);
+  };
+
   const handleSyncVaultHistory = async () => {
     if (!activeSessionId) return;
     setBusyAction("vault-history");
@@ -912,6 +927,14 @@ export function App(): ReactElement {
                             onClick={() => locateClusterContext(card)}
                           >
                             {isSelected ? "收起原话上下文" : "定位原话上下文"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            onClick={() => void handleSyncInsight("topic", card.cluster_id, `${card.topic_title}\n${card.conclusion}`)}
+                            disabled={busyAction === `sync-${card.cluster_id}`}
+                          >
+                            {busyAction === `sync-${card.cluster_id}` ? "同步中" : "预览并同步团队"}
                           </button>
                           <button
                             type="button"

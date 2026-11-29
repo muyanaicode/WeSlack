@@ -1,4 +1,5 @@
 use crate::beeper_adapter::BeeperAdapter;
+use crate::cloud_events;
 use crate::cognitive::analyze_session_messages;
 use crate::connectors::{
     build_cluster_webhook_payload, build_feishu_todo_payload, build_notion_todo_payload,
@@ -13,6 +14,7 @@ use crate::vault_adapter::WechatVaultAdapter;
 use crate::window_tracker::probe_desktop_wechat_snap;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::time::Duration;
 
 /// 桌面 Tauri IPC 与本地验证预览服务共用的确定性 RPC 分发器。
 pub fn dispatch_rpc(db_path: &Path, method: &str, params: &Value) -> Value {
@@ -444,6 +446,56 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "todos": store.list_todos(Some(&target_sid))?,
                 "total_indexed": store.total_whitelisted_messages()?
             }))
+        }
+        "sync_insight" => {
+            let kind = req_str(params, "kind")?;
+            let id = req_str(params, "id")?;
+            let session_id = req_str(params, "session_id")?;
+            let revision = params.get("revision").and_then(|v| v.as_u64()).unwrap_or_else(cloud_events::now_revision);
+            let token = std::env::var("WESLACK_EDGE_TOKEN").unwrap_or_default();
+            let url = std::env::var("WESLACK_INSIGHT_URL").unwrap_or_default();
+            if token.trim().is_empty() || url.trim().is_empty() {
+                return Err(WeSlackError::WebhookDeliveryFailed(
+                    "云端网关未配置（WESLACK_INSIGHT_URL / WESLACK_EDGE_TOKEN）".to_string(),
+                ));
+            }
+            let secret = token.trim();
+            let insight = match kind.as_str() {
+                "topic" => {
+                    let cards = store.list_clusters(&session_id)?;
+                    let card = cards.into_iter().find(|c| c.cluster_id == id)
+                        .ok_or_else(|| WeSlackError::InvalidInput("未找到话题卡".into()))?;
+                    cloud_events::topic_insight(&card, secret, "local", revision)?
+                }
+                "action" => {
+                    let todo = store.get_todo(&id)?;
+                    cloud_events::action_insight(&todo, secret, "local", revision)?
+                }
+                _ => return Err(WeSlackError::InvalidInput("kind 只支持 topic/action".into())),
+            };
+            let payload = serde_json::to_value(&insight).unwrap_or_default();
+            let body = serde_json::to_string(&payload).unwrap_or_default();
+            if body.len() > 16 * 1024 {
+                return Err(WeSlackError::InvalidInput("云同步载荷超过 16KB".into()));
+            }
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(4))
+                .timeout_read(Duration::from_secs(8))
+                .build();
+            let response = agent
+                .post(url.trim())
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {}", secret))
+                .send_string(&body)
+                .map_err(|e| WeSlackError::WebhookDeliveryFailed(e.to_string()))?;
+            if !(200..300).contains(&response.status()) {
+                return Err(WeSlackError::WebhookDeliveryFailed(format!("HTTP {}", response.status())));
+            }
+            store.engine_set(
+                &format!("cloud_sync:{}", insight.event_id),
+                &serde_json::json!({ "synced_at": chrono::Utc::now().to_rfc3339(), "entity_id": insight.entity_id }).to_string(),
+            )?;
+            Ok(serde_json::to_value(insight).unwrap_or_default())
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),
     }
