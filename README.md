@@ -32,6 +32,10 @@
 
 ---
 
+**多渠道只读源（不改写单渠道本质）**：微信仍走 `wechat-vault` / OCR 零侵入通道；Beeper/Matrix 会话走本机 `beeper-open` 的只读 API（`/v1/chats`、`/v1/chats/:id/messages`）。两者进入同一个 `RawChatMessage` 管线，继续沿用白名单 opt-in、PII 脱敏、Jieba FTS5 + 向量 RRF、话题聚类、行动项抽取与 5 工具只读 MCP。客户端不发消息、不回写任何渠道。
+
+---
+
 ## 系统架构
 
 ```mermaid

@@ -1,3 +1,4 @@
+use crate::beeper_adapter::BeeperAdapter;
 use crate::cognitive::analyze_session_messages;
 use crate::connectors::{
     build_cluster_webhook_payload, build_feishu_todo_payload, build_notion_todo_payload,
@@ -364,6 +365,70 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .first()
                 .map(|m| m.session_id.clone())
                 .unwrap_or(sid);
+            let messages = store.get_session_messages(&target_sid, 200)?;
+            let out = analyze_session_messages(&target_sid, &messages, &settings)?;
+            store.save_clusters(&target_sid, &out.clusters)?;
+            for todo in &out.todos {
+                store.upsert_todo(todo)?;
+            }
+            Ok(json!({
+                "session_id": target_sid,
+                "fetched": raw_msgs.len(),
+                "inserted": inserted,
+                "clusters": out.clusters,
+                "messages": messages,
+                "todos": store.list_todos(Some(&target_sid))?,
+                "total_indexed": store.total_whitelisted_messages()?
+            }))
+        }
+        "beeper_status" => {
+            let settings = store.load_settings()?;
+            let adapter = BeeperAdapter::from_settings(&settings)?;
+            Ok(serde_json::to_value(adapter.status()).unwrap_or_default())
+        }
+        "sync_beeper_sessions" => {
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            let settings = store.load_settings()?;
+            let adapter = BeeperAdapter::from_settings(&settings)?;
+            let discovered = adapter.fetch_sessions(limit)?;
+            let existing = store.list_sessions()?;
+            let mut imported = 0usize;
+            for item in &discovered {
+                let prev = existing.iter().find(|s| s.session_id == item.session_id);
+                let keep_wl = prev.map(|s| s.whitelisted).unwrap_or(false);
+                let keep_bl = prev.map(|s| s.blacklisted).unwrap_or(false);
+                store.upsert_session(
+                    &item.session_id,
+                    &item.title,
+                    item.is_group,
+                    item.participant_count,
+                    keep_wl,
+                    keep_bl,
+                )?;
+                imported += 1;
+            }
+            Ok(json!({
+                "imported": imported,
+                "sessions": store.list_sessions()?,
+                "source": adapter.status()
+            }))
+        }
+        "sync_beeper_history" => {
+            let sid = req_str(params, "session_id")?;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(120) as usize;
+            let settings = store.load_settings()?;
+            let adapter = BeeperAdapter::from_settings(&settings)?;
+            let raw_msgs = adapter.fetch_history(&sid, limit)?;
+            let mut inserted = 0usize;
+            let mut target_sid = sid.clone();
+            for raw in &raw_msgs {
+                if raw.session_id != target_sid {
+                    target_sid = raw.session_id.clone();
+                }
+                if store.ingest_raw_message(raw, None)?.is_some() {
+                    inserted += 1;
+                }
+            }
             let messages = store.get_session_messages(&target_sid, 200)?;
             let out = analyze_session_messages(&target_sid, &messages, &settings)?;
             store.save_clusters(&target_sid, &out.clusters)?;

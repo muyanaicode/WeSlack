@@ -7,6 +7,7 @@ pub enum IngestionMode {
     VisualOcr,
     LocalStaging,
     ExternalMcp,
+    BeeperLocal,
 }
 
 impl Default for IngestionMode {
@@ -185,7 +186,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub windows_snapshot_dir: String,
     pub staging_dir: String,
+    #[serde(default)]
     pub external_mcp_command: String,
+    #[serde(default = "default_beeper_api_base")]
+    pub beeper_api_base: String,
+    #[serde(default = "default_beeper_token_env")]
+    pub beeper_token_env: String,
     pub llm_base_url: String,
     pub llm_model: String,
     pub llm_api_key_env: String,
@@ -201,6 +207,14 @@ fn default_vault_cli_path() -> String {
     "~/.local/bin/wechat-vault".to_string()
 }
 
+fn default_beeper_api_base() -> String {
+    "http://127.0.0.1:23373/v1".to_string()
+}
+
+fn default_beeper_token_env() -> String {
+    "WESLACK_BEEPER_TOKEN".to_string()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -209,6 +223,8 @@ impl Default for AppSettings {
             windows_snapshot_dir: String::new(),
             staging_dir: ".weslack-data/staging".to_string(),
             external_mcp_command: String::new(),
+            beeper_api_base: default_beeper_api_base(),
+            beeper_token_env: default_beeper_token_env(),
             llm_base_url: "https://api.deepseek.com/v1".to_string(),
             llm_model: "deepseek-chat".to_string(),
             llm_api_key_env: "DEEPSEEK_API_KEY".to_string(),

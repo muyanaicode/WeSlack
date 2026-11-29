@@ -9,6 +9,13 @@
 3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
 
+## 2026-11-29 · Beeper/Matrix 作为第二条只读源接入（checkpoint，本地全绿，未推送）
+
+- 产出：`crates/weslack-core/src/beeper_adapter.rs`（只读调用本机 `/v1/chats`、`/v1/chats/:id/messages`，映射成既有 `RawChatMessage`）；`rpc.rs` 新增 `beeper_status`/`sync_beeper_sessions`/`sync_beeper_history`；`models.rs` 新增 `BeeperLocal` 摄入模式与 `beeper_api_base`/`beeper_token_env`（令牌只读 env）。
+- 不重复造轮子：白名单 opt-in、四类优雅降级、jieba FTS5 + 向量 RRF、话题聚类/行动项抽取、5 工具只读 MCP 全部复用原管线；不发消息、不回写、不上传原始聊天。
+- 验证：`cargo test --workspace` 6/6（新增映射 + 默认非白名单拒绝 + 入库后混合检索）；`cargo check --manifest-path src-tauri/Cargo.toml` 0 警告；`npm test` 1/1、`npm run build` PASS；`design doctor --strict` 0 错误 0 警告。
+- 下一步：把脱敏后的聚类卡/行动项经既有 webhook 连接器推到 ClawOps `/api/v2/local/*`，由 Console `inbox.local_events` 消费；需 owner 确认后联调。
+
 ## 2026-11-27 · WeSlack 开源首版发布与 Cloud Managed 商业模式落地
 
 - **仓库与分支**：`https://github.com/muyanaicode/WeSlack` · `main`（本地预览 `http://127.0.0.1:4173`）

@@ -1,3 +1,4 @@
+pub mod beeper_adapter;
 pub mod cognitive;
 pub mod connectors;
 pub mod degrade;
@@ -194,6 +195,45 @@ mod tests {
         assert!(scrubbed.contains("138****5678"));
         assert!(!scrubbed.contains("sk-abcdef"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_beeper_source_mapping_and_optin_whitelist() {
+        use crate::beeper_adapter::{map_message, map_session};
+
+        let chat = json!({
+            "id": "!room:beeper.com", "title": "北美五金交付群", "network": "WhatsApp",
+            "type": "group", "participants": { "total": 7 }
+        });
+        let session = map_session(&chat);
+        assert_eq!(session.session_id, "beeper:!room:beeper.com");
+        assert!(session.is_group);
+        assert_eq!(session.participant_count, 7);
+
+        let raw = map_message("!room:beeper.com", "北美五金交付群", &json!({
+            "id": "$evt1", "senderID": "@seller:beeper.com", "senderName": "王总",
+            "timestamp": "2026-11-29T10:00:00.000Z", "text": "宁波港 FOB 报价 USD 1.85",
+            "attachments": []
+        }));
+        assert_eq!(raw.source_channel, "beeper");
+        assert_eq!(raw.message_id, "beeper:$evt1");
+        assert_eq!(raw.session_id, "beeper:!room:beeper.com");
+        assert_eq!(raw.msg_type, "text");
+        assert!(raw.timestamp > 1_700_000_000);
+
+        let dir = temp_workspace_dir("beeper");
+        let db_path = dir.join("weslack.db");
+        let mut store = HybridStore::open(&db_path).unwrap();
+        // 默认白名单关闭：未显式授权时拒绝入库，和微信单渠道红线完全一致。
+        assert!(matches!(
+            store.ingest_raw_message(&raw, None),
+            Err(WeSlackError::SessionNotWhitelisted(_))
+        ));
+        store.upsert_session(&raw.session_id, &raw.session_title, true, 7, true, false).unwrap();
+        assert!(store.ingest_raw_message(&raw, None).unwrap().is_some());
+        let hits = store.hybrid_search("宁波港 FOB 报价", Some(&raw.session_id), 5).unwrap();
+        assert_eq!(hits.hits[0].message.message_id, "beeper:$evt1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

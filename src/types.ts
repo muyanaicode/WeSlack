@@ -2,7 +2,8 @@ export type IngestionMode =
   | "wechat_vault"
   | "visual_ocr"
   | "local_staging"
-  | "external_mcp";
+  | "external_mcp"
+  | "beeper_local";
 
 export interface VaultDatabaseItem {
   path: string;
@@ -128,6 +129,8 @@ export interface AppSettings {
   windows_snapshot_dir: string;
   staging_dir: string;
   external_mcp_command: string;
+  beeper_api_base: string;
+  beeper_token_env: string;
   llm_base_url: string;
   llm_model: string;
   llm_api_key_env: string;
