@@ -14,6 +14,7 @@
 - 产出：`crates/weslack-core/src/beeper_adapter.rs`（只读调用本机 `/v1/chats`、`/v1/chats/:id/messages`，映射成既有 `RawChatMessage`）；`rpc.rs` 新增 `beeper_status`/`sync_beeper_sessions`/`sync_beeper_history`；`models.rs` 新增 `BeeperLocal` 摄入模式与 `beeper_api_base`/`beeper_token_env`（令牌只读 env）。
 - 不重复造轮子：白名单 opt-in、四类优雅降级、jieba FTS5 + 向量 RRF、话题聚类/行动项抽取、5 工具只读 MCP 全部复用原管线；不发消息、不回写、不上传原始聊天。
 - 验证：`cargo test --workspace` 6/6（新增映射 + 默认非白名单拒绝 + 入库后混合检索）；`cargo check --manifest-path src-tauri/Cargo.toml` 0 警告；`npm test` 1/1、`npm run build` PASS；`design doctor --strict` 0 错误 0 警告。
+- UI 可见性：`src/App.tsx` 会话选择器显示「微信 · / Beeper ·」来源标识，新增「接入 Beeper」「同步该会话」按钮；顶栏状态改为「全渠道只读伴随」。客户端开始呈现 omni 统一收件箱，而不再只是微信侧边栏。
 - 下一步：把脱敏后的聚类卡/行动项经既有 webhook 连接器推到 ClawOps `/api/v2/local/*`，由 Console `inbox.local_events` 消费；需 owner 确认后联调。
 
 ## 2026-11-27 · WeSlack 开源首版发布与 Cloud Managed 商业模式落地

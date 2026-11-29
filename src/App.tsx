@@ -335,6 +335,47 @@ export function App(): ReactElement {
     );
   };
 
+  const handleSyncBeeperSessions = async () => {
+    setBusyAction("beeper-sessions");
+    const res = await callBackendRpc<{
+      imported: number;
+      sessions: ChatSession[];
+      source: { token_env: string; token_present: boolean };
+    }>("sync_beeper_sessions", { limit: 50 });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setSessions(res.data.sessions);
+    setNoticeBanner(
+      `已从本机 Beeper 网关发现 ${res.data.imported} 个会话（默认未授权，勾选白名单后才读取正文）。`,
+    );
+  };
+
+  const handleSyncBeeperHistory = async () => {
+    if (!activeSessionId.startsWith("beeper:")) return;
+    setBusyAction("beeper-history");
+    const res = await callBackendRpc<{
+      session_id: string;
+      inserted: number;
+      clusters: ThreadClusterCard[];
+      messages: NormalizedMessage[];
+      todos: ActionTodo[];
+    }>("sync_beeper_history", { session_id: activeSessionId, limit: 120 });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setClusters(res.data.clusters);
+    setMessages(res.data.messages);
+    setTodos(res.data.todos);
+    setNoticeBanner(`已从本机同步 ${res.data.inserted} 条消息并重新折叠话题卡。`);
+  };
+
   const handleSyncVaultHistory = async () => {
     if (!activeSessionId) return;
     setBusyAction("vault-history");
@@ -563,10 +604,12 @@ export function App(): ReactElement {
             <h1 className="brand-title">WeSlack</h1>
             <span className="snap-pill">
               {snap?.target_detected
-                ? "已贴靠微信右侧"
-                : vaultStatus?.vault_ready
-                  ? "本地消息源已就绪"
-                  : "只读伴随待命"}
+                ? "已贴靠 · 全渠道只读伴随"
+                : sessions.some((s) => s.session_id.startsWith("beeper:"))
+                  ? "全渠道只读伴随"
+                  : vaultStatus?.vault_ready
+                    ? "本地消息源已就绪"
+                    : "只读伴随待命"}
             </span>
           </div>
 
@@ -615,6 +658,7 @@ export function App(): ReactElement {
               <option value="">选择需要降噪的工作群会话</option>
               {sessions.map((s) => (
                 <option key={s.session_id} value={s.session_id}>
+                  {s.session_id.startsWith("beeper:") ? "Beeper · " : "微信 · "}
                   {s.title}（{s.whitelisted ? `${s.message_count} 条已索引` : "未加入白名单"}）
                 </option>
               ))}
@@ -629,6 +673,25 @@ export function App(): ReactElement {
               disabled={busyAction === "vault-sessions"}
             >
               {busyAction === "vault-sessions" ? "读取中" : "导入本地会话"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-compact"
+            onClick={() => void handleSyncBeeperSessions()}
+            disabled={busyAction === "beeper-sessions"}
+            title="通过本机 Beeper 网关读取多渠道会话（只读）"
+          >
+            {busyAction === "beeper-sessions" ? "接入中" : "接入 Beeper"}
+          </button>
+          {activeSessionId.startsWith("beeper:") && (
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={() => void handleSyncBeeperHistory()}
+              disabled={busyAction === "beeper-history"}
+            >
+              {busyAction === "beeper-history" ? "同步中" : "同步该会话"}
             </button>
           )}
         </div>
