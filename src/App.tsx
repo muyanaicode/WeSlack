@@ -1049,6 +1049,14 @@ export function App(): ReactElement {
                         <button
                           type="button"
                           className="btn btn-compact"
+                          onClick={() => void handleSyncInsight("action", todo.todo_id, `${todo.title}\n${todo.due_hint || ""}`)}
+                          disabled={busyAction === `sync-${todo.todo_id}`}
+                        >
+                          {busyAction === `sync-${todo.todo_id}` ? "同步中" : "预览并同步团队"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-compact"
                           onClick={() => {
                             setEditingTodoId(todo.todo_id);
                             setEditingTodoTitle(todo.title);

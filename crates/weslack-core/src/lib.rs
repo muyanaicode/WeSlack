@@ -252,8 +252,10 @@ mod tests {
             pending_decisions: vec!["确认柜期".into()], message_ids: vec!["m1".into(), "m2".into()],
             start_ts: 1_700_000_000, end_ts: 1_700_003_600, engine_source: "rule".into(),
         };
-        let topic = topic_insight(&card, "secret", "local", 1).unwrap();
+        let topic = topic_insight(&card, "secret", "acc_001", 1, "宁波港客户群").unwrap();
         assert_eq!(topic.privacy.contains_raw_messages, false);
+        assert_eq!(topic.account_id, "acc_001");
+        assert!(!format!("{:?}", topic.source).contains("grp-1"));
         assert!(!format!("{:?}", topic).contains("m1"));
         assert_eq!(topic.topic.as_ref().unwrap().message_count, 2);
 
@@ -268,6 +270,20 @@ mod tests {
         assert!(!format!("{:?}", action).contains("RAW_CANARY"));
         assert!(!format!("{:?}", action).contains("m-raw"));
         assert_eq!(action.action.as_ref().unwrap().status, crate::cloud_events::ActionStatus::Open);
+    }
+
+    #[test]
+    fn test_beeper_loopback_guard_rejects_lookalike_hosts() {
+        use crate::beeper_adapter::BeeperAdapter;
+        use crate::models::AppSettings;
+        std::env::set_var("WESLACK_BEEPER_TOKEN", "test-token");
+        let mut settings = AppSettings::default();
+        settings.beeper_api_base = "http://127.0.0.1.evil.com/v1".into();
+        assert!(BeeperAdapter::from_settings(&settings).is_err());
+        settings.beeper_api_base = "http://127.0.0.1@evil.com/v1".into();
+        assert!(BeeperAdapter::from_settings(&settings).is_err());
+        settings.beeper_api_base = "http://127.0.0.1:23373/v1".into();
+        assert!(BeeperAdapter::from_settings(&settings).is_ok());
     }
 
     #[test]

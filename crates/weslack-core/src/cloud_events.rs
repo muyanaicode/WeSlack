@@ -152,7 +152,7 @@ fn finish(
         entity_id,
         revision,
         kind,
-        account_id: pseudonym(secret, account_id),
+        account_id: account_id.to_string(),
         source,
         topic,
         action,
@@ -184,10 +184,11 @@ pub fn topic_insight(
     secret: &str,
     account_id: &str,
     revision: u64,
+    session_title: &str,
 ) -> Result<CloudInsight> {
     let title = redact_for_cloud(&card.topic_title)?;
     let summary = redact_for_cloud(&card.conclusion)?;
-    let source = source_of(&card.session_id, &card.session_id, secret);
+    let source = source_of(&card.session_id, session_title, secret);
     finish(
         InsightKind::Topic, account_id, source,
         pseudonym(secret, &card.cluster_id), revision,

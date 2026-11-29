@@ -454,6 +454,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let revision = params.get("revision").and_then(|v| v.as_u64()).unwrap_or_else(cloud_events::now_revision);
             let token = std::env::var("WESLACK_EDGE_TOKEN").unwrap_or_default();
             let url = std::env::var("WESLACK_INSIGHT_URL").unwrap_or_default();
+            let account_id = std::env::var("WESLACK_EDGE_ACCOUNT_ID").unwrap_or_else(|_| "local".to_string());
             if token.trim().is_empty() || url.trim().is_empty() {
                 return Err(WeSlackError::WebhookDeliveryFailed(
                     "云端网关未配置（WESLACK_INSIGHT_URL / WESLACK_EDGE_TOKEN）".to_string(),
@@ -465,11 +466,14 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     let cards = store.list_clusters(&session_id)?;
                     let card = cards.into_iter().find(|c| c.cluster_id == id)
                         .ok_or_else(|| WeSlackError::InvalidInput("未找到话题卡".into()))?;
-                    cloud_events::topic_insight(&card, secret, "local", revision)?
+                    let session_title = store.list_sessions()?
+                        .into_iter().find(|s| s.session_id == session_id)
+                        .map(|s| s.title).unwrap_or_else(|| "[会话]".to_string());
+                    cloud_events::topic_insight(&card, secret, account_id.trim(), revision, &session_title)?
                 }
                 "action" => {
                     let todo = store.get_todo(&id)?;
-                    cloud_events::action_insight(&todo, secret, "local", revision)?
+                    cloud_events::action_insight(&todo, secret, account_id.trim(), revision)?
                 }
                 _ => return Err(WeSlackError::InvalidInput("kind 只支持 topic/action".into())),
             };
