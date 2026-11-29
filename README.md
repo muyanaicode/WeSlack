@@ -34,6 +34,8 @@
 
 **多渠道只读源（不改写单渠道本质）**：微信仍走 `wechat-vault` / OCR 零侵入通道；Beeper/Matrix 会话走本机 `beeper-open` 的只读 API（`/v1/chats`、`/v1/chats/:id/messages`）。两者进入同一个 `RawChatMessage` 管线，继续沿用白名单 opt-in、PII 脱敏、Jieba FTS5 + 向量 RRF、话题聚类、行动项抽取与 5 工具只读 MCP。客户端不发消息、不回写任何渠道。
 
+云端同步只上传脱敏后的话题/行动快照（对话标题、摘要、状态、计数），原始聊天、发送人、引用与向量永不离开本机。同步前需在用户确认视图预览。环境变量：`WESLACK_INSIGHT_URL`（ClawOps HTTPS 洞察入口）、`WESLACK_EDGE_TOKEN`（`pb_edge_` 令牌）、`WESLACK_EDGE_ACCOUNT_ID`（网关授权的 opaque 账号 ID）；缺任一即报「云端网关未配置」，不会静默回落。
+
 ---
 
 ## 系统架构

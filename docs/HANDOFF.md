@@ -17,6 +17,7 @@
 - UI 可见性：`src/App.tsx` 会话选择器显示「微信 · / Beeper ·」来源标识，新增「接入 Beeper」「同步该会话」按钮；顶栏状态改为「全渠道只读伴随」。客户端开始呈现 omni 统一收件箱，而不再只是微信侧边栏。
 - 云端闭环：`cloud_events.rs` 实现 `weslack.insight/v1` 封闭 DTO、HMAC 伪匿名、云二次脱敏与 Canary 拒绝；`sync_insight` RPC 在用户预览确认后 POST 到 Edge 洞察入口；UI 话题卡新增「预览并同步团队」；Console 第四栏 `WeSlackInsightPanel` 已接入。提交 `9530c0b`。
 - 验证：`cargo test --workspace` 7/7（新增云契约/Canary/原始字段零泄漏）、Tauri check 0 警告、`npm test` 1/1、`npm run build` PASS、`design doctor --strict` 0 错误；ClawOps 全量 `1036 passed` + gate quick OK；Console `1356 pass/0 fail` + `tsc` + build + modern-web gate 全绿。
+- 云端闭环配置：`WESLACK_INSIGHT_URL` / `WESLACK_EDGE_TOKEN` / `WESLACK_EDGE_ACCOUNT_ID` 三项必填，缺一即返回可恢复错误（不再静默使用 local）。
 - 下一步：端到端真实联调（需 owner 配置 `WESLACK_EDGE_TOKEN`/`WESLACK_INSIGHT_URL` 与 `kind=weslack` 节点）；独立 reviewer 复跑与 AGOS verify。
 
 ## 2026-11-27 · WeSlack 开源首版发布与 Cloud Managed 商业模式落地
