@@ -39,6 +39,9 @@ jobs:
       - name: Design workflow strict gate
         run: ./.design-workflow/bin/design doctor --strict
 
+      - name: Executable architecture & UI invariants lint
+        run: npm run lint:invariants && node scripts/lint-invariants.mjs --selftest
+
       - name: Build frontend assets (required before Tauri generate_context & preview test)
         run: npm run build
 

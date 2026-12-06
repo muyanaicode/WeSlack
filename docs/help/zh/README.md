@@ -14,8 +14,8 @@
 | `ERR_SESSION_NOT_WHITELISTED` | 当前选中的群聊未加入监听白名单 | 打开「设置 → 群聊白名单」，勾选该会话名称并保存，随后重新点击「刷新聚类」。 |
 | `ERR_UIPI_PRIVILEGE_MISMATCH` | 目标聊天窗口以管理员权限运行，系统拦截了普通权限侧边栏的窗口跟随事件 | 退出目标客户端并以普通标准用户身份重新启动，或在顶栏切换为「独立置顶窗口 + 视觉 OCR」模式。 |
 | `ERR_EMBEDDING_DIM_MISMATCH` | 当前模型向量维度与本地检索库既有维度不一致 | 在「设置 → 本地检索库」点击「按新维度重建向量索引」，或恢复原先使用的嵌入模型配置。 |
-| `ERR_LLM_ENDPOINT_UNREACHABLE` | 自定义大模型 API 地址不可达、超时或密钥失效 | 系统已自动切换为本地离线规则提取以保障可用；请前往「设置 → 模型配置」核对 API 地址与密钥余额后点击「测试连接」。 |
-| `ERR_WEBHOOK_DELIVERY_FAILED` | 飞书多维表格或 Notion Webhook 地址校验未通过或网络超时 | 打开「设置 → 外部连接器」，核对 Webhook URL 前缀与字段映射 JSON 模板，点击「发送测试卡片」确认返回 HTTP 200。 |
+| `ERR_LLM_ENDPOINT_UNREACHABLE` | 自定义大模型 API 地址不可达、超时或密钥失效 | 系统已自动切换为本地离线规则提取以保障可用；请前往「设置 → 推理模型与数据流向」核对接口地址与密钥后保存重试。 |
+| `ERR_WEBHOOK_DELIVERY_FAILED` | 飞书多维表格或 Notion Webhook 地址校验未通过或网络超时 | 打开「设置 → 外部连接器」，核对 HTTPS Webhook 地址后保存重试推送（留空可执行本地映射预览）。 |
 | `ERR_MCP_SOURCE_OFFLINE` | 外部只读 MCP 数据源进程未启动或标准输入输出断开 | 检查外部只读 MCP 命令路径是否可执行，或直接切回默认的 `wechat-vault` / 视觉 OCR 模式继续使用。 |
 | `ERR_VAULT_UNAVAILABLE` | 本机 `wechat-vault` 未安装或明文快照目录尚未初始化 | 确认 `~/.local/bin/wechat-vault status` 可用，或在设置中切换为「屏幕视觉 OCR 零侵入兜底模式」。 |
 

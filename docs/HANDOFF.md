@@ -9,6 +9,13 @@
 3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
 
+## 2026-12-06 · 非结构化上下文审计、可执行门禁化与盲评消融剪枝（checkpoint，本地全绿）
+
+- 产出：盘点全仓 18 份非结构化文档/规则/技能，将三条红线、商业事实源、Token/CSS 纯净度、Baseline 兜底、生产 Rust 零 `.unwrap()`、UI 零空 `catch` 及错误码/双语帮助一致性编译为 `scripts/lint-invariants.mjs`（`--selftest` 12/12 变异拦截）与 `crates/weslack-core/tests/invariants.rs`（3 项集成不变量测试），接入 `npm test` 与 CI；修正 `docs/help/{zh,en}/README.md` 幽灵按钮漂移。
+- 盲评消融：以 `export_entry_brief` 为代表任务在 9 个隔离克隆（A 全量 66.2 KB / B 领域 38.4 KB / C 极简 11.1 KB × 3 重复）上完成盲评（6 项客观压力探针 + 独立模型 `gemini-4-hydrogen-high` 盲评 4 分）：三组中位数均 `10.0/10`（0/9 跨仓泄漏；Condition A 中 10 份内部文档/规则/技能打开率 `0/3`），Condition C 输入 token 降 `20.1%`、缓存读取降 `27.2%`、耗时快 `35.1s`。
+- 剪枝与验证：严格执行预注册剪枝规则（增量文本未领先 `≥ 2.0` 分即剪），将 11 份面向智能体的文档/规则/技能原地缩减 `90.0%`（`39,288 B → 3,921 B`，遵循 FM-070 不做 `git rm`）；全量 Rust 13/13、Tauri check 0 警告、`npm test` + `npm run build`、`design doctor --strict`、`verify-modern-web`、`factory-guard.py` 与独立 AGOS verify 全绿。
+- 下一步：如需物理删除 0 打开率冗余说明文件，由人工执行 `git rm`（清单见评估报告）；其余沿用下条业务联调项。
+
 ## 2026-12-06 · 定位重塑 + Cherry-Pick 三槽位模型流向透明与粘贴深析台账（checkpoint，本地全绿，独立审查 PASS）
 
 - 产出：重塑 `README.md` / `docs/PRD.md` / `docs/BUSINESS-MODEL.md` 为「企业 AI 落地前的一线暗数据清洗底座与只读认知副驾驶」；新增 `provider_config.rs`（`local/byok/cloud` 三槽位、仓库外 `~/.weslack/config.json` 原子 `0700/0600`、`PublicProviderSlot` 零密钥回传、精确回环 authority 校验）、`deep_analysis.rs`（`<think>` 剥离、HTTP 400 无 JSON 模式重试、截断预警、离线 `local-rule-v2` 提取 `facts/decisions/problems/risks/people/todos/drafts`）；`storage.rs` + `rpc.rs` 新增 `analysis_entries` 表与 `analyze_text`/`list_entries`/`delete_entry`/`promote_entry_todos`；`src/App.tsx` 新增顶栏实时数据流向披露、四栏分段导航与「粘贴深析」主视图。

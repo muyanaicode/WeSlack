@@ -1,51 +1,24 @@
-# WeSlack DESIGN.md — 设计系统与交互契约
+# WeSlack DESIGN.md
 
-> 唯一 Token 真源为 `design/tokens.css`。生产代码（`src/`）严禁出现裸十六进制色值或硬编码尺寸。
+Token source: `design/tokens.css`. Static style & anti-slop rules are enforced by `scripts/lint-invariants.mjs`.
 
 ## 设计原则
-
-1. **伴随而非打扰（Quiet Sidecar）**：参考 Linear 右侧检视器（Inspector）的高信息密度与克制边线，默认以 `380px` 窄栏静默吸附于桌面微信右侧，不抢夺主聊天窗口注意力。
-2. **一屏唯一焦点**：主工作区默认聚焦「当前会话过去 24 小时话题聚类卡片流」；行动项待办与本地混合检索通过紧凑分段切换，避免多栏并排挤压。
-3. **减法优先与诚实反馈**：删除一切装饰性徽标、渐变横幅与营销辞令；只读采集状态、吸附联动状态与降级占位（语音/合并转发/加密图片）均以真实事实展示。
+Linear single-focus sidecar inspector; no marketing banners in main view.
 
 ## 色彩
-
-- **中性底板**：亮色背景 `--color-bg`（`#F6F7F8`）搭配纯白卡片 `--color-surface`（`#FFFFFF`）；暗色背景 `#111315` 搭配 `#181B1E` 卡片，借助明度差与 `0.5px` 分割线建立层级，不叠加多层厚重阴影。
-- **单一品牌主色**：采用微信生态同源青绿标识色 `--color-brand-mark`（`#07C160`），实心主操作按钮使用对比度达 `4.6:1` 的深青绿 `--color-accent`（`#058843`，暗色 `#22D376` 配深墨字 `#07190F`），确保 WCAG AA 可读性。
-- **严禁事项**：严禁紫蓝渐变、严禁渐变文字、严禁卡片左侧彩色竖条；话题与待办状态一律采用圆点或紧凑语义胶囊表达。
+Defined in `design/tokens.css`.
 
 ## 字体
-
-- **字体家族（2 套）**：界面与中文正文统一使用 `--font-sans`（`PingFang SC` / 系统无衬线），时间戳、快捷键、消息计数与延迟指标使用 `--font-mono`（`SF Mono`）并开启 `font-variant-numeric: tabular-nums`。
-- **字号阶梯（严格 4 档，最小 12px）**：
-  - `--font-size-xs`（`12px`）：时间戳、参与人数、错误码、键盘快捷键。
-  - `--font-size-sm`（`13px`）：聚类摘要正文、待办标题、搜索框与按钮。
-  - `--font-size-md`（`15px`）：话题聚类卡片主标题、模态框标题（行高 `1.22`）。
-  - `--font-size-lg`（`18px`）：侧边栏应用标题（字重 `600`，负字距 `-0.02em`，行高 `1.22`）。
-- **中文折行规范**：正文行高 `1.56`，严禁使用装饰性 `<br>` 或窄 `ch` 强断中文句子，长 URL 与英文型号统一 `overflow-wrap: anywhere`。
+Defined in `design/tokens.css`.
 
 ## 间距
-
-- 严格遵循 `4px / 8px` 节奏（`--space-1: 4px` 至 `--space-8: 32px`）。
-- 侧边栏外边距采用 `--space-3`（`12px`），卡片内边距采用 `--space-3` 或 `--space-4`（`12px / 16px`），同组列表项间距 `--space-2`（`8px`），确保在 `375px` 窄栏下首屏即可完整呈现顶栏状态 + 至少 2 张话题聚类摘要卡。
+Defined in `design/tokens.css`.
 
 ## 组件
-
-- **边线与圆角同心**：结构分割线统一 `--border-hairline`（`0.5px`），表单与交互按钮边框统一 `--border-thin`（`1px`）；外层聚类卡与原生 `<dialog>` 使用 `--radius-lg`（`14px`，配 `--space-2-5: 10px` 内边距），分段导航容器使用 `--radius-md`（`8px`，配 `--space-1: 4px` 内边距），内嵌决策块、原话条目、按钮与输入框统一使用 `--radius-sm`（`4px`），严格满足 `14 - 10 = 4` 与 `8 - 4 = 4`（`inner = outer - padding`）同心几何关系。
-- **图标与下拉控件**：全站采用统一 `1.5px` 描边、圆角端点的内联线性 SVG 图标集（仅 `16px` 与 `20px` 两档）；自定义外观 `<select>` 强制 `appearance: none` 并配唯一 `16px` 右侧内嵌旋转箭头，严禁双箭头。
-- **原生模态框与抽屉**：设置面板与双语帮助手册统一采用 HTML 原生 `<dialog closedby="any">` + `showModal()`，配 `overscroll-behavior: contain` 与 `::backdrop` 轻度遮罩。
+Native `<dialog>`, concentric radii, single chevron `<select>`.
 
 ## 状态
-
-每个核心视图与交互控件完整覆盖以下状态：
-- **Empty（空态）**：未选中白名单群聊或过去 24 小时无新消息时，给出明确的一步引导动作（如「导入示例外贸群消息」或「配置关注白名单」）。
-- **Loading（加载态）**：展示无闪烁脉冲条或按钮加载态，禁用重复提交，绝不使用整屏 shimmer 动画。
-- **Error（自愈错误态）**：展示结构化错误码（如 `ERR_SESSION_NOT_WHITELISTED`、`ERR_WEBHOOK_DELIVERY_FAILED`）、具体失败原因与一键修复按钮，禁止把报错伪装为空态。
-- **Success（成功态）**：展示聚类耗时、混合检索命中分值（BM25 + Vector RRF）或飞书/Notion Webhook 推送回执时间戳。
-- **控件交互态**：完整定义 `default`、`hover`、`focus-visible`（`2px` 偏移清晰焦点环）、`active`、`disabled`。
+`empty / loading / error / success`.
 
 ## 可访问性
-
-- **对比度**：正文与背景对比度 > `11:1`，次级文本 > `4.8:1`，实心按钮白字对比度 > `4.5:1`，满足 WCAG 2.2 AA。
-- **键盘与屏幕阅读器**：所有图标按钮具备明确 `aria-label`；表单校验采用 `:user-invalid` 并在交互失焦后才同步 `aria-invalid` 与 `aria-describedby`，配合单一 `aria-live="polite"` 播报区。
-- **动效偏好**：仅保留 `150ms` 状态过渡；在 `prefers-reduced-motion: reduce` 下自动将 `--motion-duration` 归零。
+WCAG AA contrast, keyboard focus ring, `:user-invalid`, `prefers-reduced-motion`.
