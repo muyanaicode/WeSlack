@@ -1,0 +1,332 @@
+//! 三槽位模型配置与仓库外 0600 密钥持久化（local / byok / cloud）。
+//!
+//! 关键安全契约：
+//! 1. 密钥仅写入仓库外 `~/.weslack/config.json`（或 `WESLACK_CONFIG` 指定路径），权限 0700/0600 原子落盘；
+//! 2. 面向前端的 `PublicProviderSettings` 结构体不含 `api_key` 字段，只回传 `has_key` / `has_saved_key`；
+//! 3. 密码输入框留空保存时保留既有密钥，仅在显式传入 `clear_key: true` 时清除；
+//! 4. `local` 槽位若填写地址，必须严格通过 loopback authority 校验，杜绝误发外网或伪造域绕过。
+
+use crate::error::{Result, WeSlackError};
+use crate::models::{
+    AppSettings, ProviderProtocol, ProviderSlotId, PublicProviderMap, PublicProviderSettings,
+    PublicProviderSlot,
+};
+use crate::security::{
+    extract_url_host, is_loopback_url, resolve_provider_config_path, write_secure_file_atomic,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+
+static CFG_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredProviderSlot {
+    #[serde(rename = "type")]
+    pub provider_type: ProviderProtocol,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub api_key_env: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredProviderSlots {
+    pub local: StoredProviderSlot,
+    pub byok: StoredProviderSlot,
+    pub cloud: StoredProviderSlot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredProviderConfig {
+    #[serde(default)]
+    pub active: ProviderSlotId,
+    pub providers: StoredProviderSlots,
+}
+
+impl Default for StoredProviderConfig {
+    fn default() -> Self {
+        let local_model = std::env::var("WESLACK_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "local-rule-v2".to_string());
+        Self {
+            active: ProviderSlotId::Local,
+            providers: StoredProviderSlots {
+                local: StoredProviderSlot {
+                    provider_type: ProviderProtocol::Ollama,
+                    base_url: String::new(),
+                    model: local_model,
+                    api_key: String::new(),
+                    api_key_env: String::new(),
+                },
+                byok: StoredProviderSlot {
+                    provider_type: ProviderProtocol::Openai,
+                    base_url: "https://api.deepseek.com/v1".to_string(),
+                    model: "deepseek-chat".to_string(),
+                    api_key: String::new(),
+                    api_key_env: "DEEPSEEK_API_KEY".to_string(),
+                },
+                cloud: StoredProviderSlot {
+                    provider_type: ProviderProtocol::Openai,
+                    base_url: String::new(),
+                    model: "weslack-cloud-pro".to_string(),
+                    api_key: String::new(),
+                    api_key_env: "WESLACK_CLOUD_API_KEY".to_string(),
+                },
+            },
+        }
+    }
+}
+
+impl StoredProviderConfig {
+    pub fn active_slot(&self) -> &StoredProviderSlot {
+        match self.active {
+            ProviderSlotId::Local => &self.providers.local,
+            ProviderSlotId::Byok => &self.providers.byok,
+            ProviderSlotId::Cloud => &self.providers.cloud,
+        }
+    }
+}
+
+pub fn resolve_slot_api_key(slot: &StoredProviderSlot) -> Option<String> {
+    let saved = slot.api_key.trim();
+    if !saved.is_empty() {
+        return Some(saved.to_string());
+    }
+    let env_name = slot.api_key_env.trim();
+    if !env_name.is_empty() {
+        if let Ok(val) = std::env::var(env_name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn load_provider_config(fallback: Option<&AppSettings>) -> StoredProviderConfig {
+    let path = resolve_provider_config_path();
+    load_provider_config_from(&path, fallback)
+}
+
+pub fn load_provider_config_from(path: &Path, fallback: Option<&AppSettings>) -> StoredProviderConfig {
+    let mut cfg = StoredProviderConfig::default();
+    if let Some(app) = fallback {
+        if !app.llm_base_url.trim().is_empty() {
+            cfg.providers.byok.base_url = app.llm_base_url.trim().to_string();
+        }
+        if !app.llm_model.trim().is_empty() {
+            cfg.providers.byok.model = app.llm_model.trim().to_string();
+        }
+        if !app.llm_api_key_env.trim().is_empty() {
+            cfg.providers.byok.api_key_env = app.llm_api_key_env.trim().to_string();
+        }
+    }
+
+    let Ok(raw) = fs::read_to_string(path) else {
+        return cfg;
+    };
+    let Ok(saved) = serde_json::from_str::<Value>(&raw) else {
+        return cfg;
+    };
+
+    if let Some(active_str) = saved.get("active").and_then(|v| v.as_str()) {
+        cfg.active = match active_str {
+            "local" => ProviderSlotId::Local,
+            "byok" => ProviderSlotId::Byok,
+            "cloud" => ProviderSlotId::Cloud,
+            _ => cfg.active,
+        };
+    }
+
+    if let Some(provs) = saved.get("providers").and_then(|v| v.as_object()) {
+        merge_saved_slot(&mut cfg.providers.local, provs.get("local"), false);
+        merge_saved_slot(&mut cfg.providers.byok, provs.get("byok"), true);
+        merge_saved_slot(&mut cfg.providers.cloud, provs.get("cloud"), true);
+    }
+
+    cfg
+}
+
+fn merge_saved_slot(dst: &mut StoredProviderSlot, src: Option<&Value>, allow_key: bool) {
+    let Some(obj) = src.and_then(|v| v.as_object()) else {
+        return;
+    };
+    if let Some(v) = obj.get("base_url").and_then(|x| x.as_str()) {
+        dst.base_url = v.trim().to_string();
+    }
+    if let Some(v) = obj.get("model").and_then(|x| x.as_str()) {
+        dst.model = v.trim().to_string();
+    }
+    if let Some(v) = obj.get("api_key_env").and_then(|x| x.as_str()) {
+        dst.api_key_env = v.trim().to_string();
+    }
+    if allow_key {
+        if let Some(v) = obj.get("api_key").and_then(|x| x.as_str()) {
+            dst.api_key = v.trim().to_string();
+        }
+    }
+}
+
+pub fn save_provider_config(cfg: &StoredProviderConfig) -> Result<()> {
+    let path = resolve_provider_config_path();
+    save_provider_config_to(&path, cfg)
+}
+
+pub fn save_provider_config_to(path: &Path, cfg: &StoredProviderConfig) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(cfg)
+        .map_err(|e| WeSlackError::StorageIo(format!("序列化模型配置失败: {}", e)))?;
+    write_secure_file_atomic(path, &bytes)
+}
+
+pub fn to_public_settings(cfg: &StoredProviderConfig) -> PublicProviderSettings {
+    let to_slot = |s: &StoredProviderSlot| {
+        let has_saved_key = !s.api_key.trim().is_empty();
+        let has_key = resolve_slot_api_key(s).is_some();
+        PublicProviderSlot {
+            provider_type: s.provider_type,
+            base_url: s.base_url.clone(),
+            model: s.model.clone(),
+            api_key_env: s.api_key_env.clone(),
+            has_key,
+            has_saved_key,
+        }
+    };
+
+    let active_slot = cfg.active_slot();
+    let leaves_computer = cfg.active != ProviderSlotId::Local;
+    let destination_host = if leaves_computer {
+        extract_url_host(&active_slot.base_url)
+    } else if !active_slot.base_url.trim().is_empty() {
+        extract_url_host(&active_slot.base_url)
+    } else {
+        None
+    };
+
+    let active_model = if active_slot.model.trim().is_empty() {
+        match cfg.active {
+            ProviderSlotId::Local => "local-rule-v2".to_string(),
+            ProviderSlotId::Byok | ProviderSlotId::Cloud => String::new(),
+        }
+    } else {
+        active_slot.model.clone()
+    };
+
+    PublicProviderSettings {
+        active: cfg.active,
+        leaves_computer,
+        destination_host,
+        active_model,
+        providers: PublicProviderMap {
+            local: to_slot(&cfg.providers.local),
+            byok: to_slot(&cfg.providers.byok),
+            cloud: to_slot(&cfg.providers.cloud),
+        },
+    }
+}
+
+pub fn update_provider_config(
+    patch: &Value,
+    fallback: Option<&AppSettings>,
+) -> Result<StoredProviderConfig> {
+    let path = resolve_provider_config_path();
+    update_provider_config_at(&path, patch, fallback)
+}
+
+pub fn update_provider_config_at(
+    path: &Path,
+    patch: &Value,
+    fallback: Option<&AppSettings>,
+) -> Result<StoredProviderConfig> {
+    let Some(obj) = patch.as_object() else {
+        return Err(WeSlackError::InvalidInput("模型设置必须是合法 JSON 对象".into()));
+    };
+    let _guard = CFG_LOCK
+        .lock()
+        .map_err(|_| WeSlackError::StorageIo("配置锁异常".into()))?;
+    let mut cfg = load_provider_config_from(path, fallback);
+
+    if let Some(active_str) = obj.get("active").and_then(|v| v.as_str()) {
+        cfg.active = match active_str {
+            "local" => ProviderSlotId::Local,
+            "byok" => ProviderSlotId::Byok,
+            "cloud" => ProviderSlotId::Cloud,
+            other => {
+                return Err(WeSlackError::InvalidInput(format!(
+                    "不支持的模型槽位: {}",
+                    other
+                )))
+            }
+        };
+    }
+
+    if let Some(provs) = obj.get("providers").and_then(|v| v.as_object()) {
+        apply_slot_patch("local", &mut cfg.providers.local, provs.get("local"), false)?;
+        apply_slot_patch("byok", &mut cfg.providers.byok, provs.get("byok"), true)?;
+        apply_slot_patch("cloud", &mut cfg.providers.cloud, provs.get("cloud"), true)?;
+    }
+
+    save_provider_config_to(path, &cfg)?;
+    Ok(cfg)
+}
+
+fn apply_slot_patch(
+    name: &str,
+    cur: &mut StoredProviderSlot,
+    incoming: Option<&Value>,
+    allow_key: bool,
+) -> Result<()> {
+    let Some(obj) = incoming.and_then(|v| v.as_object()) else {
+        return Ok(());
+    };
+    if let Some(v) = obj.get("base_url").and_then(|x| x.as_str()) {
+        cur.base_url = v.trim().to_string();
+    }
+    if let Some(v) = obj.get("model").and_then(|x| x.as_str()) {
+        cur.model = v.trim().to_string();
+    }
+    if let Some(v) = obj.get("api_key_env").and_then(|x| x.as_str()) {
+        cur.api_key_env = v.trim().to_string();
+    }
+    if allow_key {
+        let clear = obj
+            .get("clear_key")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        if clear {
+            cur.api_key.clear();
+        } else if let Some(k) = obj.get("api_key").and_then(|x| x.as_str()) {
+            let trimmed = k.trim();
+            // 留空保留已存密钥，仅在用户输入新密钥时更新
+            if !trimmed.is_empty() {
+                cur.api_key = trimmed.to_string();
+            }
+        }
+    } else {
+        cur.api_key.clear();
+    }
+
+    if !cur.base_url.is_empty() {
+        if !(cur.base_url.starts_with("http://") || cur.base_url.starts_with("https://")) {
+            return Err(WeSlackError::InvalidInput(format!(
+                "{} 槽位的接口地址必须以 http:// 或 https:// 开头",
+                name
+            )));
+        }
+        if name == "local" && !is_loopback_url(&cur.base_url, false) {
+            return Err(WeSlackError::InvalidInput(
+                "本机槽位地址仅允许 http://127.0.0.1 或 http://localhost 回环端点".into(),
+            ));
+        }
+    }
+    Ok(())
+}

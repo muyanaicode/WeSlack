@@ -5,10 +5,14 @@ use crate::connectors::{
     build_cluster_webhook_payload, build_feishu_todo_payload, build_notion_todo_payload,
     deliver_webhook_json,
 };
+use crate::deep_analysis::analyze_pasted_text;
 use crate::degrade::VisualOcrDeduplicator;
 use crate::demo_seed::seed_demo_workspace;
 use crate::error::{Result, WeSlackError};
-use crate::models::{AppSettings, RawChatMessage};
+use crate::models::{ActionTodo, AppSettings, RawChatMessage, TodoCategory};
+use crate::provider_config::{
+    load_provider_config, to_public_settings, update_provider_config,
+};
 use crate::storage::HybridStore;
 use crate::vault_adapter::WechatVaultAdapter;
 use crate::window_tracker::probe_desktop_wechat_snap;
@@ -63,6 +67,9 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let snap = probe_desktop_wechat_snap(390);
             let vault = build_vault_adapter(&settings);
             let vault_status = vault.status();
+            let provider_cfg = load_provider_config(Some(&settings));
+            let provider_settings = to_public_settings(&provider_cfg);
+            let entries = store.list_analysis_entries("", 50)?;
             Ok(json!({
                 "sessions": sessions,
                 "active_session_id": active_sid,
@@ -70,6 +77,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "messages": messages,
                 "todos": todos,
                 "settings": settings,
+                "provider_settings": provider_settings,
+                "entries": entries,
                 "snap": snap,
                 "vault_status": vault_status,
                 "total_indexed": store.total_whitelisted_messages()?
@@ -500,6 +509,133 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 &serde_json::json!({ "synced_at": chrono::Utc::now().to_rfc3339(), "entity_id": insight.entity_id }).to_string(),
             )?;
             Ok(serde_json::to_value(insight).unwrap_or_default())
+        }
+        "get_provider_settings" => {
+            let settings = store.load_settings()?;
+            let cfg = load_provider_config(Some(&settings));
+            Ok(serde_json::to_value(to_public_settings(&cfg)).unwrap_or_default())
+        }
+        "save_provider_settings" => {
+            let mut settings = store.load_settings()?;
+            let patch = params.get("provider_settings").unwrap_or(params);
+            let updated = update_provider_config(patch, Some(&settings))?;
+            // 同步非敏感元数据到 AppSettings 以兼容旧视图字段（绝不写入 api_key）
+            if !updated.providers.byok.base_url.is_empty() {
+                settings.llm_base_url = updated.providers.byok.base_url.clone();
+            }
+            if !updated.providers.byok.model.is_empty() {
+                settings.llm_model = updated.providers.byok.model.clone();
+            }
+            if !updated.providers.byok.api_key_env.is_empty() {
+                settings.llm_api_key_env = updated.providers.byok.api_key_env.clone();
+            }
+            let _ = store.save_settings(&settings);
+            Ok(serde_json::to_value(to_public_settings(&updated)).unwrap_or_default())
+        }
+        "analyze_text" => {
+            let text = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let chat = params
+                .get("chat")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let settings = store.load_settings()?;
+            let draft = analyze_pasted_text(chat, text, &settings)?;
+            let entry = store.save_analysis_entry(&draft)?;
+            let entries = store.list_analysis_entries("", 50)?;
+            Ok(json!({
+                "entry": entry,
+                "entries": entries
+            }))
+        }
+        "list_entries" => {
+            let query = params
+                .get("query")
+                .or_else(|| params.get("q"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            let entries = store.list_analysis_entries(query, limit)?;
+            Ok(json!({ "entries": entries }))
+        }
+        "delete_entry" => {
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| WeSlackError::InvalidInput("缺少有效的归档 id".into()))?;
+            let deleted = store.delete_analysis_entry(id)?;
+            Ok(json!({ "deleted": deleted }))
+        }
+        "promote_entry_todos" => {
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| WeSlackError::InvalidInput("缺少有效的归档 id".into()))?;
+            let entry = store.get_analysis_entry(id)?;
+            let archive_sid = "paste-archive";
+            let archive_title = "粘贴深析事实台账";
+            store.upsert_session(archive_sid, archive_title, true, 1, true, false)?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let mut promoted = 0usize;
+            for (idx, item) in entry.todos.iter().enumerate() {
+                if item.task.trim().is_empty() {
+                    continue;
+                }
+                let lower = item.task.to_lowercase();
+                let category = if lower.contains("报价")
+                    || lower.contains("单价")
+                    || lower.contains("usd")
+                    || lower.contains("rmb")
+                    || lower.contains("fob")
+                {
+                    TodoCategory::Quote
+                } else if !item.due.trim().is_empty() {
+                    TodoCategory::Deadline
+                } else {
+                    TodoCategory::Commitment
+                };
+                let todo = ActionTodo {
+                    todo_id: format!("todo-entry-{}-{}", entry.id, idx + 1),
+                    session_id: archive_sid.to_string(),
+                    session_title: if entry.chat.trim().is_empty() {
+                        archive_title.to_string()
+                    } else {
+                        entry.chat.clone()
+                    },
+                    title: if item.who.trim().is_empty() {
+                        item.task.clone()
+                    } else {
+                        format!("{}：{}", item.who.trim(), item.task.trim())
+                    },
+                    category,
+                    due_hint: if item.due.trim().is_empty() {
+                        None
+                    } else {
+                        Some(item.due.trim().to_string())
+                    },
+                    amount_hint: None,
+                    owner_name: if item.who.trim().is_empty() {
+                        "待分配".to_string()
+                    } else {
+                        item.who.trim().to_string()
+                    },
+                    completed: false,
+                    source_message_id: format!("entry-{}", entry.id),
+                    source_excerpt: entry.summary.clone(),
+                    pushed_targets: Vec::new(),
+                    created_at: now_ts + idx as i64,
+                };
+                store.upsert_todo(&todo)?;
+                promoted += 1;
+            }
+            Ok(json!({
+                "promoted": promoted,
+                "session_id": archive_sid,
+                "todos": store.list_todos(Some(archive_sid))?,
+                "sessions": store.list_sessions()?
+            }))
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),
     }

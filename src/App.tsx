@@ -1,4 +1,12 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactElement } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactElement,
+} from "react";
 import {
   IconAlert,
   IconChevronDown,
@@ -15,6 +23,7 @@ import { callBackendRpc } from "./lib/bridge";
 import { attachDialogEnhancements, initFormValidationAriaSync } from "./lib/modernWebEnhancements";
 import type {
   ActionTodo,
+  AnalysisEntry,
   AppSettings,
   BootstrapPayload,
   ChatSession,
@@ -22,6 +31,8 @@ import type {
   DegradationKind,
   HybridSearchResponse,
   NormalizedMessage,
+  ProviderSlotId,
+  PublicProviderSettings,
   SelfHealingError,
   SidecarSnapPlan,
   ThreadClusterCard,
@@ -31,7 +42,110 @@ import type {
 
 const CLOUD_CATALOG: CloudCatalog = cloudCatalogJson as CloudCatalog;
 
-type ActiveTab = "clusters" | "todos" | "search";
+type ActiveTab = "clusters" | "deep" | "todos" | "search";
+
+interface ProviderDraftState {
+  active: ProviderSlotId;
+  providers: Record<
+    ProviderSlotId,
+    {
+      base_url: string;
+      model: string;
+      api_key_env: string;
+      api_key: string;
+      clear_key: boolean;
+    }
+  >;
+}
+
+const PROVIDER_META: Record<
+  ProviderSlotId,
+  { title: string; hint: string; urlPlaceholder: string; modelPlaceholder: string }
+> = {
+  local: {
+    title: "本机离线处理（默认推荐）",
+    hint: "留空地址即运行内置确定性规则引擎，数据不出本机；也可填本机回环推理地址（如 http://127.0.0.1:11434）。",
+    urlPlaceholder: "留空使用内置规则引擎，或填 http://127.0.0.1:11434",
+    modelPlaceholder: "local-rule-v2",
+  },
+  byok: {
+    title: "自有模型接口（BYO-Key）",
+    hint: "支持 DeepSeek、通义千问、OpenRouter、Together、vLLM、LM Studio 等任意 OpenAI 兼容接口；出站前自动脱敏手机号、卡号与密钥。",
+    urlPlaceholder: "https://api.deepseek.com/v1",
+    modelPlaceholder: "deepseek-chat",
+  },
+  cloud: {
+    title: "WeSlack Cloud（托管网关）",
+    hint: "免折腾模型配置，指向托管推理网关地址与访问令牌；本地脱敏后流式推理，服务端零留存。",
+    urlPlaceholder: "https://cloud.weslack.example/v1",
+    modelPlaceholder: "weslack-cloud-pro",
+  },
+};
+
+function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState {
+  return {
+    active: ps.active,
+    providers: {
+      local: {
+        base_url: ps.providers.local.base_url,
+        model: ps.providers.local.model,
+        api_key_env: ps.providers.local.api_key_env,
+        api_key: "",
+        clear_key: false,
+      },
+      byok: {
+        base_url: ps.providers.byok.base_url,
+        model: ps.providers.byok.model,
+        api_key_env: ps.providers.byok.api_key_env,
+        api_key: "",
+        clear_key: false,
+      },
+      cloud: {
+        base_url: ps.providers.cloud.base_url,
+        model: ps.providers.cloud.model,
+        api_key_env: ps.providers.cloud.api_key_env,
+        api_key: "",
+        clear_key: false,
+      },
+    },
+  };
+}
+
+function describeDataDestination(ps: PublicProviderSettings | null): {
+  text: string;
+  remote: boolean;
+} {
+  if (!ps || ps.active === "local") {
+    const hasLoopback = Boolean(ps?.providers.local.base_url.trim());
+    const modelName = ps?.active_model || "local-rule-v2";
+    return {
+      text: hasLoopback
+        ? `数据流向：仅在本机回环接口处理（${ps?.destination_host ?? "127.0.0.1"} / ${modelName}），原始文本与微信记录不出本机。`
+        : `数据流向：仅在本机离线处理（内置规则引擎 ${modelName}），任何文本与微信记录均不离开本机。`,
+      remote: false,
+    };
+  }
+  const slotLabel = ps.active === "cloud" ? "托管网关" : "自有接口";
+  const host = ps.destination_host ?? "尚未填写接口地址";
+  const modelSuffix = ps.active_model ? `（${ps.active_model}）` : "";
+  return {
+    text: `数据流向：分析文本经本地脱敏后发送至${slotLabel} ${host}${modelSuffix} 推理，微信原始库仍留存本机。`,
+    remote: true,
+  };
+}
+
+function entryKindLabel(kind: string): string {
+  switch (kind) {
+    case "chat":
+      return "群聊/对话";
+    case "notes":
+      return "备忘/纪要";
+    case "article":
+      return "文档/复盘";
+    default:
+      return "业务记录";
+  }
+}
 
 function formatClock(unixSeconds: number): string {
   const d = new Date(unixSeconds * 1000);
@@ -83,6 +197,15 @@ export function App(): ReactElement {
   const [messages, setMessages] = useState<NormalizedMessage[]>([]);
   const [todos, setTodos] = useState<ActionTodo[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [providerSettings, setProviderSettings] = useState<PublicProviderSettings | null>(null);
+  const [providerDraft, setProviderDraft] = useState<ProviderDraftState | null>(null);
+  const [entries, setEntries] = useState<AnalysisEntry[]>([]);
+  const [pasteChat, setPasteChat] = useState<string>("");
+  const [pasteText, setPasteText] = useState<string>("");
+  const [pasteStatus, setPasteStatus] = useState<string>("");
+  const [archiveQuery, setArchiveQuery] = useState<string>("");
+  const [expandedEntryId, setExpandedEntryId] = useState<number | null>(null);
+  const [copiedDraftKey, setCopiedDraftKey] = useState<string | null>(null);
   const [snap, setSnap] = useState<SidecarSnapPlan | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusReport | null>(null);
   const [totalIndexed, setTotalIndexed] = useState<number>(0);
@@ -118,16 +241,22 @@ export function App(): ReactElement {
   const helpDialogRef = useRef<HTMLDialogElement | null>(null);
   const cloudDialogRef = useRef<HTMLDialogElement | null>(null);
   const waitlistEmailRef = useRef<HTMLInputElement | null>(null);
+  const pasteFormRef = useRef<HTMLFormElement | null>(null);
+  const pasteTextRef = useRef<HTMLTextAreaElement | null>(null);
+  const providerFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+  const archiveTimerRef = useRef<number | undefined>(undefined);
 
   const settingsTitleId = useId();
   const helpTitleId = useId();
   const cloudTitleId = useId();
+  const pasteFormTitleId = useId();
+  const pasteChatId = useId();
+  const pasteTextId = useId();
+  const archiveQueryId = useId();
   const feishuInputId = useId();
   const feishuErrId = useId();
   const notionInputId = useId();
   const notionErrId = useId();
-  const llmUrlInputId = useId();
-  const llmUrlErrId = useId();
   const dimInputId = useId();
   const dimErrId = useId();
   const waitlistEmailId = useId();
@@ -179,6 +308,12 @@ export function App(): ReactElement {
     const d = res.data;
     setSessions(d.sessions);
     setSettings(d.settings);
+    setProviderSettings(d.provider_settings);
+    setProviderDraft(toProviderDraft(d.provider_settings));
+    setEntries(d.entries ?? []);
+    if ((d.entries ?? []).length > 0) {
+      setExpandedEntryId(d.entries[0].id);
+    }
     setSnap(d.snap);
     setVaultStatus(d.vault_status);
     setTotalIndexed(d.total_indexed);
@@ -498,6 +633,18 @@ export function App(): ReactElement {
     setSearchResult(res.data);
   };
 
+  const openSettingsModal = (scrollToProviders = false) => {
+    if (providerSettings) {
+      setProviderDraft(toProviderDraft(providerSettings));
+    }
+    settingsDialogRef.current?.showModal();
+    if (scrollToProviders) {
+      window.requestAnimationFrame(() => {
+        providerFieldsetRef.current?.scrollIntoView({ block: "start" });
+      });
+    }
+  };
+
   const handleSaveSettings = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!settings) return;
@@ -505,16 +652,138 @@ export function App(): ReactElement {
     const res = await callBackendRpc<{ settings: AppSettings }>("save_settings", {
       settings,
     });
-    setBusyAction(null);
     if (!res.ok) {
+      setBusyAction(null);
       setErrorState(res.error);
       settingsDialogRef.current?.close();
       return;
     }
-    setSettings(res.data.settings);
+    let nextSettings = res.data.settings;
+    if (providerDraft) {
+      const provRes = await callBackendRpc<PublicProviderSettings>("save_provider_settings", {
+        provider_settings: providerDraft,
+      });
+      if (!provRes.ok) {
+        setBusyAction(null);
+        setErrorState(provRes.error);
+        settingsDialogRef.current?.close();
+        return;
+      }
+      setProviderSettings(provRes.data);
+      setProviderDraft(toProviderDraft(provRes.data));
+      nextSettings = {
+        ...nextSettings,
+        llm_base_url: provRes.data.providers.byok.base_url || nextSettings.llm_base_url,
+        llm_model: provRes.data.providers.byok.model || nextSettings.llm_model,
+        llm_api_key_env: provRes.data.providers.byok.api_key_env || nextSettings.llm_api_key_env,
+      };
+    }
+    setBusyAction(null);
+    setSettings(nextSettings);
     setErrorState(null);
-    setNoticeBanner("本地白名单、模型与外部连接器配置已保存。");
+    setNoticeBanner("本地白名单、三槽位模型与外部连接器配置已保存。");
     settingsDialogRef.current?.close();
+  };
+
+  const handleAnalyzePaste = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const trimmed = pasteText.trim();
+    if (!trimmed) {
+      setPasteStatus("请先粘贴需要清洗或深析的文本内容。");
+      pasteTextRef.current?.focus();
+      return;
+    }
+    setBusyAction("analyze-paste");
+    setPasteStatus("正在提取结构化事实、决策、风险与待办...");
+    const res = await callBackendRpc<{ entry: AnalysisEntry; entries: AnalysisEntry[] }>(
+      "analyze_text",
+      { chat: pasteChat.trim(), text: trimmed },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setPasteStatus(res.error.message);
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setEntries(res.data.entries);
+    setExpandedEntryId(res.data.entry.id);
+    setPasteText("");
+    setPasteStatus("已生成事实台账并存入本机记录。");
+  };
+
+  const handlePasteTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+        return;
+      }
+      e.preventDefault();
+      pasteFormRef.current?.requestSubmit();
+    }
+  };
+
+  const loadArchiveEntries = async (query: string) => {
+    const res = await callBackendRpc<{ entries: AnalysisEntry[] }>("list_entries", {
+      query: query.trim(),
+      limit: 50,
+    });
+    if (res.ok) {
+      setEntries(res.data.entries);
+    }
+  };
+
+  const handleArchiveQueryChange = (val: string) => {
+    setArchiveQuery(val);
+    window.clearTimeout(archiveTimerRef.current);
+    archiveTimerRef.current = window.setTimeout(() => {
+      void loadArchiveEntries(val);
+    }, 250);
+  };
+
+  const handleDeleteEntry = async (id: number) => {
+    if (!window.confirm("确定删除这条本地台账记录吗？删除后无法恢复。")) return;
+    const res = await callBackendRpc<{ deleted: boolean }>("delete_entry", { id });
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setEntries((prev) => prev.filter((item) => item.id !== id));
+    if (expandedEntryId === id) {
+      setExpandedEntryId(null);
+    }
+  };
+
+  const handlePromoteEntryTodos = async (id: number) => {
+    setBusyAction(`promote-${id}`);
+    const res = await callBackendRpc<{
+      promoted: number;
+      session_id: string;
+      todos: ActionTodo[];
+      sessions: ChatSession[];
+    }>("promote_entry_todos", { id });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setSessions(res.data.sessions);
+    setActiveSessionId(res.data.session_id);
+    setTodos(res.data.todos);
+    setNoticeBanner(`已将 ${res.data.promoted} 条台账待办转入行动待办看板，可直接推送飞书或 Notion。`);
+  };
+
+  const handleCopyDraft = async (draftKey: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedDraftKey(draftKey);
+      window.setTimeout(() => {
+        setCopiedDraftKey((cur) => (cur === draftKey ? null : cur));
+      }, 1600);
+    } catch (err) {
+      console.error("[WeSlack] copy draft failed:", err);
+      setPasteStatus("剪贴板复制失败，请手动选中建议文本复制。");
+    }
   };
 
   const handleRebuildVectors = async () => {
@@ -604,6 +873,7 @@ export function App(): ReactElement {
   };
 
   const helpBundle = HELP_BUNDLES[helpLang];
+  const destination = describeDataDestination(providerSettings);
   const showContextDrawer = tab === "clusters" && contextExpanded;
   const scopedMessages =
     highlightedMessageIds.size > 0
@@ -642,7 +912,7 @@ export function App(): ReactElement {
               type="button"
               className="btn btn-compact"
               aria-label="打开本地设置"
-              onClick={() => settingsDialogRef.current?.showModal()}
+              onClick={() => openSettingsModal(false)}
             >
               <IconSettings size={16} />
               <span>设置</span>
@@ -659,6 +929,20 @@ export function App(): ReactElement {
           </div>
         </div>
 
+        <div
+          className={`destination-bar ${destination.remote ? "destination-bar-remote" : ""}`}
+          data-testid="data-destination"
+        >
+          <span className="destination-text">{destination.text}</span>
+          <button
+            type="button"
+            className="btn btn-compact"
+            onClick={() => openSettingsModal(true)}
+          >
+            切换模型
+          </button>
+        </div>
+
         <div className="session-bar">
           <label htmlFor="session-select" className="visually-hidden">
             选择关注会话
@@ -673,7 +957,11 @@ export function App(): ReactElement {
               <option value="">选择需要降噪的工作群会话</option>
               {sessions.map((s) => (
                 <option key={s.session_id} value={s.session_id}>
-                  {s.session_id.startsWith("beeper:") ? "Beeper · " : "微信 · "}
+                  {s.session_id.startsWith("beeper:")
+                    ? "Beeper · "
+                    : s.session_id === "paste-archive"
+                      ? "深析 · "
+                      : "微信 · "}
                   {s.title}（{s.whitelisted ? `${s.message_count} 条已索引` : "未加入白名单"}）
                 </option>
               ))}
@@ -721,6 +1009,19 @@ export function App(): ReactElement {
           >
             <span>话题聚类</span>
             <span className="count-pill">{clusters.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === "deep"}
+            onClick={() => {
+              setTab("deep");
+              setContextExpanded(false);
+            }}
+          >
+            <span>粘贴深析</span>
+            <span className="count-pill">{entries.length}</span>
           </button>
           <button
             type="button"
@@ -826,13 +1127,13 @@ export function App(): ReactElement {
             <button
               type="button"
               className="btn btn-compact"
-              onClick={() => settingsDialogRef.current?.showModal()}
+              onClick={() => openSettingsModal(false)}
             >
               打开设置核查
             </button>
           </div>
         </section>
-      ) : !activeSessionId && tab !== "search" ? (
+      ) : !activeSessionId && tab !== "search" && tab !== "deep" ? (
         <section className="surface-card" data-testid="state-empty">
           <h2 className="card-title">尚未选择监听中的工作群</h2>
           <p className="body-copy">
@@ -948,6 +1249,363 @@ export function App(): ReactElement {
                           </button>
                         </div>
                       </article>
+                    );
+                  })
+                )}
+              </>
+            )}
+
+            {tab === "deep" && (
+              <>
+                <form
+                  ref={pasteFormRef}
+                  className="surface-card"
+                  onSubmit={(e) => void handleAnalyzePaste(e)}
+                  aria-labelledby={pasteFormTitleId}
+                >
+                  <div className="card-header">
+                    <h2 id={pasteFormTitleId} className="card-title">
+                      粘贴非结构化文本深析与事实定版
+                    </h2>
+                    <span className="muted-copy">微信议价 / 语音转写 / 手机备忘 / 审批导出</span>
+                  </div>
+
+                  <div className="field-group">
+                    <label htmlFor={pasteChatId} className="field-label">
+                      来源标题或群聊名称
+                    </label>
+                    <input
+                      id={pasteChatId}
+                      name="chat"
+                      type="text"
+                      maxLength={200}
+                      className="text-input"
+                      placeholder="例如：五金件报价群 / 李四手机备忘录 / 钉钉历史审批导出"
+                      value={pasteChat}
+                      onChange={(e) => setPasteChat(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="field-group">
+                    <label htmlFor={pasteTextId} className="field-label">
+                      待清洗原始文本（单次上限 12,000 字）
+                    </label>
+                    <textarea
+                      ref={pasteTextRef}
+                      id={pasteTextId}
+                      name="text"
+                      maxLength={12000}
+                      className="textarea-input"
+                      placeholder="粘贴多版本报价群记录、语音转文字或备忘录；按 Cmd/Ctrl + Enter 或点击下方按钮提取定版事实、拍板依据与冲突风险。"
+                      value={pasteText}
+                      onChange={(e) => setPasteText(e.target.value)}
+                      onKeyDown={handlePasteTextareaKeyDown}
+                    />
+                  </div>
+
+                  <div className="topbar-row">
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={busyAction === "analyze-paste"}
+                    >
+                      {busyAction === "analyze-paste" ? "提取保存中" : "提取事实台账并保存"}
+                    </button>
+                    {pasteStatus && (
+                      <span role="status" aria-live="polite" className="muted-copy">
+                        {pasteStatus}
+                      </span>
+                    )}
+                  </div>
+                </form>
+
+                <section className="surface-card">
+                  <div className="card-header">
+                    <h2 className="card-title">本地深析台账记录</h2>
+                    <span className="mono muted-copy">共 {entries.length} 条记录</span>
+                  </div>
+                  <search>
+                    <form
+                      className="search-bar"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void loadArchiveEntries(archiveQuery);
+                      }}
+                    >
+                      <div className="search-input-wrap">
+                        <label htmlFor={archiveQueryId} className="visually-hidden">
+                          检索本地深析台账
+                        </label>
+                        <input
+                          id={archiveQueryId}
+                          name="q"
+                          type="search"
+                          className="text-input"
+                          placeholder="按客户、报价版本、金额、阻塞原因或责任人检索"
+                          value={archiveQuery}
+                          onChange={(e) => handleArchiveQueryChange(e.target.value)}
+                        />
+                      </div>
+                      <button type="submit" className="btn">
+                        <IconSearch size={16} />
+                        <span>筛选记录</span>
+                      </button>
+                    </form>
+                  </search>
+                </section>
+
+                {entries.length === 0 ? (
+                  <section className="surface-card">
+                    <h3 className="card-title">
+                      {archiveQuery.trim() ? "没有匹配该关键词的台账记录" : "暂无深析台账记录"}
+                    </h3>
+                    <p className="body-copy">
+                      在上方粘贴任意群聊、备忘或审批片段即可生成带定版事实与风险预警的结构化记录。
+                    </p>
+                  </section>
+                ) : (
+                  entries.map((entry) => {
+                    const dp = entry.deep;
+                    const isOpen = expandedEntryId === entry.id;
+                    return (
+                      <details
+                        key={entry.id}
+                        className="surface-card entry-details"
+                        open={isOpen}
+                        onToggle={(e) => {
+                          const target = e.currentTarget;
+                          if (target.open) {
+                            setExpandedEntryId(entry.id);
+                          } else if (expandedEntryId === entry.id) {
+                            setExpandedEntryId(null);
+                          }
+                        }}
+                      >
+                        <summary className="entry-summary">
+                          <div className="card-header">
+                            <span className="card-title">{entry.chat || "未命名业务片段"}</span>
+                            <span className="mono muted-copy">
+                              {entry.created_at.replace("T", " ").slice(0, 16)}
+                            </span>
+                          </div>
+                          <div className="meta-row">
+                            <span className="tag-badge">{entryKindLabel(dp.kind)}</span>
+                            <span className="mono">{entry.engine_source}</span>
+                            <span>事实 {dp.facts.length}</span>
+                            <span>卡点 {dp.problems.length}</span>
+                            <span>风险 {dp.risks.length}</span>
+                          </div>
+                          <span className="entry-gist">{entry.summary}</span>
+                        </summary>
+
+                        <div className="entry-body">
+                          {entry.warning && (
+                            <p className="warning-note" role="alert">
+                              {entry.warning}
+                            </p>
+                          )}
+
+                          <div className="section-block">
+                            <h3 className="section-heading">核心摘要</h3>
+                            <p className="body-copy">{entry.summary}</p>
+                          </div>
+
+                          {dp.facts.length > 0 && (
+                            <div className="section-block">
+                              <h3 className="section-heading">关键事实与定版数据</h3>
+                              <ul className="decision-box">
+                                {dp.facts.map((fact, idx) => (
+                                  <li key={`f-${entry.id}-${idx}`} className="decision-item">
+                                    <span className="status-dot" aria-hidden="true" />
+                                    <span>{fact}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {dp.risks.length > 0 && (
+                            <div className="section-block">
+                              <h3 className="section-heading">未决风险与冲突预警</h3>
+                              <ul className="decision-box">
+                                {dp.risks.map((risk, idx) => (
+                                  <li key={`r-${entry.id}-${idx}`} className="decision-item">
+                                    <span
+                                      className="status-dot status-dot-warning"
+                                      aria-hidden="true"
+                                    />
+                                    <span>{risk}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {dp.decisions.length > 0 && (
+                            <div className="section-block">
+                              <h3 className="section-heading">已拍板决策与依据</h3>
+                              <ul className="decision-box">
+                                {dp.decisions.map((item, idx) => (
+                                  <li key={`dec-${entry.id}-${idx}`} className="decision-item">
+                                    <span className="status-dot" aria-hidden="true" />
+                                    <span>
+                                      {item.decision}
+                                      {item.reason ? `（依据：${item.reason}）` : ""}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {dp.problems.length > 0 && (
+                            <div className="section-block">
+                              <h3 className="section-heading">阻塞问题与根因</h3>
+                              <ul className="decision-box">
+                                {dp.problems.map((item, idx) => (
+                                  <li key={`p-${entry.id}-${idx}`} className="decision-item">
+                                    <span
+                                      className="status-dot status-dot-warning"
+                                      aria-hidden="true"
+                                    />
+                                    <span>
+                                      {item.issue}
+                                      {item.cause ? `（根因：${item.cause}）` : ""}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {dp.people.length > 0 && (
+                            <div className="section-block">
+                              <h3 className="section-heading">干系人与角色</h3>
+                              <div className="meta-row">
+                                {dp.people.map((person, idx) => (
+                                  <span key={`pe-${entry.id}-${idx}`} className="tag-badge">
+                                    {person.name}
+                                    {person.role ? `（${person.role}）` : ""}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {dp.key_points.length > 0 && (
+                            <div className="section-block">
+                              <h3 className="section-heading">脉络要点</h3>
+                              <ul className="decision-box">
+                                {dp.key_points.map((pt, idx) => (
+                                  <li key={`kp-${entry.id}-${idx}`} className="decision-item">
+                                    <span className="status-dot" aria-hidden="true" />
+                                    <span>{pt}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {dp.takeaways.length > 0 && (
+                            <div className="section-block">
+                              <h3 className="section-heading">复盘结论</h3>
+                              <ul className="decision-box">
+                                {dp.takeaways.map((tk, idx) => (
+                                  <li key={`tk-${entry.id}-${idx}`} className="decision-item">
+                                    <span className="status-dot" aria-hidden="true" />
+                                    <span>{tk}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {entry.todos.length > 0 && (
+                            <div className="section-block">
+                              <div className="card-header">
+                                <h3 className="section-heading">提取待办事项</h3>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-compact"
+                                  disabled={busyAction === `promote-${entry.id}`}
+                                  onClick={() => void handlePromoteEntryTodos(entry.id)}
+                                >
+                                  {busyAction === `promote-${entry.id}`
+                                    ? "转入中"
+                                    : "转入行动待办看板"}
+                                </button>
+                              </div>
+                              <ul className="decision-box">
+                                {entry.todos.map((t, idx) => {
+                                  const meta = [t.who, t.due].filter(Boolean).join(" / ");
+                                  return (
+                                    <li key={`td-${entry.id}-${idx}`} className="decision-item">
+                                      <span className="status-dot" aria-hidden="true" />
+                                      <span>
+                                        {t.task}
+                                        {meta ? `（${meta}）` : ""}
+                                      </span>
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            </div>
+                          )}
+
+                          {entry.drafts.length > 0 && (
+                            <div className="section-block">
+                              <h3 className="section-heading">
+                                人工核对回复建议（仅复制，绝不自动发送）
+                              </h3>
+                              <div className="form-stack">
+                                {entry.drafts.map((draft, idx) => {
+                                  const draftKey = `${entry.id}-${idx}`;
+                                  return (
+                                    <div key={draftKey} className="draft-box">
+                                      <div className="draft-copy">
+                                        <span className="field-label">{draft.tone}</span>
+                                        <p className="body-copy">{draft.text}</p>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        className="btn btn-compact"
+                                        onClick={() => void handleCopyDraft(draftKey, draft.text)}
+                                      >
+                                        {copiedDraftKey === draftKey ? "已复制" : "复制回复"}
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {dp.tags.length > 0 && (
+                            <div className="meta-row">
+                              {dp.tags.map((tag) => (
+                                <span key={`tag-${entry.id}-${tag}`} className="tag-badge">
+                                  {tag}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          <details className="raw-details">
+                            <summary className="raw-summary">查看原始粘贴文本</summary>
+                            <pre className="raw-pre">{entry.raw}</pre>
+                          </details>
+
+                          <div className="card-footer">
+                            <button
+                              type="button"
+                              className="btn btn-compact danger-text"
+                              onClick={() => void handleDeleteEntry(entry.id)}
+                            >
+                              删除该记录
+                            </button>
+                          </div>
+                        </div>
+                      </details>
                     );
                   })
                 )}
@@ -1298,45 +1956,176 @@ export function App(): ReactElement {
               </div>
             </div>
 
-            <div className="field-group">
-              <label htmlFor={llmUrlInputId} className="field-label">
-                OpenAI 兼容模型服务端点（BYO-Key）
-              </label>
-              <span id={`${llmUrlInputId}-hint`} className="field-hint">
-                格式示例：https://api.deepseek.com/v1（密钥通过环境变量名引用，不明文落盘）
-              </span>
-              <input
-                id={llmUrlInputId}
-                type="url"
-                required
-                className="text-input"
-                value={settings.llm_base_url}
-                aria-describedby={`${llmUrlInputId}-hint`}
-                data-error={llmUrlErrId}
-                onChange={(e) => setSettings({ ...settings, llm_base_url: e.target.value })}
-              />
-              <div id={llmUrlErrId} className="field-error">
-                <IconAlert size={16} />
-                <span>请输入以 https:// 开头的有效模型 API 地址。</span>
-              </div>
-            </div>
+            {providerDraft && providerSettings && (
+              <fieldset ref={providerFieldsetRef} className="provider-fieldset">
+                <legend className="field-label">推理模型与数据流向（三选一）</legend>
+                <span className="field-hint">
+                  密钥仅以 0600 权限保存在仓库外 ~/.weslack/config.json，浏览器永远不会回读明文；密码框留空保存将保留原密钥。
+                </span>
+                {(["local", "byok", "cloud"] as ProviderSlotId[]).map((slotId) => {
+                  const meta = PROVIDER_META[slotId];
+                  const draft = providerDraft.providers[slotId];
+                  const savedInfo = providerSettings.providers[slotId];
+                  const isActive = providerDraft.active === slotId;
+                  return (
+                    <div
+                      key={slotId}
+                      className={`provider-card ${isActive ? "provider-card-active" : ""}`}
+                    >
+                      <label className="radio-label">
+                        <input
+                          type="radio"
+                          name="active_provider"
+                          className="radio-input"
+                          value={slotId}
+                          checked={isActive}
+                          onChange={() =>
+                            setProviderDraft({ ...providerDraft, active: slotId })
+                          }
+                        />
+                        <span>{meta.title}</span>
+                      </label>
+                      <span className="field-hint">{meta.hint}</span>
 
-            <div className="field-group">
-              <label htmlFor="llm-key-env-input" className="field-label">
-                模型密钥环境变量名
-              </label>
-              <span className="field-hint">
-                运行时从环境变量读取，断网或未配置时自动采用本地语境规则提取。
-              </span>
-              <input
-                id="llm-key-env-input"
-                type="text"
-                required
-                className="text-input mono"
-                value={settings.llm_api_key_env}
-                onChange={(e) => setSettings({ ...settings, llm_api_key_env: e.target.value })}
-              />
-            </div>
+                      <div className="field-group">
+                        <label htmlFor={`prov-url-${slotId}`} className="field-label">
+                          接口地址
+                        </label>
+                        <input
+                          id={`prov-url-${slotId}`}
+                          name={`provider_${slotId}_base_url`}
+                          type="url"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          className="text-input mono"
+                          placeholder={meta.urlPlaceholder}
+                          value={draft.base_url}
+                          onChange={(e) =>
+                            setProviderDraft({
+                              ...providerDraft,
+                              providers: {
+                                ...providerDraft.providers,
+                                [slotId]: { ...draft, base_url: e.target.value },
+                              },
+                            })
+                          }
+                        />
+                      </div>
+
+                      <div className="field-group">
+                        <label htmlFor={`prov-model-${slotId}`} className="field-label">
+                          模型名称
+                        </label>
+                        <input
+                          id={`prov-model-${slotId}`}
+                          name={`provider_${slotId}_model`}
+                          type="text"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          className="text-input mono"
+                          placeholder={meta.modelPlaceholder}
+                          value={draft.model}
+                          onChange={(e) =>
+                            setProviderDraft({
+                              ...providerDraft,
+                              providers: {
+                                ...providerDraft.providers,
+                                [slotId]: { ...draft, model: e.target.value },
+                              },
+                            })
+                          }
+                        />
+                      </div>
+
+                      {slotId !== "local" && (
+                        <>
+                          <div className="field-group">
+                            <div className="card-header">
+                              <label htmlFor={`prov-key-${slotId}`} className="field-label">
+                                {slotId === "cloud" ? "托管访问令牌" : "接口密钥（API Key）"}
+                              </label>
+                              {savedInfo.has_saved_key && !draft.clear_key && (
+                                <button
+                                  type="button"
+                                  className="btn btn-compact"
+                                  onClick={() =>
+                                    setProviderDraft({
+                                      ...providerDraft,
+                                      providers: {
+                                        ...providerDraft.providers,
+                                        [slotId]: { ...draft, api_key: "", clear_key: true },
+                                      },
+                                    })
+                                  }
+                                >
+                                  清除已存密钥
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              id={`prov-key-${slotId}`}
+                              name={`provider_${slotId}_api_key`}
+                              type="password"
+                              autoComplete="new-password"
+                              spellCheck={false}
+                              className="text-input mono"
+                              placeholder={
+                                draft.clear_key
+                                  ? "保存后将清除已存密钥"
+                                  : savedInfo.has_saved_key
+                                    ? "已保存密钥（留空保持不变）"
+                                    : "粘贴密钥，或留空读取下方环境变量"
+                              }
+                              value={draft.api_key}
+                              onChange={(e) =>
+                                setProviderDraft({
+                                  ...providerDraft,
+                                  providers: {
+                                    ...providerDraft.providers,
+                                    [slotId]: {
+                                      ...draft,
+                                      api_key: e.target.value,
+                                      clear_key: false,
+                                    },
+                                  },
+                                })
+                              }
+                            />
+                          </div>
+
+                          <div className="field-group">
+                            <label htmlFor={`prov-env-${slotId}`} className="field-label">
+                              备用密钥环境变量名
+                            </label>
+                            <input
+                              id={`prov-env-${slotId}`}
+                              name={`provider_${slotId}_api_key_env`}
+                              type="text"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              className="text-input mono"
+                              value={draft.api_key_env}
+                              onChange={(e) =>
+                                setProviderDraft({
+                                  ...providerDraft,
+                                  providers: {
+                                    ...providerDraft.providers,
+                                    [slotId]: { ...draft, api_key_env: e.target.value },
+                                  },
+                                })
+                              }
+                            />
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </fieldset>
+            )}
 
             <div className="field-group">
               <label htmlFor={dimInputId} className="field-label">

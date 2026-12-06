@@ -142,6 +142,83 @@ export interface AppSettings {
   current_user_aliases: string[];
 }
 
+export type ProviderSlotId = "local" | "byok" | "cloud";
+export type ProviderProtocol = "ollama" | "openai";
+
+export interface PublicProviderSlot {
+  provider_type: ProviderProtocol;
+  base_url: string;
+  model: string;
+  api_key_env: string;
+  has_key: boolean;
+  has_saved_key: boolean;
+}
+
+export interface PublicProviderMap {
+  local: PublicProviderSlot;
+  byok: PublicProviderSlot;
+  cloud: PublicProviderSlot;
+}
+
+export interface PublicProviderSettings {
+  active: ProviderSlotId;
+  leaves_computer: boolean;
+  destination_host: string | null;
+  active_model: string;
+  providers: PublicProviderMap;
+}
+
+export interface AnalysisTodoItem {
+  task: string;
+  who: string;
+  due: string;
+}
+
+export interface ReplyDraftItem {
+  tone: string;
+  text: string;
+}
+
+export interface PersonRolePair {
+  name: string;
+  role: string;
+}
+
+export interface IssueCausePair {
+  issue: string;
+  cause: string;
+}
+
+export interface DecisionReasonPair {
+  decision: string;
+  reason: string;
+}
+
+export interface DeepBreakdown {
+  kind: string;
+  key_points: string[];
+  people: PersonRolePair[];
+  problems: IssueCausePair[];
+  decisions: DecisionReasonPair[];
+  facts: string[];
+  takeaways: string[];
+  risks: string[];
+  tags: string[];
+}
+
+export interface AnalysisEntry {
+  id: number;
+  chat: string;
+  created_at: string;
+  raw: string;
+  summary: string;
+  todos: AnalysisTodoItem[];
+  drafts: ReplyDraftItem[];
+  deep: DeepBreakdown;
+  engine_source: string;
+  warning?: string | null;
+}
+
 export interface BootstrapPayload {
   sessions: ChatSession[];
   active_session_id: string | null;
@@ -149,6 +226,8 @@ export interface BootstrapPayload {
   messages: NormalizedMessage[];
   todos: ActionTodo[];
   settings: AppSettings;
+  provider_settings: PublicProviderSettings;
+  entries: AnalysisEntry[];
   snap: SidecarSnapPlan;
   vault_status: VaultStatusReport;
   total_indexed: number;

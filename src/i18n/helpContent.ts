@@ -18,7 +18,8 @@ export const HELP_BUNDLES: Record<"zh" | "en", HelpBundle> = {
     intro: "本侧边栏严格遵守只读零打扰与群聊白名单隔离原则，未勾选白名单的会话绝不读取正文。",
     quickSteps: [
       "点击顶栏「导入本地会话」可同步最近群聊列表，在设置中勾选白名单后即可按需读取消息。",
-      "在已授权工作群点击「刷新聚类」，自动折叠过去 24 小时发言为 3–5 张话题卡片；点击「定位原话上下文」按需展开对应原话。",
+      "在「粘贴深析」标签页直接粘贴微信报价群、语音转文字或手机备忘录，一键提取定版事实、拍板依据、阻塞根因与冲突风险，并保存至本机检索。",
+      "在「设置」中按需切换本机离线处理、自有 API Key 或 WeSlack Cloud 托管网关，顶栏会实时标明数据是否离开本机以及具体发往的主机名。",
       "切换到「行动待办」可勾选、编辑或删除自动检出的报价与时间节点事项，并一键推送到飞书多维表格或 Notion。"
     ],
     errorsHeading: "结构化错误码自愈速查",
@@ -55,7 +56,8 @@ export const HELP_BUNDLES: Record<"zh" | "en", HelpBundle> = {
     intro: "WeSlack enforces strict read-only access and opt-in group whitelisting. Unauthorized chats are never indexed.",
     quickSteps: [
       "Click Import Local Chats in the top bar to list recent groups, then authorize target work groups in Settings.",
-      "Select an authorized group to review 3–5 folded 24-hour topic cards, and click Locate Context to inspect source messages on demand.",
+      "Open Paste & Deep Ledger to paste any chat log, voice transcript, or memo and extract concrete facts, quote versions, decisions, blockers, risks, and copy-only reply drafts.",
+      "Switch between Local offline processing, Bring Your Own API Key, or WeSlack Cloud in Settings; the top bar always states whether text stays local or goes to a named host.",
       "Switch to Action Items to check off, edit, or push extracted quotes and deadlines to Feishu Bitable or Notion."
     ],
     errorsHeading: "Self-Healing Error Reference",

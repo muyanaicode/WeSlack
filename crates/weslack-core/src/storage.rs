@@ -1,8 +1,10 @@
+use crate::deep_analysis::DraftAnalysisEntry;
 use crate::degrade::normalize_raw_message;
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    ActionTodo, AppSettings, ChatSession, ContactEntry, DegradationKind, HybridSearchHit,
-    HybridSearchResponse, NormalizedMessage, RawChatMessage, ThreadClusterCard, TodoCategory,
+    ActionTodo, AnalysisEntry, AppSettings, ChatSession, ContactEntry, DeepBreakdown,
+    DegradationKind, HybridSearchHit, HybridSearchResponse, NormalizedMessage, RawChatMessage,
+    ThreadClusterCard, TodoCategory,
 };
 use crate::security::{ensure_secure_data_dir, write_secure_file};
 use jieba_rs::Jieba;
@@ -231,6 +233,19 @@ impl HybridStore {
                 source_excerpt TEXT NOT NULL,
                 pushed_targets_json TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS analysis_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                raw TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                todos_json TEXT NOT NULL,
+                drafts_json TEXT NOT NULL,
+                deep_json TEXT NOT NULL DEFAULT '{}',
+                engine_source TEXT NOT NULL DEFAULT 'local-rule-v2',
+                warning TEXT
             );",
         )?;
 
@@ -922,6 +937,102 @@ impl HybridStore {
             .find(|t| t.todo_id == todo_id)
             .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到待办项 {}", todo_id)))
     }
+
+    pub fn save_analysis_entry(&self, draft: &DraftAnalysisEntry) -> Result<AnalysisEntry> {
+        let created_at = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let todos_json = serde_json::to_string(&draft.todos).unwrap_or_else(|_| "[]".into());
+        let drafts_json = serde_json::to_string(&draft.drafts).unwrap_or_else(|_| "[]".into());
+        let deep_json = serde_json::to_string(&draft.deep).unwrap_or_else(|_| "{}".into());
+        self.conn.execute(
+            "INSERT INTO analysis_entries(
+                chat, created_at, raw, summary, todos_json, drafts_json, deep_json, engine_source, warning
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                draft.chat,
+                created_at,
+                draft.raw,
+                draft.summary,
+                todos_json,
+                drafts_json,
+                deep_json,
+                draft.engine_source,
+                draft.warning,
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.get_analysis_entry(id)
+    }
+
+    pub fn get_analysis_entry(&self, id: i64) -> Result<AnalysisEntry> {
+        self.conn
+            .query_row(
+                "SELECT id, chat, created_at, raw, summary, todos_json, drafts_json, deep_json, engine_source, warning
+                 FROM analysis_entries WHERE id = ?1",
+                params![id],
+                map_analysis_entry_row,
+            )
+            .optional()?
+            .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到归档台账 #{}", id)))
+    }
+
+    /// 多词联合子串检索（兼容中英文数字版本号，转义 LIKE 通配符）。
+    pub fn list_analysis_entries(&self, query: &str, limit: usize) -> Result<Vec<AnalysisEntry>> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        for term in query.split_whitespace() {
+            let escaped = term
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{}%", escaped);
+            clauses.push(
+                "(chat LIKE ? ESCAPE '\\' OR raw LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR todos_json LIKE ? ESCAPE '\\' OR deep_json LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            for _ in 0..5 {
+                bind_vals.push(rusqlite::types::Value::Text(pattern.clone()));
+            }
+        }
+        let mut sql = String::from(
+            "SELECT id, chat, created_at, raw, summary, todos_json, drafts_json, deep_json, engine_source, warning
+             FROM analysis_entries",
+        );
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY id DESC LIMIT ?");
+        bind_vals.push(rusqlite::types::Value::Integer(limit.clamp(1, 200) as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), map_analysis_entry_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn delete_analysis_entry(&self, id: i64) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM analysis_entries WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+}
+
+fn map_analysis_entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AnalysisEntry> {
+    let todos_str: String = r.get(5)?;
+    let drafts_str: String = r.get(6)?;
+    let deep_str: String = r.get(7)?;
+    Ok(AnalysisEntry {
+        id: r.get(0)?,
+        chat: r.get(1)?,
+        created_at: r.get(2)?,
+        raw: r.get(3)?,
+        summary: r.get(4)?,
+        todos: serde_json::from_str(&todos_str).unwrap_or_default(),
+        drafts: serde_json::from_str(&drafts_str).unwrap_or_default(),
+        deep: serde_json::from_str::<DeepBreakdown>(&deep_str).unwrap_or_default(),
+        engine_source: r.get(8)?,
+        warning: r.get(9)?,
+    })
 }
 
 fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedMessage> {

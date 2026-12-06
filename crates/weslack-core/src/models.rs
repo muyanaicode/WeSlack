@@ -245,3 +245,119 @@ pub struct WebhookDeliveryReceipt {
     pub delivered_at: String,
     pub mapped_payload: serde_json::Value,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderSlotId {
+    Local,
+    Byok,
+    Cloud,
+}
+
+impl Default for ProviderSlotId {
+    fn default() -> Self {
+        Self::Local
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderProtocol {
+    Ollama,
+    Openai,
+}
+
+/// 面向浏览器与前端的脱敏模型槽位配置：结构体不含 api_key 字段，从类型层面阻断密钥回传。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicProviderSlot {
+    pub provider_type: ProviderProtocol,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: String,
+    pub has_key: bool,
+    pub has_saved_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicProviderMap {
+    pub local: PublicProviderSlot,
+    pub byok: PublicProviderSlot,
+    pub cloud: PublicProviderSlot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicProviderSettings {
+    pub active: ProviderSlotId,
+    pub leaves_computer: bool,
+    pub destination_host: Option<String>,
+    pub active_model: String,
+    pub providers: PublicProviderMap,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnalysisTodoItem {
+    pub task: String,
+    pub who: String,
+    pub due: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplyDraftItem {
+    pub tone: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersonRolePair {
+    pub name: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IssueCausePair {
+    pub issue: String,
+    pub cause: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecisionReasonPair {
+    pub decision: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeepBreakdown {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub key_points: Vec<String>,
+    #[serde(default)]
+    pub people: Vec<PersonRolePair>,
+    #[serde(default)]
+    pub problems: Vec<IssueCausePair>,
+    #[serde(default)]
+    pub decisions: Vec<DecisionReasonPair>,
+    #[serde(default)]
+    pub facts: Vec<String>,
+    #[serde(default)]
+    pub takeaways: Vec<String>,
+    #[serde(default)]
+    pub risks: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnalysisEntry {
+    pub id: i64,
+    pub chat: String,
+    pub created_at: String,
+    pub raw: String,
+    pub summary: String,
+    pub todos: Vec<AnalysisTodoItem>,
+    pub drafts: Vec<ReplyDraftItem>,
+    pub deep: DeepBreakdown,
+    pub engine_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}

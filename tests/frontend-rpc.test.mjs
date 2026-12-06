@@ -9,6 +9,7 @@ import { createSidecarPreviewServer } from "../scripts/preview-server.mjs";
 test("Sidecar preview RPC bridge connects end-to-end to Rust SQLite hybrid store", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "weslack-fe-rpc-"));
   const dbPath = join(tempDir, "test.db");
+  const providerCfgPath = join(tempDir, "provider-config.json");
   const mockVaultBin = join(tempDir, "mock-wechat-vault.sh");
   await writeFile(
     mockVaultBin,
@@ -23,7 +24,9 @@ echo '[]'
   );
   await chmod(mockVaultBin, 0o755);
   const prevVaultBin = process.env.WESLACK_VAULT_BIN;
+  const prevCfgPath = process.env.WESLACK_CONFIG;
   process.env.WESLACK_VAULT_BIN = mockVaultBin;
+  process.env.WESLACK_CONFIG = providerCfgPath;
   const server = createSidecarPreviewServer({ dbPath });
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -32,7 +35,7 @@ echo '[]'
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Bootstrap seeds demo workspace and returns clusters + todos + snap plan
+    // 1. Bootstrap seeds demo workspace and returns clusters + todos + provider_settings + entries + snap plan
     const bootRes = await fetch(`${baseUrl}/api/rpc`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -43,6 +46,10 @@ echo '[]'
     assert.equal(bootJson.ok, true);
     assert.ok(bootJson.data.clusters.length >= 2);
     assert.ok(bootJson.data.todos.length >= 2);
+    assert.equal(bootJson.data.provider_settings.active, "local");
+    assert.equal(bootJson.data.provider_settings.leaves_computer, false);
+    assert.equal("api_key" in bootJson.data.provider_settings.providers.byok, false);
+    assert.ok(Array.isArray(bootJson.data.entries) && bootJson.data.entries.length >= 1);
     assert.equal(typeof bootJson.data.vault_status.cli_installed, "boolean");
     assert.equal(bootJson.data.vault_status.cli_installed, true);
     assert.equal(bootJson.data.vault_status.vault_ready, true);
@@ -89,11 +96,58 @@ echo '[]'
       pushJson.data.receipt.mapped_payload.weslack_schema,
       "feishu-bitable-bridge/v1",
     );
+
+    // 5. Paste deep analysis extracts facts/risks/todos, searches archive, and promotes todos
+    const pasteRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "analyze_text",
+        params: {
+          chat: "报价定版核对群",
+          text: "张三（销售）：群里同时有「最终版」和「最终确认版0606」两份报价单，上次发错版本赔了违约金。\n李财务（核算）：昨晚核定单价定死为 RMB 24.5/件，请今天 18:00前发群里确认。",
+        },
+      }),
+    });
+    const pasteJson = await pasteRes.json();
+    assert.equal(pasteJson.ok, true);
+    assert.ok(pasteJson.data.entry.deep.facts.length >= 1);
+    assert.ok(pasteJson.data.entry.deep.risks.length >= 1);
+    assert.ok(pasteJson.data.entry.todos.length >= 1);
+
+    const listRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "list_entries",
+        params: { query: "最终确认版0606 RMB" },
+      }),
+    });
+    const listJson = await listRes.json();
+    assert.equal(listJson.ok, true);
+    assert.equal(listJson.data.entries.length, 1);
+
+    const promoteRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "promote_entry_todos",
+        params: { id: pasteJson.data.entry.id },
+      }),
+    });
+    const promoteJson = await promoteRes.json();
+    assert.equal(promoteJson.ok, true);
+    assert.ok(promoteJson.data.promoted >= 1);
   } finally {
     if (prevVaultBin === undefined) {
       delete process.env.WESLACK_VAULT_BIN;
     } else {
       process.env.WESLACK_VAULT_BIN = prevVaultBin;
+    }
+    if (prevCfgPath === undefined) {
+      delete process.env.WESLACK_CONFIG;
+    } else {
+      process.env.WESLACK_CONFIG = prevCfgPath;
     }
     await new Promise((resolve) => server.close(resolve));
     await rm(tempDir, { recursive: true, force: true });

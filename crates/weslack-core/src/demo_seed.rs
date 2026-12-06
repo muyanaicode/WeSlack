@@ -1,4 +1,5 @@
 use crate::cognitive::analyze_session_messages;
+use crate::deep_analysis::{analyze_text_deterministic, DraftAnalysisEntry};
 use crate::error::Result;
 use crate::models::{ContactEntry, RawChatMessage};
 use crate::storage::HybridStore;
@@ -191,6 +192,22 @@ pub fn seed_demo_workspace(store: &mut HybridStore) -> Result<usize> {
         for todo in &out.todos {
             store.upsert_todo(todo)?;
         }
+    }
+
+    if store.list_analysis_entries("", 1)?.is_empty() {
+        let sample_chat = "五金件报价定版与老系统台账核对";
+        let sample_raw = "张销售（一线销售）：客户老王上周刚因为群里发错「最终版」Excel 报价单差点产生违约赔付，现在群里同时挂着「最终审核版」和「最终确认版0605」两份表，新单价到底是 RMB 18.5/套 还是 RMB 17.8/套？\n陈财务（成本核算）：昨晚和老板核定过，304 铰链含税单价定死为 RMB 18.5/套，因为原料不锈钢涨价 6%，旧的「最终版」表格已作废。\n李IT（系统运维）：老 OA 审批库没有对外接口，当年外包公司已倒闭，目前决定干脆走只读导表每日同步台账。\n张销售（一线销售）：收到，请财务今天 17:00前把「最终确认版0605」盖章 PDF 发群里确认，我再把口头语音约定和手机备忘录一起补齐到台账。";
+        let (summary, todos, drafts, deep) = analyze_text_deterministic(sample_chat, sample_raw);
+        let _ = store.save_analysis_entry(&DraftAnalysisEntry {
+            chat: sample_chat.to_string(),
+            raw: sample_raw.to_string(),
+            summary,
+            todos,
+            drafts,
+            deep,
+            engine_source: "local-rule-v2".to_string(),
+            warning: None,
+        })?;
     }
 
     Ok(inserted)

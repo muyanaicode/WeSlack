@@ -50,17 +50,7 @@ impl BeeperAdapter {
                 env_name
             )));
         }
-        let authority = base
-            .strip_prefix("http://")
-            .and_then(|rest| rest.split('/').next())
-            .unwrap_or("");
-        let host = authority.split('@').last().unwrap_or(authority);
-        let bare = if let Some(rest) = host.strip_prefix('[') {
-            rest.split(']').next().unwrap_or(host)
-        } else {
-            host.split(':').next().unwrap_or(host)
-        };
-        if !matches!(bare, "127.0.0.1" | "localhost" | "::1") {
+        if !crate::security::is_loopback_url(&base, false) {
             return Err(WeSlackError::McpSourceOffline(
                 "Beeper 本地 API 只允许 loopback 地址".to_string(),
             ));

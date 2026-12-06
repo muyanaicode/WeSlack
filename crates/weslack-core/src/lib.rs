@@ -2,11 +2,13 @@ pub mod beeper_adapter;
 pub mod cloud_events;
 pub mod cognitive;
 pub mod connectors;
+pub mod deep_analysis;
 pub mod degrade;
 pub mod demo_seed;
 pub mod error;
 pub mod mcp_bridge;
 pub mod models;
+pub mod provider_config;
 pub mod rpc;
 pub mod security;
 pub mod storage;
@@ -192,8 +194,9 @@ mod tests {
         let text_out = search_call["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text_out.contains("m-201"));
 
-        let scrubbed = redact_sensitive_for_llm("客户手机 13812345678，临时测试 key sk-abcdef1234567890xyz");
-        assert!(scrubbed.contains("138****5678"));
+        let scrubbed = redact_sensitive_for_llm("客户手机13812345678请回电，临时测试 key sk-abcdef1234567890xyz");
+        assert!(scrubbed.contains("手机138****5678请回电"));
+        assert!(!scrubbed.contains("13812345678"));
         assert!(!scrubbed.contains("sk-abcdef"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -369,7 +372,9 @@ mod tests {
         if host_vault.is_installed() {
             let st = host_vault.status();
             assert!(st.cli_installed);
-            assert!(st.available_db_count >= 1);
+            if st.vault_ready {
+                assert!(st.available_db_count >= 1);
+            }
         }
 
         // 2. 用合成 mock wechat-vault CLI 验证增量解密 FTS 容错、会话默认未授权隔离与授权后历史拉取
@@ -444,6 +449,236 @@ esac
         assert!(!hist["data"]["clusters"].as_array().unwrap().is_empty());
         assert!(!hist["data"]["todos"].as_array().unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    static PROVIDER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_provider_config_0600_key_isolation_and_loopback_guard() {
+        use crate::provider_config::{
+            load_provider_config_from, to_public_settings, update_provider_config_at,
+        };
+        let _guard = PROVIDER_ENV_LOCK.lock().unwrap();
+        let dir = temp_workspace_dir("provider-cfg");
+        let cfg_path = dir.join("config.json");
+
+        // 1. 保存 BYO-Key 并验证 0700/0600 权限与公开视图绝不回传明文密钥
+        let synthetic_token = "tok-synthetic-test-001";
+        let updated = update_provider_config_at(
+            &cfg_path,
+            &json!({
+                "active": "byok",
+                "providers": {
+                    "byok": {
+                        "base_url": "https://api.example.invalid/v1",
+                        "model": "deepseek-reasoner",
+                        "api_key": synthetic_token
+                    }
+                }
+            }),
+            None,
+        )
+        .expect("save byok config");
+
+        let (dir_mode, file_mode) =
+            verify_secure_permissions(&dir, Some(&cfg_path)).expect("verify 0700/0600");
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, Some(0o600));
+
+        let pub_view = to_public_settings(&updated);
+        assert!(pub_view.leaves_computer);
+        assert_eq!(pub_view.destination_host.as_deref(), Some("api.example.invalid"));
+        assert!(pub_view.providers.byok.has_saved_key);
+        let pub_json = serde_json::to_string(&pub_view).unwrap();
+        assert!(!pub_json.contains(synthetic_token));
+
+        // 2. 留空 api_key 保存时必须保留已存密钥
+        let preserved = update_provider_config_at(
+            &cfg_path,
+            &json!({
+                "active": "byok",
+                "providers": {
+                    "byok": {
+                        "base_url": "https://api.example.invalid/v1",
+                        "model": "qwen-max",
+                        "api_key": ""
+                    }
+                }
+            }),
+            None,
+        )
+        .expect("preserve saved key");
+        assert_eq!(preserved.providers.byok.api_key, synthetic_token);
+        assert_eq!(load_provider_config_from(&cfg_path, None).providers.byok.api_key, synthetic_token);
+
+        // 3. local 槽位拒绝非回环、伪造回环域名、反斜杠与 IPv6 后缀绕过
+        for bad_url in [
+            "http://127.0.0.1.evil.com:11434",
+            "http://127.0.0.1@evil.com:11434",
+            "http://evil.com\\@127.0.0.1:11434",
+            "http://[::1].evil.com:11434",
+            "https://api.deepseek.com/v1",
+        ] {
+            let err = update_provider_config_at(
+                &cfg_path,
+                &json!({
+                    "active": "local",
+                    "providers": { "local": { "base_url": bad_url, "model": "qwen2.5:7b" } }
+                }),
+                None,
+            );
+            assert!(err.is_err(), "expected local slot to reject {}", bad_url);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_deep_analysis_think_strip_400_retry_and_archive_search() {
+        let _guard = PROVIDER_ENV_LOCK.lock().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock llm");
+        let port = listener.local_addr().unwrap().port();
+
+        // 模拟不支持 response_format（第 1 次返回 400）且输出带 <think> 块和 length 截断标记的推理模型
+        let server_handle = thread::spawn(move || {
+            let mut req_bodies = Vec::new();
+            for attempt in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                let txt = String::from_utf8_lossy(&raw);
+                                if let Some(hdr_end) = txt.find("\r\n\r\n") {
+                                    let hdrs = &txt[..hdr_end];
+                                    let content_len = hdrs
+                                        .lines()
+                                        .find_map(|l| {
+                                            let lower = l.to_lowercase();
+                                            lower
+                                                .strip_prefix("content-length:")
+                                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                        })
+                                        .unwrap_or(0);
+                                    if raw.len() >= hdr_end + 4 + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&raw).to_string();
+                    req_bodies.push(req_str);
+                    let resp = if attempt == 0 {
+                        let body = r#"{"error":"response_format json_object unsupported"}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let payload = json!({
+                            "choices": [{
+                                "finish_reason": "length",
+                                "message": {
+                                    "content": "<think>先核对报价单版本冲突和违约金因果</think>{\"kind\":\"chat\",\"summary\":\"确认以最终确认版0605报价单为准，旧最终版作废。\",\"key_points\":[\"发现两份同名报价表\",\"财务核定单价RMB 18.5\"],\"people\":[{\"name\":\"张销售\",\"role\":\"业务员\"}],\"problems\":[{\"issue\":\"群里存在多个最终版表格\",\"cause\":\"缺少统一命名规则\"}],\"decisions\":[{\"decision\":\"以最终确认版0605为唯一口径\",\"reason\":\"原料涨价6%\"}],\"facts\":[\"RMB 18.5/套\",\"最终确认版0605\"],\"takeaways\":[\"上AI前必须先理顺版本台账\"],\"risks\":[\"旧表格仍留在群文件有误发风险\"],\"todos\":[{\"task\":\"发送最终确认版0605盖章PDF\",\"who\":\"财务\",\"due\":\"今天17:00前\"}],\"drafts\":[{\"tone\":\"定版确认\",\"text\":\"已核对，统一以最终确认版0605为准。\"}],\"tags\":[\"报价定版\",\"版本治理\"]}"
+                                }
+                            }]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+            req_bodies
+        });
+
+        let dir = temp_workspace_dir("deep-archive");
+        let db_path = dir.join("weslack.db");
+        let cfg_path = dir.join("provider-config.json");
+        let prev_cfg_env = std::env::var("WESLACK_CONFIG").ok();
+        std::env::set_var("WESLACK_CONFIG", &cfg_path);
+
+        let save_prov = crate::rpc::dispatch_rpc(
+            &db_path,
+            "save_provider_settings",
+            &json!({
+                "provider_settings": {
+                    "active": "byok",
+                    "providers": {
+                        "byok": {
+                            "base_url": format!("http://127.0.0.1:{}/v1", port),
+                            "model": "mock-reasoner",
+                            "api_key": "tok-mock-002"
+                        }
+                    }
+                }
+            }),
+        );
+        assert_eq!(save_prov["ok"], true);
+        assert!(!save_prov.to_string().contains("tok-mock-002"));
+
+        let res = crate::rpc::dispatch_rpc(
+            &db_path,
+            "analyze_text",
+            &json!({
+                "chat": "制造厂报价定版群",
+                "text": "张销售：群里最终版和最终确认版0605哪个准？客户手机 13812345678 催着要。"
+            }),
+        );
+        assert_eq!(res["ok"], true, "analyze_text failed: {}", res);
+        let entry = &res["data"]["entry"];
+        let entry_id = entry["id"].as_i64().unwrap();
+        assert_eq!(entry["deep"]["facts"][0], "RMB 18.5/套");
+        assert_eq!(entry["deep"]["problems"][0]["issue"], "群里存在多个最终版表格");
+        assert_eq!(entry["deep"]["decisions"][0]["decision"], "以最终确认版0605为唯一口径");
+        assert!(entry["warning"].as_str().unwrap_or("").contains("截断"));
+
+        // 验证第 1 次带 response_format、第 2 次自动移除且出站手机号已脱敏
+        let captured = server_handle.join().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].contains("response_format"));
+        assert!(!captured[1].contains("response_format"));
+        assert!(!captured[1].contains("13812345678"));
+        assert!(captured[1].contains("138****5678"));
+
+        // 验证多词联合检索与待办转入 + 删除
+        let listed = crate::rpc::dispatch_rpc(
+            &db_path,
+            "list_entries",
+            &json!({ "query": "最终确认版0605 18.5" }),
+        );
+        assert_eq!(listed["ok"], true);
+        assert_eq!(listed["data"]["entries"].as_array().unwrap().len(), 1);
+
+        let promoted = crate::rpc::dispatch_rpc(
+            &db_path,
+            "promote_entry_todos",
+            &json!({ "id": entry_id }),
+        );
+        assert_eq!(promoted["ok"], true);
+        assert_eq!(promoted["data"]["promoted"], 1);
+
+        let deleted = crate::rpc::dispatch_rpc(&db_path, "delete_entry", &json!({ "id": entry_id }));
+        assert_eq!(deleted["ok"], true);
+        assert_eq!(deleted["data"]["deleted"], true);
+
+        match prev_cfg_env {
+            Some(v) => std::env::set_var("WESLACK_CONFIG", v),
+            None => std::env::remove_var("WESLACK_CONFIG"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

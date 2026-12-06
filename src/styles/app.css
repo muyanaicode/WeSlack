@@ -256,7 +256,9 @@ code,
 .btn:focus-visible,
 .select-control:focus-visible,
 .text-input:focus-visible,
-.tab-btn:focus-visible {
+.textarea-input:focus-visible,
+.tab-btn:focus-visible,
+.entry-summary:focus-visible {
   outline: var(--focus-ring-width) solid var(--color-accent);
   outline-offset: var(--focus-ring-offset);
 }
@@ -264,11 +266,43 @@ code,
 /* Concentric segmented bar: 8px outer radius - 4px padding = 4px inner tab radius */
 .segmented-nav {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-1);
   padding: var(--space-1);
   background-color: var(--color-surface-subtle);
   border-radius: var(--radius-md);
+}
+
+@media (min-width: 520px) {
+  .segmented-nav {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.destination-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-inline: var(--space-2);
+  padding-block: var(--space-1-5);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  min-inline-size: 0;
+}
+
+.destination-bar-remote {
+  background-color: var(--color-warning-soft);
+  color: var(--color-warning);
+}
+
+.destination-text {
+  flex: 1 1 var(--select-min-basis);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 
 .tab-btn {
@@ -671,4 +705,202 @@ dialog.modal-sheet::backdrop {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--space-2);
+}
+
+.textarea-input {
+  inline-size: 100%;
+  min-block-size: calc(var(--control-height-lg) * 3.5);
+  padding-inline: var(--space-3);
+  padding-block: var(--space-2);
+  border: var(--border-thin) solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg);
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-body);
+  resize: vertical;
+}
+
+.entry-details {
+  padding: var(--space-0);
+  gap: var(--space-0);
+}
+
+.entry-summary {
+  cursor: pointer;
+  list-style: none;
+  padding: var(--space-2-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  border-radius: var(--radius-lg);
+}
+
+.entry-summary::-webkit-details-marker {
+  display: none;
+}
+
+.entry-gist {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.entry-details[open] > .entry-summary .entry-gist {
+  display: none;
+}
+
+.entry-body {
+  padding: var(--space-2-5);
+  border-block-start: var(--border-hairline) solid var(--color-border);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2-5);
+}
+
+.section-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-inline-size: 0;
+}
+
+.section-heading {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
+}
+
+.status-dot-warning {
+  background-color: var(--color-warning);
+}
+
+.draft-box {
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg);
+  border: var(--border-hairline) solid var(--color-border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.draft-copy {
+  flex: 1 1 var(--select-min-basis);
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.raw-details {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.raw-summary {
+  cursor: pointer;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+}
+
+.raw-pre {
+  margin: var(--space-0);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-bg);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.provider-fieldset {
+  border: none;
+  margin: var(--space-0);
+  padding: var(--space-0);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+
+.provider-card {
+  padding: var(--space-2-5);
+  border-radius: var(--radius-sm);
+  border: var(--border-thin) solid var(--color-border-strong);
+  background-color: var(--color-bg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+
+.provider-card-active {
+  border-color: var(--color-accent);
+  background-color: var(--color-surface);
+}
+
+.radio-label {
+  display: inline-flex;
+  align-items: safe center;
+  gap: var(--space-2);
+  cursor: pointer;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+}
+
+.radio-input {
+  inline-size: var(--size-icon-sm);
+  block-size: var(--size-icon-sm);
+  margin: var(--space-0);
+  cursor: pointer;
+}
+
+@supports not (accent-color: auto) {
+  .radio-label {
+    position: relative;
+    padding-inline-start: var(--space-5);
+  }
+  .radio-input {
+    position: absolute;
+    clip-path: inset(50%);
+    inline-size: var(--size-px);
+    block-size: var(--size-px);
+    overflow: hidden;
+  }
+  .radio-input + span::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: var(--space-0);
+    inset-block-start: 50%;
+    transform: translateY(-50%);
+    inline-size: var(--size-icon-sm);
+    block-size: var(--size-icon-sm);
+    border: var(--border-thin) solid var(--color-border-strong);
+    border-radius: var(--radius-lg);
+    background-color: var(--color-surface);
+  }
+  .radio-input:checked + span::before {
+    background-color: var(--color-accent);
+    border-color: var(--color-accent);
+  }
+}
+
+.warning-note {
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-warning-soft);
+  color: var(--color-warning);
+  font-size: var(--font-size-xs);
+}
+
+.danger-text {
+  color: var(--color-danger);
 }

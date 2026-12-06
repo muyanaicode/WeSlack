@@ -1,12 +1,14 @@
+use crate::deep_analysis::{call_configured_chat_json, parse_model_json_value};
 use crate::error::Result;
 use crate::models::{
-    ActionTodo, AppSettings, DegradationKind, NormalizedMessage, ThreadClusterCard, TodoCategory,
+    ActionTodo, AppSettings, DegradationKind, NormalizedMessage, ProviderSlotId, ThreadClusterCard,
+    TodoCategory,
 };
+use crate::provider_config::load_provider_config;
 use crate::security::redact_sensitive_for_llm;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 /// 认知加工输出：3–5 张结构化话题聚类卡片 + 可勾选行动项列表。
 pub struct CognitiveOutput {
@@ -29,33 +31,35 @@ pub fn analyze_session_messages(
     }
 
     let todos = extract_todos_deterministic(messages, &settings.current_user_aliases);
+    let cfg = load_provider_config(Some(settings));
 
-    // 若用户配置了环境变量中的 API Key，优先尝试 OpenAI 兼容云端聚类（绝不启动本地模型）
-    if !settings.llm_api_key_env.trim().is_empty() && !settings.llm_base_url.trim().is_empty() {
-        if let Ok(api_key) = std::env::var(settings.llm_api_key_env.trim()) {
-            if !api_key.trim().is_empty() {
-                match call_openai_compatible_clusters(session_id, messages, settings, api_key.trim()) {
-                    Ok(cards) if !cards.is_empty() => {
-                        return Ok(CognitiveOutput {
-                            clusters: cards,
-                            todos,
-                            fallback_notice: None,
-                        });
-                    }
-                    Err(err_msg) => {
-                        let local_cards = cluster_messages_deterministic(session_id, messages);
-                        return Ok(CognitiveOutput {
-                            clusters: local_cards,
-                            todos,
-                            fallback_notice: Some(format!(
-                                "ERR_LLM_ENDPOINT_UNREACHABLE: {}（已自动启用端侧语境规则聚类）",
-                                err_msg
-                            )),
-                        });
-                    }
-                    _ => {}
-                }
+    // 严格遵守激活槽位声明：active == Local 且未配置回环地址时，绝不因环境变量存在而静默发往外网。
+    let should_call_provider = match cfg.active {
+        ProviderSlotId::Local => !cfg.providers.local.base_url.trim().is_empty(),
+        ProviderSlotId::Byok | ProviderSlotId::Cloud => true,
+    };
+
+    if should_call_provider {
+        match call_provider_clusters(session_id, messages, &cfg) {
+            Ok(cards) if !cards.is_empty() => {
+                return Ok(CognitiveOutput {
+                    clusters: cards,
+                    todos,
+                    fallback_notice: None,
+                });
             }
+            Err(err_msg) => {
+                let local_cards = cluster_messages_deterministic(session_id, messages);
+                return Ok(CognitiveOutput {
+                    clusters: local_cards,
+                    todos,
+                    fallback_notice: Some(format!(
+                        "ERR_LLM_ENDPOINT_UNREACHABLE: {}（已自动启用端侧语境规则聚类）",
+                        err_msg
+                    )),
+                });
+            }
+            _ => {}
         }
     }
 
@@ -67,16 +71,19 @@ pub fn analyze_session_messages(
     })
 }
 
-fn call_openai_compatible_clusters(
+fn call_provider_clusters(
     session_id: &str,
     messages: &[NormalizedMessage],
-    settings: &AppSettings,
-    api_key: &str,
+    cfg: &crate::provider_config::StoredProviderConfig,
 ) -> std::result::Result<Vec<ThreadClusterCard>, String> {
     let transcript_lines: Vec<String> = messages
         .iter()
         .map(|m| {
-            let clean = redact_sensitive_for_llm(&m.display_text);
+            let clean = if cfg.active == ProviderSlotId::Local {
+                m.display_text.clone()
+            } else {
+                redact_sensitive_for_llm(&m.display_text)
+            };
             format!("[{}] {}: {}", m.message_id, m.sender_name, clean)
         })
         .collect();
@@ -86,32 +93,18 @@ fn call_openai_compatible_clusters(
         transcript_lines.join("\n")
     );
 
-    let endpoint = format!("{}/chat/completions", settings.llm_base_url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(4))
-        .timeout_read(Duration::from_secs(8))
-        .build();
+    let Some((content, _truncated, engine_source)) = call_configured_chat_json(
+        "你是严谨的中文职场群聊话题聚类引擎，只输出合法 JSON。",
+        &prompt,
+        cfg,
+        2400,
+    )
+    .map_err(|e| e.to_string())?
+    else {
+        return Ok(Vec::new());
+    };
 
-    let resp = agent
-        .post(&endpoint)
-        .set("Authorization", &format!("Bearer {}", api_key))
-        .set("Content-Type", "application/json")
-        .send_json(ureq::json!({
-            "model": settings.llm_model,
-            "temperature": 0.1,
-            "response_format": { "type": "json_object" },
-            "messages": [
-                { "role": "system", "content": "你是严谨的中文职场群聊话题聚类引擎，只输出合法 JSON。" },
-                { "role": "user", "content": prompt }
-            ]
-        }))
-        .map_err(|e| e.to_string())?;
-
-    let val: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
-    let content = val["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or_else(|| "响应缺少 choices[0].message.content".to_string())?;
-    let parsed: serde_json::Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    let parsed = parse_model_json_value(&content).map_err(|e| e.to_string())?;
     let arr = parsed["clusters"]
         .as_array()
         .ok_or_else(|| "JSON 缺少 clusters 数组".to_string())?;
@@ -157,7 +150,7 @@ fn call_openai_compatible_clusters(
                 .unwrap_or_default(),
             start_ts: min_ts,
             end_ts: max_ts,
-            engine_source: format!("cloud:{}", settings.llm_model),
+            engine_source: engine_source.clone(),
         });
     }
     Ok(out)

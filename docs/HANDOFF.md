@@ -9,6 +9,13 @@
 3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
 
+## 2026-12-06 · 定位重塑 + Cherry-Pick 三槽位模型流向透明与粘贴深析台账（checkpoint，本地全绿，独立审查 PASS）
+
+- 产出：重塑 `README.md` / `docs/PRD.md` / `docs/BUSINESS-MODEL.md` 为「企业 AI 落地前的一线暗数据清洗底座与只读认知副驾驶」；新增 `provider_config.rs`（`local/byok/cloud` 三槽位、仓库外 `~/.weslack/config.json` 原子 `0700/0600`、`PublicProviderSlot` 零密钥回传、精确回环 authority 校验）、`deep_analysis.rs`（`<think>` 剥离、HTTP 400 无 JSON 模式重试、截断预警、离线 `local-rule-v2` 提取 `facts/decisions/problems/risks/people/todos/drafts`）；`storage.rs` + `rpc.rs` 新增 `analysis_entries` 表与 `analyze_text`/`list_entries`/`delete_entry`/`promote_entry_todos`；`src/App.tsx` 新增顶栏实时数据流向披露、四栏分段导航与「粘贴深析」主视图。
+- 独立审查与修复：首轮审查发现 1 P1（`local` 环境变量静默外发）+ 5 P2（反斜杠/IPv6 回环绕过、中文紧邻手机号与标题脱敏、设置保存覆盖与取消重置、待办作用域、同心圆角），已全部修复并获独立复审 **PASS**。
+- 验证：`cargo test --workspace --offline` 10/10、`cargo check`（Tauri 2.0）0 警告、Release CLI 重编通过、`npm test` 1/1、`npm run build` PASS、`design doctor --strict` 0 错误、`verify-modern-web` 0 阻断、`status-words` 0 命中、`ego-browser` 1440/1280/768/375 全视口与四态 `pageOverflow = false`、`consoleErrors = 0`（证据截图 `docs/evidence/screenshots/{deep-ledger-1440,deep-ledger-375,settings-providers-375}.png`）。
+- 下一步：与 owner 确认是否推进「多轮深析台账按 EGC Memory 范式增量合并为活体业务记忆看板（Active Decisions + Do Not Repeat + Lessons）」；以及配置云端凭据做真实联调。
+
 ## 2026-11-29 · Beeper/Matrix 作为第二条只读源接入（checkpoint，本地全绿，未推送）
 
 - 产出：`crates/weslack-core/src/beeper_adapter.rs`（只读调用本机 `/v1/chats`、`/v1/chats/:id/messages`，映射成既有 `RawChatMessage`）；`rpc.rs` 新增 `beeper_status`/`sync_beeper_sessions`/`sync_beeper_history`；`models.rs` 新增 `BeeperLocal` 摄入模式与 `beeper_api_base`/`beeper_token_env`（令牌只读 env）。
