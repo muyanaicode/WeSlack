@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, join, normalize, resolve } from "node:path";
@@ -12,7 +12,17 @@ const DIST_DIR = join(ROOT, "dist");
 const BIN_NAME = process.platform === "win32" ? "weslack-cli.exe" : "weslack-cli";
 const RELEASE_BIN = join(ROOT, "target", "release", BIN_NAME);
 const DEBUG_BIN = join(ROOT, "target", "debug", BIN_NAME);
-const resolveCliBin = () => (existsSync(RELEASE_BIN) ? RELEASE_BIN : DEBUG_BIN);
+export function resolveCliBin(releaseBin = RELEASE_BIN, debugBin = DEBUG_BIN) {
+  const hasRelease = existsSync(releaseBin);
+  const hasDebug = existsSync(debugBin);
+  if (hasRelease && hasDebug) {
+    return statSync(debugBin).mtimeMs > statSync(releaseBin).mtimeMs ? debugBin : releaseBin;
+  }
+  if (hasDebug) {
+    return debugBin;
+  }
+  return releaseBin;
+}
 
 const MIME_MAP = {
   ".html": "text/html; charset=utf-8",

@@ -9,6 +9,12 @@
 3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
 
+## 2026-12-06 · 预览桥接按 mtimeMs 自动选最新 CLI 二进制（checkpoint，本地全绿）
+
+- 产出：更新 `scripts/preview-server.mjs` 的 `resolveCliBin`（导出纯函数，按 `statSync(...).mtimeMs` 在 `target/release/weslack-cli` 与 `target/debug/weslack-cli` 间自动选用最新构建产物，消除改 Rust 后陈旧 release 导致 `npm test` 首次失败的摩擦）。
+- 验证：合成 4 场景探针（双缺失/仅 debug/debug 更新/release 更新）全通过；`npm test`、`npm run build`、`cargo test --workspace --offline`（13/13）、`design doctor --strict`、`factory-guard.py audit` 与独立 AGOS verify 全绿。
+- 阻碍与边界：宿主机全局钩子 `~/.agents/githooks/guard.py`（FM-070）属不可变治理边界，智能体不修改或绕过；如需物理删除 3 份 0 打开率指针文档由 owner 在个人终端直接执行 `git rm`。
+
 ## 2026-12-06 · 非结构化上下文审计、可执行门禁化与盲评消融剪枝（checkpoint，本地全绿）
 
 - 产出：盘点全仓 18 份非结构化文档/规则/技能，将三条红线、商业事实源、Token/CSS 纯净度、Baseline 兜底、生产 Rust 零 `.unwrap()`、UI 零空 `catch` 及错误码/双语帮助一致性编译为 `scripts/lint-invariants.mjs`（`--selftest` 12/12 变异拦截）与 `crates/weslack-core/tests/invariants.rs`（3 项集成不变量测试），接入 `npm test` 与 CI；修正 `docs/help/{zh,en}/README.md` 幽灵按钮漂移。
