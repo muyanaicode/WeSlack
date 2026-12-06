@@ -285,6 +285,20 @@ pub struct PublicProviderMap {
     pub cloud: PublicProviderSlot,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicCrmConnectorSettings {
+    #[serde(default)]
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub auth_env: String,
+    #[serde(default)]
+    pub has_auth: bool,
+    #[serde(default)]
+    pub has_saved_auth: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PublicProviderSettings {
     pub active: ProviderSlotId,
@@ -292,6 +306,37 @@ pub struct PublicProviderSettings {
     pub destination_host: Option<String>,
     pub active_model: String,
     pub providers: PublicProviderMap,
+    #[serde(default)]
+    pub crm_connector: PublicCrmConnectorSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CrmQuoteSummary {
+    pub quote_no: String,
+    pub currency: String,
+    pub final_total: f64,
+    pub infrastructure_and_service_total: f64,
+    pub ad_budget_total: f64,
+    pub no_discount: bool,
+    pub crm_synced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crm_lead_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crm_record_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quotes_url: Option<String>,
+    pub delivered_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrmQuoteDeliveryReceipt {
+    pub target: String,
+    pub status_code: u16,
+    pub delivered_at: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<CrmQuoteSummary>,
+    pub mapped_payload: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -347,7 +392,7 @@ pub struct DeepBreakdown {
     pub tags: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnalysisEntry {
     pub id: i64,
     pub chat: String,
@@ -360,4 +405,6 @@ pub struct AnalysisEntry {
     pub engine_source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crm_quote: Option<CrmQuoteSummary>,
 }

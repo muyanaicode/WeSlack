@@ -4,9 +4,13 @@
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 use weslack_core::cloud_events::{action_insight, topic_insight};
+use weslack_core::connectors::build_crm_quote_event_payload;
 use weslack_core::error::WeSlackError;
 use weslack_core::mcp_bridge::handle_mcp_jsonrpc;
-use weslack_core::models::{ActionTodo, RawChatMessage, ThreadClusterCard, TodoCategory};
+use weslack_core::models::{
+    ActionTodo, AnalysisEntry, AnalysisTodoItem, DecisionReasonPair, DeepBreakdown,
+    PersonRolePair, RawChatMessage, ThreadClusterCard, TodoCategory,
+};
 use weslack_core::provider_config::{to_public_settings, update_provider_config_at};
 use weslack_core::storage::HybridStore;
 
@@ -57,6 +61,11 @@ fn invariant_public_provider_settings_never_exposes_secret_keys() {
                     "model": "weslack-cloud-pro",
                     "api_key": "synthetic-cloud-token-never-serialized"
                 }
+            },
+            "crm_connector": {
+                "endpoint_url": "https://console.example.invalid/api/crm/events/weslack",
+                "tenant_id": "401159417812226835",
+                "auth_credential": "synthetic-crm-bearer-never-serialized"
             }
         }),
         None,
@@ -66,7 +75,7 @@ fn invariant_public_provider_settings_never_exposes_secret_keys() {
     let pub_val = serde_json::to_value(to_public_settings(&saved)).expect("serialize public");
     let mut keys = Vec::new();
     collect_object_keys(&pub_val, &mut keys);
-    for forbidden in ["api_key", "secret", "password", "token"] {
+    for forbidden in ["api_key", "secret", "password", "token", "auth_credential"] {
         assert!(
             !keys.iter().any(|k| k == forbidden),
             "PublicProviderSettings leaked forbidden key `{}` (all keys: {:?})",
@@ -77,7 +86,79 @@ fn invariant_public_provider_settings_never_exposes_secret_keys() {
     let raw_json = pub_val.to_string();
     assert!(!raw_json.contains("synthetic-secret-never-serialized"));
     assert!(!raw_json.contains("synthetic-cloud-token-never-serialized"));
+    assert!(!raw_json.contains("synthetic-crm-bearer-never-serialized"));
+    assert_eq!(pub_val["crm_connector"]["has_saved_auth"], json!(true));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invariant_crm_quote_event_omits_raw_chat_and_redacts_pii() {
+    let entry = AnalysisEntry {
+        id: 42,
+        chat: "优炜芯报价讨论 13812345678".into(),
+        created_at: "2026-12-06T12:00:00Z".into(),
+        raw: "RAW_PRIVATE_WECHAT_TRANSCRIPT_MUST_NEVER_LEAVE_DEVICE".into(),
+        summary: "优炜芯按 26.8 万先不打折，联系人手机 13987654321，令牌 sk-secret1234567890".into(),
+        todos: vec![AnalysisTodoItem {
+            task: "出 26.8 万正式报价".into(),
+            who: "潘立锋".into(),
+            due: "本周".into(),
+        }],
+        drafts: vec![],
+        deep: DeepBreakdown {
+            kind: "chat".into(),
+            people: vec![PersonRolePair {
+                name: "Anita".into(),
+                role: "市场总监".into(),
+            }],
+            decisions: vec![DecisionReasonPair {
+                decision: "广告费留10万，其余16.8万为基建与智能体年约".into(),
+                reason: "先不打折".into(),
+            }],
+            facts: vec!["2轮国际通讯社通稿最低2万，领英Premium Advanced 15000/年".into()],
+            ..DeepBreakdown::default()
+        },
+        engine_source: "local-rule-v2".into(),
+        warning: None,
+        crm_quote: None,
+    };
+
+    let payload = build_crm_quote_event_payload(
+        &entry,
+        "401159417812226835",
+        Some("湖北优炜芯科技有限公司"),
+        Some("Anita"),
+        Some("uvledtek.com"),
+        Some(100000.0),
+        Some(true),
+    );
+
+    let mut keys = Vec::new();
+    collect_object_keys(&payload, &mut keys);
+    for forbidden in [
+        "raw",
+        "content",
+        "display_text",
+        "sender_name",
+        "message_ids",
+        "embedding_blob",
+        "segmented_terms",
+        "source_excerpt",
+        "source_message_id",
+    ] {
+        assert!(
+            !keys.iter().any(|k| k == forbidden),
+            "CRM quote event payload leaked forbidden raw field `{}`",
+            forbidden
+        );
+    }
+    let dumped = payload.to_string();
+    assert!(!dumped.contains("RAW_PRIVATE_WECHAT_TRANSCRIPT_MUST_NEVER_LEAVE_DEVICE"));
+    assert!(!dumped.contains("13812345678"));
+    assert!(!dumped.contains("13987654321"));
+    assert!(!dumped.contains("sk-secret1234567890"));
+    assert_eq!(payload["privacy"]["contains_raw_messages"], json!(false));
+    assert_eq!(payload["privacy"]["redacted_locally"], json!(true));
 }
 
 #[test]

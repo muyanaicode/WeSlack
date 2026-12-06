@@ -28,6 +28,7 @@ import type {
   BootstrapPayload,
   ChatSession,
   CloudCatalog,
+  CrmQuoteDeliveryReceipt,
   DegradationKind,
   HybridSearchResponse,
   NormalizedMessage,
@@ -56,6 +57,13 @@ interface ProviderDraftState {
       clear_key: boolean;
     }
   >;
+  crm_connector: {
+    endpoint_url: string;
+    tenant_id: string;
+    auth_env: string;
+    auth_credential: string;
+    clear_auth: boolean;
+  };
 }
 
 const PROVIDER_META: Record<
@@ -107,6 +115,13 @@ function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState {
         api_key: "",
         clear_key: false,
       },
+    },
+    crm_connector: {
+      endpoint_url: ps.crm_connector?.endpoint_url ?? "",
+      tenant_id: ps.crm_connector?.tenant_id ?? "",
+      auth_env: ps.crm_connector?.auth_env || "WESLACK_CRM_TOKEN",
+      auth_credential: "",
+      clear_auth: false,
     },
   };
 }
@@ -771,6 +786,36 @@ export function App(): ReactElement {
     setActiveSessionId(res.data.session_id);
     setTodos(res.data.todos);
     setNoticeBanner(`已将 ${res.data.promoted} 条台账待办转入行动待办看板，可直接推送飞书或 Notion。`);
+  };
+
+  const handleTriggerCrmQuote = async (entry: AnalysisEntry) => {
+    const endpoint = providerSettings?.crm_connector?.endpoint_url?.trim() ?? "";
+    const dryRun = endpoint.length === 0;
+    setBusyAction(`crm-quote-${entry.id}`);
+    const res = await callBackendRpc<{
+      receipt: CrmQuoteDeliveryReceipt;
+      entries?: AnalysisEntry[];
+    }>("trigger_crm_quote", { id: entry.id, dry_run: dryRun });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    if (res.data.entries) {
+      setEntries(res.data.entries);
+    }
+    if (res.data.receipt.quote) {
+      const q = res.data.receipt.quote;
+      const totalStr = `${q.currency} ${Math.round(q.final_total).toLocaleString("en-US")}`;
+      setNoticeBanner(
+        `已触发 CRM 自动报价：单号 ${q.quote_no}（总计 ${totalStr}，基建与年服务 ${Math.round(q.infrastructure_and_service_total).toLocaleString("en-US")}${q.ad_budget_total > 0 ? ` + 全渠道广告池 ${Math.round(q.ad_budget_total).toLocaleString("en-US")}` : ""}）。`,
+      );
+    } else {
+      setNoticeBanner(
+        "已生成脱敏后的 CRM 自动报价事件载荷预览（未配置远端接口地址，可在「设置 → CRM 自动报价连接器」填入接口后执行实时落账）。",
+      );
+    }
   };
 
   const handleCopyDraft = async (draftKey: string, text: string) => {
@@ -1595,7 +1640,42 @@ export function App(): ReactElement {
                             <pre className="raw-pre">{entry.raw}</pre>
                           </details>
 
+                          {entry.crm_quote && (
+                            <div className="meta-row">
+                              <span className="snap-pill">
+                                CRM 报价单 {entry.crm_quote.quote_no}
+                              </span>
+                              <span className="mono">
+                                {entry.crm_quote.currency}{" "}
+                                {Math.round(entry.crm_quote.final_total).toLocaleString("en-US")}
+                              </span>
+                              {entry.crm_quote.quotes_url && (
+                                <a
+                                  href={entry.crm_quote.quotes_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="btn btn-compact"
+                                >
+                                  查看报价台账
+                                </a>
+                              )}
+                            </div>
+                          )}
+
                           <div className="card-footer">
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-compact"
+                              disabled={busyAction === `crm-quote-${entry.id}`}
+                              onClick={() => void handleTriggerCrmQuote(entry)}
+                            >
+                              <IconSendExternal size={16} />
+                              <span>
+                                {busyAction === `crm-quote-${entry.id}`
+                                  ? "报价生成中"
+                                  : "生成 CRM 报价"}
+                              </span>
+                            </button>
                             <button
                               type="button"
                               className="btn btn-compact danger-text"
@@ -2124,6 +2204,139 @@ export function App(): ReactElement {
                     </div>
                   );
                 })}
+              </fieldset>
+            )}
+
+            {providerDraft && providerSettings && (
+              <fieldset className="provider-fieldset">
+                <legend className="field-label">CRM 自动报价连接器（事件驱动）</legend>
+                <span className="field-hint">
+                  仅发送本地脱敏后的结构化需求事实（不含原始聊天文本），驱动 Console CRM 自动核价立账；访问凭证以 0600 权限保存在仓库外 ~/.weslack/config.json。
+                </span>
+                <div className="provider-card">
+                  <div className="field-group">
+                    <label htmlFor="crm-quote-endpoint" className="field-label">
+                      CRM 自动报价事件接口地址
+                    </label>
+                    <input
+                      id="crm-quote-endpoint"
+                      type="url"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="text-input mono"
+                      placeholder="https://console.paibaowork.com/api/crm/events/weslack"
+                      value={providerDraft.crm_connector.endpoint_url}
+                      onChange={(e) =>
+                        setProviderDraft({
+                          ...providerDraft,
+                          crm_connector: {
+                            ...providerDraft.crm_connector,
+                            endpoint_url: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label htmlFor="crm-quote-tenant" className="field-label">
+                      目标工作区 ID（可选）
+                    </label>
+                    <input
+                      id="crm-quote-tenant"
+                      type="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="text-input mono"
+                      placeholder="留空按令牌默认所属工作区入账"
+                      value={providerDraft.crm_connector.tenant_id}
+                      onChange={(e) =>
+                        setProviderDraft({
+                          ...providerDraft,
+                          crm_connector: {
+                            ...providerDraft.crm_connector,
+                            tenant_id: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field-group">
+                    <div className="card-header">
+                      <label htmlFor="crm-quote-auth" className="field-label">
+                        CRM 访问凭证（Bearer，0600 本机落盘）
+                      </label>
+                      {providerSettings.crm_connector?.has_saved_auth &&
+                        !providerDraft.crm_connector.clear_auth && (
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            onClick={() =>
+                              setProviderDraft({
+                                ...providerDraft,
+                                crm_connector: {
+                                  ...providerDraft.crm_connector,
+                                  auth_credential: "",
+                                  clear_auth: true,
+                                },
+                              })
+                            }
+                          >
+                            清除已存凭证
+                          </button>
+                        )}
+                    </div>
+                    <input
+                      id="crm-quote-auth"
+                      type="password"
+                      autoComplete="new-password"
+                      spellCheck={false}
+                      className="text-input mono"
+                      placeholder={
+                        providerDraft.crm_connector.clear_auth
+                          ? "保存后将清除已存凭证"
+                          : providerSettings.crm_connector?.has_saved_auth
+                            ? "已保存凭证（留空保持不变）"
+                            : "粘贴访问凭证，或留空读取下方环境变量"
+                      }
+                      value={providerDraft.crm_connector.auth_credential}
+                      onChange={(e) =>
+                        setProviderDraft({
+                          ...providerDraft,
+                          crm_connector: {
+                            ...providerDraft.crm_connector,
+                            auth_credential: e.target.value,
+                            clear_auth: false,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label htmlFor="crm-quote-env" className="field-label">
+                      备用凭证环境变量名
+                    </label>
+                    <input
+                      id="crm-quote-env"
+                      type="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="text-input mono"
+                      value={providerDraft.crm_connector.auth_env}
+                      onChange={(e) =>
+                        setProviderDraft({
+                          ...providerDraft,
+                          crm_connector: {
+                            ...providerDraft.crm_connector,
+                            auth_env: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                </div>
               </fieldset>
             )}
 

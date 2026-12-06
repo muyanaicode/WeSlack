@@ -8,8 +8,8 @@
 
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    AppSettings, ProviderProtocol, ProviderSlotId, PublicProviderMap, PublicProviderSettings,
-    PublicProviderSlot,
+    AppSettings, ProviderProtocol, ProviderSlotId, PublicCrmConnectorSettings, PublicProviderMap,
+    PublicProviderSettings, PublicProviderSlot,
 };
 use crate::security::{
     extract_url_host, is_loopback_url, resolve_provider_config_path, write_secure_file_atomic,
@@ -44,10 +44,39 @@ pub struct StoredProviderSlots {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredCrmConnector {
+    #[serde(default)]
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub auth_credential: String,
+    #[serde(default = "default_crm_auth_env")]
+    pub auth_env: String,
+}
+
+fn default_crm_auth_env() -> String {
+    "WESLACK_CRM_TOKEN".to_string()
+}
+
+impl Default for StoredCrmConnector {
+    fn default() -> Self {
+        Self {
+            endpoint_url: String::new(),
+            tenant_id: String::new(),
+            auth_credential: String::new(),
+            auth_env: default_crm_auth_env(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredProviderConfig {
     #[serde(default)]
     pub active: ProviderSlotId,
     pub providers: StoredProviderSlots,
+    #[serde(default)]
+    pub crm_connector: StoredCrmConnector,
 }
 
 impl Default for StoredProviderConfig {
@@ -82,6 +111,7 @@ impl Default for StoredProviderConfig {
                     api_key_env: "WESLACK_CLOUD_API_KEY".to_string(),
                 },
             },
+            crm_connector: StoredCrmConnector::default(),
         }
     }
 }
@@ -102,6 +132,23 @@ pub fn resolve_slot_api_key(slot: &StoredProviderSlot) -> Option<String> {
         return Some(saved.to_string());
     }
     let env_name = slot.api_key_env.trim();
+    if !env_name.is_empty() {
+        if let Ok(val) = std::env::var(env_name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_crm_auth_credential(connector: &StoredCrmConnector) -> Option<String> {
+    let saved = connector.auth_credential.trim();
+    if !saved.is_empty() {
+        return Some(saved.to_string());
+    }
+    let env_name = connector.auth_env.trim();
     if !env_name.is_empty() {
         if let Ok(val) = std::env::var(env_name) {
             let trimmed = val.trim();
@@ -152,6 +199,21 @@ pub fn load_provider_config_from(path: &Path, fallback: Option<&AppSettings>) ->
         merge_saved_slot(&mut cfg.providers.local, provs.get("local"), false);
         merge_saved_slot(&mut cfg.providers.byok, provs.get("byok"), true);
         merge_saved_slot(&mut cfg.providers.cloud, provs.get("cloud"), true);
+    }
+
+    if let Some(crm) = saved.get("crm_connector").and_then(|v| v.as_object()) {
+        if let Some(v) = crm.get("endpoint_url").and_then(|x| x.as_str()) {
+            cfg.crm_connector.endpoint_url = v.trim().to_string();
+        }
+        if let Some(v) = crm.get("tenant_id").and_then(|x| x.as_str()) {
+            cfg.crm_connector.tenant_id = v.trim().to_string();
+        }
+        if let Some(v) = crm.get("auth_credential").and_then(|x| x.as_str()) {
+            cfg.crm_connector.auth_credential = v.trim().to_string();
+        }
+        if let Some(v) = crm.get("auth_env").and_then(|x| x.as_str()) {
+            cfg.crm_connector.auth_env = v.trim().to_string();
+        }
     }
 
     cfg
@@ -231,6 +293,13 @@ pub fn to_public_settings(cfg: &StoredProviderConfig) -> PublicProviderSettings 
             byok: to_slot(&cfg.providers.byok),
             cloud: to_slot(&cfg.providers.cloud),
         },
+        crm_connector: PublicCrmConnectorSettings {
+            endpoint_url: cfg.crm_connector.endpoint_url.clone(),
+            tenant_id: cfg.crm_connector.tenant_id.clone(),
+            auth_env: cfg.crm_connector.auth_env.clone(),
+            has_auth: resolve_crm_auth_credential(&cfg.crm_connector).is_some(),
+            has_saved_auth: !cfg.crm_connector.auth_credential.trim().is_empty(),
+        },
     }
 }
 
@@ -273,6 +342,38 @@ pub fn update_provider_config_at(
         apply_slot_patch("local", &mut cfg.providers.local, provs.get("local"), false)?;
         apply_slot_patch("byok", &mut cfg.providers.byok, provs.get("byok"), true)?;
         apply_slot_patch("cloud", &mut cfg.providers.cloud, provs.get("cloud"), true)?;
+    }
+
+    if let Some(crm) = obj.get("crm_connector").and_then(|v| v.as_object()) {
+        if let Some(v) = crm.get("endpoint_url").and_then(|x| x.as_str()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty()
+                && !(trimmed.starts_with("https://") || is_loopback_url(trimmed, false))
+            {
+                return Err(WeSlackError::InvalidInput(
+                    "CRM 自动报价连接器地址必须使用 https://（仅本机联调允许 http://127.0.0.1 或 http://localhost）".into(),
+                ));
+            }
+            cfg.crm_connector.endpoint_url = trimmed.to_string();
+        }
+        if let Some(v) = crm.get("tenant_id").and_then(|x| x.as_str()) {
+            cfg.crm_connector.tenant_id = v.trim().to_string();
+        }
+        if let Some(v) = crm.get("auth_env").and_then(|x| x.as_str()) {
+            cfg.crm_connector.auth_env = v.trim().to_string();
+        }
+        let clear = crm
+            .get("clear_auth")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        if clear {
+            cfg.crm_connector.auth_credential.clear();
+        } else if let Some(cred) = crm.get("auth_credential").and_then(|x| x.as_str()) {
+            let trimmed = cred.trim();
+            if !trimmed.is_empty() {
+                cfg.crm_connector.auth_credential = trimmed.to_string();
+            }
+        }
     }
 
     save_provider_config_to(path, &cfg)?;

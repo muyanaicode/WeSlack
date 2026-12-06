@@ -2,16 +2,16 @@ use crate::beeper_adapter::BeeperAdapter;
 use crate::cloud_events;
 use crate::cognitive::analyze_session_messages;
 use crate::connectors::{
-    build_cluster_webhook_payload, build_feishu_todo_payload, build_notion_todo_payload,
-    deliver_webhook_json,
+    build_cluster_webhook_payload, build_crm_quote_event_payload, build_feishu_todo_payload,
+    build_notion_todo_payload, deliver_crm_quote_event, deliver_webhook_json,
 };
 use crate::deep_analysis::analyze_pasted_text;
 use crate::degrade::VisualOcrDeduplicator;
 use crate::demo_seed::seed_demo_workspace;
 use crate::error::{Result, WeSlackError};
-use crate::models::{ActionTodo, AppSettings, RawChatMessage, TodoCategory};
+use crate::models::{ActionTodo, AnalysisEntry, AppSettings, CrmQuoteSummary, RawChatMessage, TodoCategory};
 use crate::provider_config::{
-    load_provider_config, to_public_settings, update_provider_config,
+    load_provider_config, resolve_crm_auth_credential, to_public_settings, update_provider_config,
 };
 use crate::storage::HybridStore;
 use crate::vault_adapter::WechatVaultAdapter;
@@ -69,7 +69,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let vault_status = vault.status();
             let provider_cfg = load_provider_config(Some(&settings));
             let provider_settings = to_public_settings(&provider_cfg);
-            let entries = store.list_analysis_entries("", 50)?;
+            let mut entries = store.list_analysis_entries("", 50)?;
+            hydrate_entry_quotes(&store, &mut entries);
             Ok(json!({
                 "sessions": sessions,
                 "active_session_id": active_sid,
@@ -544,7 +545,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let settings = store.load_settings()?;
             let draft = analyze_pasted_text(chat, text, &settings)?;
             let entry = store.save_analysis_entry(&draft)?;
-            let entries = store.list_analysis_entries("", 50)?;
+            let mut entries = store.list_analysis_entries("", 50)?;
+            hydrate_entry_quotes(&store, &mut entries);
             Ok(json!({
                 "entry": entry,
                 "entries": entries
@@ -557,7 +559,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-            let entries = store.list_analysis_entries(query, limit)?;
+            let mut entries = store.list_analysis_entries(query, limit)?;
+            hydrate_entry_quotes(&store, &mut entries);
             Ok(json!({ "entries": entries }))
         }
         "delete_entry" => {
@@ -637,7 +640,84 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "sessions": store.list_sessions()?
             }))
         }
+        "trigger_crm_quote" => {
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| WeSlackError::InvalidInput("缺少有效的台账记录 id".into()))?;
+            let dry_run = params
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let entry = store.get_analysis_entry(id)?;
+            let settings = store.load_settings()?;
+            let provider_cfg = load_provider_config(Some(&settings));
+            let crm_cfg = &provider_cfg.crm_connector;
+            let tenant_id = params
+                .get("tenant_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(crm_cfg.tenant_id.as_str());
+            let customer_company = params.get("customer_company").and_then(|v| v.as_str());
+            let contact_name = params.get("contact_name").and_then(|v| v.as_str());
+            let domain = params.get("domain").and_then(|v| v.as_str());
+            let ad_budget_amount = params.get("ad_budget_amount").and_then(|v| v.as_f64());
+            let no_discount = params.get("no_discount").and_then(|v| v.as_bool());
+
+            let payload = build_crm_quote_event_payload(
+                &entry,
+                tenant_id,
+                customer_company,
+                contact_name,
+                domain,
+                ad_budget_amount,
+                no_discount,
+            );
+
+            if dry_run {
+                return Ok(json!({
+                    "receipt": {
+                        "target": "CRM 自动报价",
+                        "status_code": 200,
+                        "delivered_at": chrono::Utc::now().to_rfc3339(),
+                        "mode": "template_preview",
+                        "mapped_payload": payload
+                    }
+                }));
+            }
+
+            let bearer = resolve_crm_auth_credential(crm_cfg);
+            let receipt = deliver_crm_quote_event(
+                &crm_cfg.endpoint_url,
+                bearer.as_deref(),
+                payload,
+            )?;
+
+            if let Some(ref summary) = receipt.quote {
+                if let Ok(serialized) = serde_json::to_string(summary) {
+                    let _ = store.engine_set(&format!("crm_quote:entry:{}", id), &serialized);
+                }
+            }
+
+            let mut entries = store.list_analysis_entries("", 50)?;
+            hydrate_entry_quotes(&store, &mut entries);
+            Ok(json!({
+                "receipt": receipt,
+                "entries": entries
+            }))
+        }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),
+    }
+}
+
+fn hydrate_entry_quotes(store: &HybridStore, entries: &mut [AnalysisEntry]) {
+    for entry in entries.iter_mut() {
+        let key = format!("crm_quote:entry:{}", entry.id);
+        if let Ok(Some(raw_json)) = store.engine_get(&key) {
+            if let Ok(parsed) = serde_json::from_str::<CrmQuoteSummary>(&raw_json) {
+                entry.crm_quote = Some(parsed);
+            }
+        }
     }
 }
 

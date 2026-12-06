@@ -1,5 +1,9 @@
 use crate::error::{Result, WeSlackError};
-use crate::models::{ActionTodo, ThreadClusterCard, WebhookDeliveryReceipt};
+use crate::models::{
+    ActionTodo, AnalysisEntry, CrmQuoteDeliveryReceipt, CrmQuoteSummary, ThreadClusterCard,
+    WebhookDeliveryReceipt,
+};
+use crate::security::{is_loopback_url, redact_sensitive_for_llm};
 use chrono::Utc;
 use std::time::Duration;
 
@@ -127,6 +131,245 @@ pub fn deliver_webhook_json(
         target: target_name.to_string(),
         status_code: status,
         delivered_at: Utc::now().to_rfc3339(),
+        mapped_payload: payload,
+    })
+}
+
+/// 构造脱敏后的 WeSlack → CRM 自动报价事件载荷（严禁包含 raw / 原始聊天字段）。
+pub fn build_crm_quote_event_payload(
+    entry: &AnalysisEntry,
+    tenant_id: &str,
+    customer_company: Option<&str>,
+    contact_name: Option<&str>,
+    domain: Option<&str>,
+    ad_budget_amount: Option<f64>,
+    no_discount: Option<bool>,
+) -> serde_json::Value {
+    let safe_chat = redact_sensitive_for_llm(entry.chat.trim());
+    let safe_summary = redact_sensitive_for_llm(entry.summary.trim());
+    let safe_facts: Vec<String> = entry
+        .deep
+        .facts
+        .iter()
+        .map(|f| redact_sensitive_for_llm(f.trim()))
+        .filter(|f| !f.is_empty())
+        .collect();
+    let safe_decisions: Vec<serde_json::Value> = entry
+        .deep
+        .decisions
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "decision": redact_sensitive_for_llm(d.decision.trim()),
+                "reason": redact_sensitive_for_llm(d.reason.trim())
+            })
+        })
+        .collect();
+    let safe_problems: Vec<serde_json::Value> = entry
+        .deep
+        .problems
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "issue": redact_sensitive_for_llm(p.issue.trim()),
+                "cause": redact_sensitive_for_llm(p.cause.trim())
+            })
+        })
+        .collect();
+    let safe_risks: Vec<String> = entry
+        .deep
+        .risks
+        .iter()
+        .map(|r| redact_sensitive_for_llm(r.trim()))
+        .filter(|r| !r.is_empty())
+        .collect();
+    let safe_people: Vec<serde_json::Value> = entry
+        .deep
+        .people
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": redact_sensitive_for_llm(p.name.trim()),
+                "role": redact_sensitive_for_llm(p.role.trim())
+            })
+        })
+        .collect();
+    let safe_todos: Vec<serde_json::Value> = entry
+        .todos
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "task": redact_sensitive_for_llm(t.task.trim()),
+                "who": redact_sensitive_for_llm(t.who.trim()),
+                "due": redact_sensitive_for_llm(t.due.trim())
+            })
+        })
+        .collect();
+
+    let company = customer_company
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_sensitive_for_llm)
+        .unwrap_or_else(|| {
+            if safe_chat.is_empty() {
+                "WeSlack 客户线索".to_string()
+            } else {
+                safe_chat.clone()
+            }
+        });
+
+    let mut customer = serde_json::Map::new();
+    customer.insert("company".to_string(), serde_json::Value::String(company));
+    if let Some(c) = contact_name.map(str::trim).filter(|s| !s.is_empty()) {
+        customer.insert(
+            "contact_name".to_string(),
+            serde_json::Value::String(redact_sensitive_for_llm(c)),
+        );
+    }
+    if let Some(d) = domain.map(str::trim).filter(|s| !s.is_empty()) {
+        customer.insert("domain".to_string(), serde_json::Value::String(d.to_string()));
+    }
+
+    let mut commercial = serde_json::Map::new();
+    if let Some(flag) = no_discount {
+        commercial.insert("no_discount".to_string(), serde_json::Value::Bool(flag));
+    }
+    if let Some(ad) = ad_budget_amount {
+        if ad.is_finite() && ad >= 0.0 {
+            commercial.insert("ad_budget_amount".to_string(), serde_json::json!(ad.round()));
+        }
+    }
+
+    let mut root = serde_json::json!({
+        "weslack_schema": "weslack.quote_event/v1",
+        "source_event_id": format!("weslack:entry:{}:{}", entry.id, entry.created_at),
+        "chat": safe_chat,
+        "summary": safe_summary,
+        "customer": serde_json::Value::Object(customer),
+        "people": safe_people,
+        "facts": safe_facts,
+        "decisions": safe_decisions,
+        "problems": safe_problems,
+        "risks": safe_risks,
+        "todos": safe_todos,
+        "commercial": serde_json::Value::Object(commercial),
+        "privacy": {
+            "contains_raw_messages": false,
+            "redacted_locally": true
+        }
+    });
+    if !tenant_id.trim().is_empty() {
+        if let Some(obj) = root.as_object_mut() {
+            obj.insert(
+                "tenant_id".to_string(),
+                serde_json::Value::String(tenant_id.trim().to_string()),
+            );
+        }
+    }
+    root
+}
+
+/// 将脱敏后的事件载荷 POST 至 Console/CRM 自动报价接口并解析回执。
+pub fn deliver_crm_quote_event(
+    endpoint_url: &str,
+    bearer_auth: Option<&str>,
+    payload: serde_json::Value,
+) -> Result<CrmQuoteDeliveryReceipt> {
+    let url = endpoint_url.trim();
+    if url.is_empty() {
+        return Err(WeSlackError::WebhookDeliveryFailed(
+            "尚未配置 CRM 自动报价连接器地址，请在「设置 → CRM 自动报价连接器」中填写".to_string(),
+        ));
+    }
+    if !(url.starts_with("https://") || is_loopback_url(url, false)) {
+        return Err(WeSlackError::WebhookDeliveryFailed(
+            "CRM 连接器地址必须使用 https://（仅本机调试允许 http://127.0.0.1 或 http://localhost）"
+                .to_string(),
+        ));
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(25))
+        .build();
+
+    let mut req = agent.post(url).set("Content-Type", "application/json");
+    if let Some(cred) = bearer_auth.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {}", cred));
+    }
+
+    let response = req
+        .send_json(payload.clone())
+        .map_err(|e| WeSlackError::WebhookDeliveryFailed(format!("CRM 自动报价投递失败: {}", e)))?;
+
+    let status = response.status();
+    let resp_json: serde_json::Value = response
+        .into_json()
+        .unwrap_or_else(|_| serde_json::json!({}));
+
+    if !(200..300).contains(&status) {
+        let msg = resp_json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("远端返回非成功状态");
+        return Err(WeSlackError::WebhookDeliveryFailed(format!(
+            "CRM 返回 HTTP {}：{}",
+            status, msg
+        )));
+    }
+
+    let delivered_at = Utc::now().to_rfc3339();
+    let quote = resp_json
+        .get("quoteNo")
+        .and_then(|v| v.as_str())
+        .map(|qno| CrmQuoteSummary {
+            quote_no: qno.to_string(),
+            currency: resp_json
+                .get("currency")
+                .and_then(|v| v.as_str())
+                .unwrap_or("CNY")
+                .to_string(),
+            final_total: resp_json
+                .get("finalTotal")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            infrastructure_and_service_total: resp_json
+                .get("infrastructureAndServiceTotal")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            ad_budget_total: resp_json
+                .get("adBudgetTotal")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            no_discount: resp_json
+                .get("noDiscount")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            crm_synced: resp_json
+                .get("crmSynced")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            crm_lead_id: resp_json
+                .get("crmLeadId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            crm_record_url: resp_json
+                .get("crmRecordUrl")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            quotes_url: resp_json
+                .get("quotesUrl")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            delivered_at: delivered_at.clone(),
+        });
+
+    Ok(CrmQuoteDeliveryReceipt {
+        target: "CRM 自动报价".to_string(),
+        status_code: status,
+        delivered_at,
+        mode: "live_delivered".to_string(),
+        quote,
         mapped_payload: payload,
     })
 }

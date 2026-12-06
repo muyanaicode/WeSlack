@@ -153,6 +153,18 @@ impl HybridStore {
         Ok(())
     }
 
+    pub fn engine_get(&self, key: &str) -> Result<Option<String>> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT val FROM engine_meta WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS engine_meta (
@@ -1032,6 +1044,7 @@ fn map_analysis_entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AnalysisEnt
         deep: serde_json::from_str::<DeepBreakdown>(&deep_str).unwrap_or_default(),
         engine_source: r.get(8)?,
         warning: r.get(9)?,
+        crm_quote: None,
     })
 }
 

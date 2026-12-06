@@ -160,12 +160,44 @@ export interface PublicProviderMap {
   cloud: PublicProviderSlot;
 }
 
+export interface PublicCrmConnectorSettings {
+  endpoint_url: string;
+  tenant_id: string;
+  auth_env: string;
+  has_auth: boolean;
+  has_saved_auth: boolean;
+}
+
 export interface PublicProviderSettings {
   active: ProviderSlotId;
   leaves_computer: boolean;
   destination_host: string | null;
   active_model: string;
   providers: PublicProviderMap;
+  crm_connector: PublicCrmConnectorSettings;
+}
+
+export interface CrmQuoteSummary {
+  quote_no: string;
+  currency: string;
+  final_total: number;
+  infrastructure_and_service_total: number;
+  ad_budget_total: number;
+  no_discount: boolean;
+  crm_synced: boolean;
+  crm_lead_id?: string | null;
+  crm_record_url?: string | null;
+  quotes_url?: string | null;
+  delivered_at: string;
+}
+
+export interface CrmQuoteDeliveryReceipt {
+  target: string;
+  status_code: number;
+  delivered_at: string;
+  mode: string;
+  quote?: CrmQuoteSummary | null;
+  mapped_payload: Record<string, unknown>;
 }
 
 export interface AnalysisTodoItem {
@@ -217,6 +249,7 @@ export interface AnalysisEntry {
   deep: DeepBreakdown;
   engine_source: string;
   warning?: string | null;
+  crm_quote?: CrmQuoteSummary | null;
 }
 
 export interface BootstrapPayload {
