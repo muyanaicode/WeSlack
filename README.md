@@ -149,6 +149,23 @@ npm run bundle:macos -- --install
 
 ---
 
+## AI 开发工厂：Issue → PR
+
+本仓库自带一个由智能体驱动的交付回路：维护者给 issue 打上 `ai-fix` 标签，工厂每 15 分钟拾取一条，在隔离克隆中由 Claude Code 修复，跑通 `npm test` 与 `npm run build` 后自动提交分支并开 PR（正文 `Closes #N`），等待人工评审合并。
+
+```bash
+# 单次运行（本地调试）
+node scripts/issue-factory.mjs --dry-run
+node scripts/issue-factory.mjs
+
+# 安装常驻定时（macOS LaunchAgent，15 分钟一次）
+node scripts/issue-factory.mjs --install
+```
+
+安全边界：只有被维护者打上 `ai-fix` 的 issue 才会进入处理；issue 正文被当作不可信数据处理，不能触发网络外发、CI 修改或密钥访问；修复未通过校验或产生空改动时自动打上 `ai-needs-human` 转人工；工厂永不自动合并。
+
+---
+
 ## 开源与云托管
 
 WeSlack 遵循「**单机核心永久开源不阉割，托管省心与跨端协同才收费**」的双轨模式。完整商业模型见 [docs/BUSINESS-MODEL.md](./docs/BUSINESS-MODEL.md)，档位唯一事实源见 [src/catalog/plans.json](./src/catalog/plans.json)。
