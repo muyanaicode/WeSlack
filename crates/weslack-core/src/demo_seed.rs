@@ -299,5 +299,7 @@ pub fn seed_demo_workspace(store: &mut HybridStore) -> Result<usize> {
         let _ = evaluate_session_proactive_events(store, session, now_ts, false)?;
     }
 
+    let _ = crate::channels::rebuild_virtual_channels(store)?;
+
     Ok(inserted)
 }

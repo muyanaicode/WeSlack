@@ -123,6 +123,8 @@
   --control-height-lg: 36px;
 
   --layout-max-width: 960px;
+  --layout-workspace-max: 1180px;
+  --channel-rail-width: 236px;
   --layout-single-max: 640px;
   --layout-scroll-max: 440px;
   --dialog-max-width: 500px;

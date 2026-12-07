@@ -2,10 +2,13 @@ use crate::deep_analysis::DraftAnalysisEntry;
 use crate::degrade::normalize_raw_message;
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    ActionTodo, AnalysisEntry, AppSettings, ChatSession, CircleTier, ContactEntry, DeepBreakdown,
+    ActionTodo, AnalysisEntry, AnchorType, AppSettings, CandidateChannelHint, ChannelAnchor,
+    ChannelBindOp, ChannelKind, ChatSession, CircleTier, ContactEntry, DeepBreakdown,
     DegradationKind, HybridSearchHit, HybridSearchResponse, MaterialAsset, MaterialKind,
-    NormalizedMessage, ProactiveItem, ProactiveKind, ProactivePriority, ProactiveSettings,
-    ProactiveStatus, RawChatMessage, ThreadClusterCard, TodoCategory, WatchSubscription,
+    MessageSpan, NormalizedMessage, ProactiveItem, ProactiveKind, ProactivePriority,
+    ProactiveSettings, ProactiveStatus, ProposedChannelDraft, RawChatMessage, SessionRoutingMode,
+    ThreadClusterCard, TodoCategory, VirtualChannel, VisibilityLane, WatchSubscription,
+    TRIAGE_INBOX_CHANNEL_ID,
 };
 use crate::security::{ensure_secure_data_dir, write_secure_file};
 use jieba_rs::Jieba;
@@ -319,10 +322,94 @@ impl HybridStore {
             CREATE INDEX IF NOT EXISTS idx_proactive_status_remind
                 ON proactive_items(status, remind_at_ts);
             CREATE INDEX IF NOT EXISTS idx_proactive_session
-                ON proactive_items(session_id, status);",
+                ON proactive_items(session_id, status);
+
+            CREATE TABLE IF NOT EXISTS virtual_channels (
+                channel_id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'customer_deal',
+                circle TEXT NOT NULL DEFAULT 'prospect_followup',
+                primary_domain TEXT,
+                crm_account_hint TEXT,
+                summary_snapshot TEXT NOT NULL DEFAULT '',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                unread_span_count INTEGER NOT NULL DEFAULT 0,
+                last_active_ts INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS channel_anchors (
+                anchor_id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                anchor_type TEXT NOT NULL,
+                anchor_value TEXT NOT NULL,
+                normalized_value TEXT NOT NULL,
+                weight REAL NOT NULL DEFAULT 0.9,
+                is_mutex INTEGER NOT NULL DEFAULT 1,
+                source TEXT NOT NULL DEFAULT 'auto_extracted',
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(channel_id, anchor_type, normalized_value)
+            );
+            CREATE INDEX IF NOT EXISTS idx_channel_anchors_norm
+                ON channel_anchors(normalized_value);
+
+            CREATE TABLE IF NOT EXISTS message_spans (
+                span_id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                session_title TEXT NOT NULL,
+                visibility_lane TEXT NOT NULL DEFAULT 'customer_facing',
+                start_ts INTEGER NOT NULL,
+                end_ts INTEGER NOT NULL,
+                message_ids_json TEXT NOT NULL,
+                message_count INTEGER NOT NULL,
+                topic_headline TEXT NOT NULL DEFAULT '',
+                extracted_domains_json TEXT NOT NULL DEFAULT '[]',
+                extracted_people_json TEXT NOT NULL DEFAULT '[]',
+                extracted_files_json TEXT NOT NULL DEFAULT '[]',
+                has_call_boundary INTEGER NOT NULL DEFAULT 0,
+                confidence REAL NOT NULL DEFAULT 0.5,
+                bind_reason TEXT NOT NULL DEFAULT '',
+                proposed_channel_json TEXT,
+                candidate_channels_json TEXT NOT NULL DEFAULT '[]',
+                manually_locked INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_message_spans_channel_ts
+                ON message_spans(channel_id, end_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_message_spans_session_ts
+                ON message_spans(session_id, start_ts ASC);
+
+            CREATE TABLE IF NOT EXISTS span_messages (
+                message_id TEXT PRIMARY KEY,
+                span_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                timestamp INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_span_messages_channel_ts
+                ON span_messages(channel_id, timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS channel_bind_ops (
+                op_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                op_kind TEXT NOT NULL,
+                span_id TEXT NOT NULL,
+                prev_channel_id TEXT NOT NULL,
+                new_channel_id TEXT NOT NULL,
+                created_channel_id TEXT,
+                prev_manually_locked INTEGER NOT NULL DEFAULT 0,
+                learned_anchor_ids_json TEXT NOT NULL DEFAULT '[]',
+                split_child_span_id TEXT,
+                created_at INTEGER NOT NULL
+            );",
         )?;
 
         self.ensure_session_columns()?;
+        self.ensure_builtin_triage_channel()?;
 
         let existing_dim: Option<String> = self
             .conn
@@ -460,7 +547,52 @@ impl HybridStore {
                 [],
             )?;
         }
+        if !cols.contains("routing_mode") {
+            self.conn.execute(
+                "ALTER TABLE sessions ADD COLUMN routing_mode TEXT NOT NULL DEFAULT 'auto'",
+                [],
+            )?;
+        }
+        if !cols.contains("bound_channel_id") {
+            self.conn.execute(
+                "ALTER TABLE sessions ADD COLUMN bound_channel_id TEXT",
+                [],
+            )?;
+        }
         Ok(())
+    }
+
+    fn ensure_builtin_triage_channel(&self) -> Result<()> {
+        let now_ts = chrono::Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO virtual_channels(
+                channel_id, slug, display_name, kind, circle, primary_domain,
+                crm_account_hint, summary_snapshot, pinned, archived, unread_span_count,
+                last_active_ts, created_at, updated_at
+             ) VALUES (?1, 'triage-inbox', '待归属收件箱', 'triage_inbox', 'prospect_followup',
+                       NULL, NULL, '暂存低置信度与待确认新建的客户域名话轮，避免跨客户串台。',
+                       1, 0, 0, 0, ?2, ?2)",
+            params![TRIAGE_INBOX_CHANNEL_ID, now_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_session_routing(
+        &self,
+        session_id: &str,
+        routing_mode: SessionRoutingMode,
+        bound_channel_id: Option<&str>,
+    ) -> Result<ChatSession> {
+        let changed = self.conn.execute(
+            "UPDATE sessions SET routing_mode = ?1, bound_channel_id = ?2 WHERE session_id = ?3",
+            params![routing_mode.as_str(), bound_channel_id, session_id],
+        )?;
+        if changed == 0 {
+            return Err(WeSlackError::InvalidInput(format!("未找到会话 {}", session_id)));
+        }
+        let _ = self.bump_proactive_rev();
+        self.get_session(session_id)?
+            .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到会话 {}", session_id)))
     }
 
     pub fn upsert_session(
@@ -526,7 +658,7 @@ impl HybridStore {
                 "SELECT s.session_id, s.title, s.is_group, s.participant_count,
                         s.whitelisted, s.blacklisted, s.last_message_preview, s.last_active_ts,
                         (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS msg_cnt,
-                        s.circle, s.proactive_muted
+                        s.circle, s.proactive_muted, s.routing_mode, s.bound_channel_id
                  FROM sessions s
                  WHERE s.session_id = ?1",
                 params![session_id],
@@ -716,7 +848,8 @@ impl HybridStore {
         let mut stmt = self.conn.prepare(
             "SELECT s.session_id, s.title, s.is_group, s.participant_count,
                     s.whitelisted, s.blacklisted, s.last_message_preview, s.last_active_ts,
-                    COUNT(m.rowid) AS msg_cnt, s.circle, s.proactive_muted
+                    COUNT(m.rowid) AS msg_cnt, s.circle, s.proactive_muted,
+                    s.routing_mode, s.bound_channel_id
              FROM sessions s
              LEFT JOIN messages m ON m.session_id = s.session_id
              GROUP BY s.session_id
@@ -1801,10 +1934,824 @@ impl HybridStore {
         )?;
         Ok((p0.max(0) as usize, total.max(0) as usize))
     }
+
+    pub fn upsert_virtual_channel(&self, ch: &VirtualChannel) -> Result<VirtualChannel> {
+        self.conn.execute(
+            "INSERT INTO virtual_channels(
+                channel_id, slug, display_name, kind, circle, primary_domain,
+                crm_account_hint, summary_snapshot, pinned, archived, unread_span_count,
+                last_active_ts, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(channel_id) DO UPDATE SET
+               display_name = excluded.display_name,
+               kind = excluded.kind,
+               circle = excluded.circle,
+               primary_domain = COALESCE(excluded.primary_domain, virtual_channels.primary_domain),
+               crm_account_hint = COALESCE(excluded.crm_account_hint, virtual_channels.crm_account_hint),
+               summary_snapshot = CASE WHEN excluded.summary_snapshot <> '' THEN excluded.summary_snapshot ELSE virtual_channels.summary_snapshot END,
+               pinned = excluded.pinned,
+               archived = excluded.archived,
+               last_active_ts = MAX(virtual_channels.last_active_ts, excluded.last_active_ts),
+               updated_at = excluded.updated_at",
+            params![
+                ch.channel_id,
+                ch.slug,
+                ch.display_name,
+                ch.kind.as_str(),
+                ch.circle.as_str(),
+                ch.primary_domain,
+                ch.crm_account_hint,
+                ch.summary_snapshot,
+                i32::from(ch.pinned),
+                i32::from(ch.archived),
+                ch.unread_span_count as i64,
+                ch.last_active_ts,
+                ch.created_at,
+                ch.updated_at,
+            ],
+        )?;
+        let _ = self.bump_proactive_rev();
+        self.get_virtual_channel(&ch.channel_id)?
+            .ok_or_else(|| WeSlackError::StorageIo(format!("写入频道 {} 失败", ch.channel_id)))
+    }
+
+    pub fn get_virtual_channel(&self, channel_id: &str) -> Result<Option<VirtualChannel>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT c.channel_id, c.slug, c.display_name, c.kind, c.circle,
+                        c.primary_domain, c.crm_account_hint, c.summary_snapshot,
+                        c.pinned, c.archived, c.unread_span_count,
+                        MAX(c.last_active_ts, COALESCE((SELECT MAX(s.end_ts) FROM message_spans s WHERE s.channel_id = c.channel_id), 0)),
+                        c.created_at, c.updated_at,
+                        (SELECT COUNT(*) FROM message_spans s WHERE s.channel_id = c.channel_id) AS span_cnt
+                 FROM virtual_channels c
+                 WHERE c.channel_id = ?1",
+                params![channel_id],
+                map_virtual_channel_row,
+            )
+            .optional()?;
+        match row {
+            Some(mut ch) => {
+                ch.anchors = self.list_channel_anchors(&ch.channel_id)?;
+                Ok(Some(ch))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_virtual_channels(&self) -> Result<Vec<VirtualChannel>> {
+        let all_anchors = self.list_all_channel_anchors()?;
+        let mut by_channel: HashMap<String, Vec<ChannelAnchor>> = HashMap::new();
+        for a in all_anchors {
+            by_channel.entry(a.channel_id.clone()).or_default().push(a);
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT c.channel_id, c.slug, c.display_name, c.kind, c.circle,
+                    c.primary_domain, c.crm_account_hint, c.summary_snapshot,
+                    c.pinned, c.archived, c.unread_span_count,
+                    MAX(c.last_active_ts, COALESCE((SELECT MAX(s.end_ts) FROM message_spans s WHERE s.channel_id = c.channel_id), 0)) AS active_ts,
+                    c.created_at, c.updated_at,
+                    (SELECT COUNT(*) FROM message_spans s WHERE s.channel_id = c.channel_id) AS span_cnt
+             FROM virtual_channels c
+             WHERE c.archived = 0
+             ORDER BY
+               CASE c.kind
+                 WHEN 'triage_inbox' THEN 0
+                 WHEN 'customer_deal' THEN 1
+                 WHEN 'partner_ops' THEN 2
+                 WHEN 'topic_radar' THEN 3
+                 WHEN 'family_private' THEN 4
+                 ELSE 5
+               END ASC,
+               c.pinned DESC,
+               active_ts DESC,
+               c.display_name ASC",
+        )?;
+        let rows = stmt.query_map([], map_virtual_channel_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            let mut ch = item?;
+            ch.anchors = by_channel.remove(&ch.channel_id).unwrap_or_default();
+            out.push(ch);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_virtual_channel(&self, channel_id: &str) -> Result<bool> {
+        if channel_id == TRIAGE_INBOX_CHANNEL_ID {
+            return Err(WeSlackError::InvalidInput("内置待归属收件箱不可删除".to_string()));
+        }
+        self.conn.execute(
+            "DELETE FROM channel_anchors WHERE channel_id = ?1",
+            params![channel_id],
+        )?;
+        let changed = self.conn.execute(
+            "DELETE FROM virtual_channels WHERE channel_id = ?1",
+            params![channel_id],
+        )?;
+        let _ = self.bump_proactive_rev();
+        Ok(changed > 0)
+    }
+
+    pub fn upsert_channel_anchor(&self, anchor: &ChannelAnchor) -> Result<ChannelAnchor> {
+        self.conn.execute(
+            "INSERT INTO channel_anchors(
+                anchor_id, channel_id, anchor_type, anchor_value, normalized_value,
+                weight, is_mutex, source, hit_count, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(channel_id, anchor_type, normalized_value) DO UPDATE SET
+               anchor_value = excluded.anchor_value,
+               weight = MAX(channel_anchors.weight, excluded.weight),
+               is_mutex = excluded.is_mutex,
+               source = CASE WHEN channel_anchors.source = 'user_confirmed' THEN 'user_confirmed' ELSE excluded.source END",
+            params![
+                anchor.anchor_id,
+                anchor.channel_id,
+                anchor.anchor_type.as_str(),
+                anchor.anchor_value,
+                anchor.normalized_value,
+                anchor.weight,
+                i32::from(anchor.is_mutex),
+                anchor.source,
+                anchor.hit_count as i64,
+                anchor.created_at,
+            ],
+        )?;
+        let saved = self.conn.query_row(
+            "SELECT anchor_id, channel_id, anchor_type, anchor_value, normalized_value,
+                    weight, is_mutex, source, hit_count, created_at
+             FROM channel_anchors
+             WHERE channel_id = ?1 AND anchor_type = ?2 AND normalized_value = ?3",
+            params![
+                anchor.channel_id,
+                anchor.anchor_type.as_str(),
+                anchor.normalized_value,
+            ],
+            map_channel_anchor_row,
+        )?;
+        let _ = self.bump_proactive_rev();
+        Ok(saved)
+    }
+
+    pub fn delete_channel_anchor(&self, anchor_id: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM channel_anchors WHERE anchor_id = ?1",
+            params![anchor_id],
+        )?;
+        let _ = self.bump_proactive_rev();
+        Ok(changed > 0)
+    }
+
+    pub fn list_channel_anchors(&self, channel_id: &str) -> Result<Vec<ChannelAnchor>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT anchor_id, channel_id, anchor_type, anchor_value, normalized_value,
+                    weight, is_mutex, source, hit_count, created_at
+             FROM channel_anchors
+             WHERE channel_id = ?1
+             ORDER BY weight DESC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![channel_id], map_channel_anchor_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_all_channel_anchors(&self) -> Result<Vec<ChannelAnchor>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT anchor_id, channel_id, anchor_type, anchor_value, normalized_value,
+                    weight, is_mutex, source, hit_count, created_at
+             FROM channel_anchors
+             ORDER BY weight DESC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], map_channel_anchor_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_locked_span_message_ids(&self, session_id: &str) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message_ids_json FROM message_spans
+             WHERE session_id = ?1 AND manually_locked = 1",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for raw in rows.flatten() {
+            if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+                for id in ids {
+                    set.insert(id);
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    /// 替换单个会话的自动话轮切片（manually_locked = 0），严格保留所有人工裁决切片。
+    pub fn replace_session_auto_spans(
+        &mut self,
+        session_id: &str,
+        auto_spans: &[MessageSpan],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM span_messages
+             WHERE span_id IN (SELECT span_id FROM message_spans WHERE session_id = ?1 AND manually_locked = 0)",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM message_spans WHERE session_id = ?1 AND manually_locked = 0",
+            params![session_id],
+        )?;
+
+        for span in auto_spans {
+            insert_span_tx(&tx, span)?;
+        }
+        tx.commit()?;
+        let _ = self.bump_proactive_rev();
+        Ok(())
+    }
+
+    pub fn get_message_span(&self, span_id: &str) -> Result<Option<MessageSpan>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT span_id, channel_id, session_id, session_title, visibility_lane,
+                        start_ts, end_ts, message_ids_json, message_count, topic_headline,
+                        extracted_domains_json, extracted_people_json, extracted_files_json,
+                        has_call_boundary, confidence, bind_reason, proposed_channel_json,
+                        candidate_channels_json, manually_locked, updated_at
+                 FROM message_spans WHERE span_id = ?1",
+                params![span_id],
+                map_message_span_row,
+            )
+            .optional()?;
+        match row {
+            Some(mut span) => {
+                self.hydrate_span_messages(&mut span)?;
+                Ok(Some(span))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_channel_spans(&self, channel_id: &str, limit: usize) -> Result<Vec<MessageSpan>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT span_id, channel_id, session_id, session_title, visibility_lane,
+                    start_ts, end_ts, message_ids_json, message_count, topic_headline,
+                    extracted_domains_json, extracted_people_json, extracted_files_json,
+                    has_call_boundary, confidence, bind_reason, proposed_channel_json,
+                    candidate_channels_json, manually_locked, updated_at
+             FROM message_spans
+             WHERE channel_id = ?1
+             ORDER BY end_ts DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![channel_id, limit as i64], map_message_span_row)?;
+        let mut spans = Vec::new();
+        for item in rows {
+            let mut span = item?;
+            self.hydrate_span_messages(&mut span)?;
+            spans.push(span);
+        }
+        Ok(spans)
+    }
+
+    fn hydrate_span_messages(&self, span: &mut MessageSpan) -> Result<()> {
+        if span.message_ids.is_empty() {
+            return Ok(());
+        }
+        let msgs = self.get_messages_by_ids(&span.message_ids)?;
+        span.preview_lines = msgs
+            .iter()
+            .take(5)
+            .map(|m| format!("{}: {}", m.sender_name, m.display_text))
+            .collect();
+        span.messages = msgs;
+        Ok(())
+    }
+
+    pub fn get_messages_by_ids(&self, ids: &[String]) -> Result<Vec<NormalizedMessage>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id, session_id, session_title, sender_id, sender_name,
+                    timestamp, msg_type, display_text, segmented_terms, degradation, source_channel
+             FROM messages WHERE message_id = ?1",
+        )?;
+        for id in ids {
+            if let Some(msg) = stmt.query_row(params![id], map_message_row).optional()? {
+                out.push(msg);
+            }
+        }
+        out.sort_by_key(|m| m.timestamp);
+        Ok(out)
+    }
+
+    pub fn update_span_channel(
+        &mut self,
+        span_id: &str,
+        new_channel_id: &str,
+        bind_reason: &str,
+        manually_locked: bool,
+        clear_proposal: bool,
+    ) -> Result<MessageSpan> {
+        let now_ts = chrono::Utc::now().timestamp();
+        let tx = self.conn.transaction()?;
+        let changed = if clear_proposal {
+            tx.execute(
+                "UPDATE message_spans
+                 SET channel_id = ?1, bind_reason = ?2, manually_locked = ?3,
+                     confidence = 1.0, proposed_channel_json = NULL, updated_at = ?4
+                 WHERE span_id = ?5",
+                params![new_channel_id, bind_reason, i32::from(manually_locked), now_ts, span_id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE message_spans
+                 SET channel_id = ?1, bind_reason = ?2, manually_locked = ?3,
+                     confidence = 1.0, updated_at = ?4
+                 WHERE span_id = ?5",
+                params![new_channel_id, bind_reason, i32::from(manually_locked), now_ts, span_id],
+            )?
+        };
+        if changed == 0 {
+            return Err(WeSlackError::InvalidInput(format!("未找到话轮 {}", span_id)));
+        }
+        tx.execute(
+            "UPDATE span_messages SET channel_id = ?1 WHERE span_id = ?2",
+            params![new_channel_id, span_id],
+        )?;
+        tx.execute(
+            "UPDATE virtual_channels SET last_active_ts = MAX(last_active_ts, ?1), updated_at = ?1 WHERE channel_id = ?2",
+            params![now_ts, new_channel_id],
+        )?;
+        tx.commit()?;
+        let _ = self.bump_proactive_rev();
+        self.get_message_span(span_id)?
+            .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到话轮 {}", span_id)))
+    }
+
+    pub fn split_span_at_message(
+        &mut self,
+        span_id: &str,
+        split_at_message_id: &str,
+        target_channel_for_tail: Option<&str>,
+    ) -> Result<(MessageSpan, MessageSpan, ChannelBindOp)> {
+        let orig = self
+            .get_message_span(span_id)?
+            .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到话轮 {}", span_id)))?;
+        let Some(pos) = orig
+            .message_ids
+            .iter()
+            .position(|id| id == split_at_message_id)
+        else {
+            return Err(WeSlackError::InvalidInput(format!(
+                "消息 {} 不在话轮 {} 中",
+                split_at_message_id, span_id
+            )));
+        };
+        if pos == 0 || pos >= orig.message_ids.len() {
+            return Err(WeSlackError::InvalidInput(
+                "需从第 2 条及以后的消息处拆开话轮".to_string(),
+            ));
+        }
+
+        let head_ids = orig.message_ids[..pos].to_vec();
+        let tail_ids = orig.message_ids[pos..].to_vec();
+        let head_msgs = self.get_messages_by_ids(&head_ids)?;
+        let tail_msgs = self.get_messages_by_ids(&tail_ids)?;
+        let now_ts = chrono::Utc::now().timestamp();
+
+        let tail_channel = target_channel_for_tail
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(TRIAGE_INBOX_CHANNEL_ID)
+            .to_string();
+        let child_span_id = format!("{}-split-{}", span_id, now_ts);
+
+        let head_span = MessageSpan {
+            span_id: orig.span_id.clone(),
+            channel_id: orig.channel_id.clone(),
+            session_id: orig.session_id.clone(),
+            session_title: orig.session_title.clone(),
+            visibility_lane: orig.visibility_lane,
+            start_ts: head_msgs.first().map(|m| m.timestamp).unwrap_or(orig.start_ts),
+            end_ts: head_msgs.last().map(|m| m.timestamp).unwrap_or(orig.end_ts),
+            message_count: head_ids.len(),
+            message_ids: head_ids,
+            topic_headline: head_msgs
+                .first()
+                .map(|m| format!("{}：{}", m.sender_name, m.display_text.chars().take(36).collect::<String>()))
+                .unwrap_or_else(|| orig.topic_headline.clone()),
+            preview_lines: Vec::new(),
+            messages: Vec::new(),
+            extracted_domains: orig.extracted_domains.clone(),
+            extracted_people: orig.extracted_people.clone(),
+            extracted_files: orig.extracted_files.clone(),
+            has_call_boundary: orig.has_call_boundary,
+            confidence: 1.0,
+            bind_reason: format!("人工拆开前半段（原：{}）", orig.bind_reason),
+            proposed_channel: orig.proposed_channel.clone(),
+            candidate_channels: orig.candidate_channels.clone(),
+            manually_locked: true,
+            updated_at: now_ts,
+        };
+
+        let tail_span = MessageSpan {
+            span_id: child_span_id.clone(),
+            channel_id: tail_channel.clone(),
+            session_id: orig.session_id.clone(),
+            session_title: orig.session_title.clone(),
+            visibility_lane: orig.visibility_lane,
+            start_ts: tail_msgs.first().map(|m| m.timestamp).unwrap_or(orig.start_ts),
+            end_ts: tail_msgs.last().map(|m| m.timestamp).unwrap_or(orig.end_ts),
+            message_count: tail_ids.len(),
+            message_ids: tail_ids,
+            topic_headline: tail_msgs
+                .first()
+                .map(|m| format!("{}：{}", m.sender_name, m.display_text.chars().take(36).collect::<String>()))
+                .unwrap_or_else(|| "拆分出的独立话轮".to_string()),
+            preview_lines: Vec::new(),
+            messages: Vec::new(),
+            extracted_domains: Vec::new(),
+            extracted_people: Vec::new(),
+            extracted_files: Vec::new(),
+            has_call_boundary: false,
+            confidence: 0.6,
+            bind_reason: "由人工从原话轮中拆出，可一键归入对应频道".to_string(),
+            proposed_channel: None,
+            candidate_channels: orig.candidate_channels.clone(),
+            manually_locked: true,
+            updated_at: now_ts,
+        };
+
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM span_messages WHERE span_id = ?1", params![span_id])?;
+        tx.execute("DELETE FROM message_spans WHERE span_id = ?1", params![span_id])?;
+        insert_span_tx(&tx, &head_span)?;
+        insert_span_tx(&tx, &tail_span)?;
+        tx.commit()?;
+
+        let op = self.record_channel_bind_op(
+            "split_span",
+            span_id,
+            &orig.channel_id,
+            &tail_channel,
+            None,
+            orig.manually_locked,
+            &[],
+            Some(&child_span_id),
+        )?;
+        let _ = self.bump_proactive_rev();
+        let h = self.get_message_span(&head_span.span_id)?.unwrap_or(head_span);
+        let t = self.get_message_span(&tail_span.span_id)?.unwrap_or(tail_span);
+        Ok((h, t, op))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_channel_bind_op(
+        &self,
+        op_kind: &str,
+        span_id: &str,
+        prev_channel_id: &str,
+        new_channel_id: &str,
+        created_channel_id: Option<&str>,
+        prev_manually_locked: bool,
+        learned_anchor_ids: &[String],
+        split_child_span_id: Option<&str>,
+    ) -> Result<ChannelBindOp> {
+        let now_ts = chrono::Utc::now().timestamp();
+        let anchors_json = serde_json::to_string(learned_anchor_ids).unwrap_or_else(|_| "[]".into());
+        self.conn.execute(
+            "INSERT INTO channel_bind_ops(
+                op_kind, span_id, prev_channel_id, new_channel_id, created_channel_id,
+                prev_manually_locked, learned_anchor_ids_json, split_child_span_id, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                op_kind,
+                span_id,
+                prev_channel_id,
+                new_channel_id,
+                created_channel_id,
+                i32::from(prev_manually_locked),
+                anchors_json,
+                split_child_span_id,
+                now_ts,
+            ],
+        )?;
+        let op_id = self.conn.last_insert_rowid();
+        Ok(ChannelBindOp {
+            op_id,
+            op_kind: op_kind.to_string(),
+            span_id: span_id.to_string(),
+            prev_channel_id: prev_channel_id.to_string(),
+            new_channel_id: new_channel_id.to_string(),
+            created_channel_id: created_channel_id.map(str::to_string),
+            prev_manually_locked,
+            learned_anchor_ids: learned_anchor_ids.to_vec(),
+            split_child_span_id: split_child_span_id.map(str::to_string),
+            created_at: now_ts,
+        })
+    }
+
+    pub fn latest_channel_bind_op(&self) -> Result<Option<ChannelBindOp>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT op_id, op_kind, span_id, prev_channel_id, new_channel_id,
+                        created_channel_id, prev_manually_locked, learned_anchor_ids_json,
+                        split_child_span_id, created_at
+                 FROM channel_bind_ops
+                 ORDER BY op_id DESC LIMIT 1",
+                [],
+                map_channel_bind_op_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// 按逆操作原子撤销最近一次频道归位/建档/拆分。
+    pub fn undo_channel_bind_op(&mut self, op_id: Option<i64>) -> Result<ChannelBindOp> {
+        let op = match op_id {
+            Some(id) => self
+                .conn
+                .query_row(
+                    "SELECT op_id, op_kind, span_id, prev_channel_id, new_channel_id,
+                            created_channel_id, prev_manually_locked, learned_anchor_ids_json,
+                            split_child_span_id, created_at
+                     FROM channel_bind_ops WHERE op_id = ?1",
+                    params![id],
+                    map_channel_bind_op_row,
+                )
+                .optional()?,
+            None => self.latest_channel_bind_op()?,
+        }
+        .ok_or_else(|| WeSlackError::InvalidInput("暂无可撤销的频道操作".to_string()))?;
+
+        if op.op_kind == "split_span" {
+            if let (Some(head), Some(child_id)) =
+                (self.get_message_span(&op.span_id)?, op.split_child_span_id.as_deref())
+            {
+                if let Some(tail) = self.get_message_span(child_id)? {
+                    let mut merged_ids = head.message_ids.clone();
+                    merged_ids.extend(tail.message_ids.clone());
+                    let merged_span = MessageSpan {
+                        channel_id: op.prev_channel_id.clone(),
+                        end_ts: tail.end_ts.max(head.end_ts),
+                        message_count: merged_ids.len(),
+                        message_ids: merged_ids,
+                        manually_locked: op.prev_manually_locked,
+                        bind_reason: "已撤销拆分并恢复原话轮".to_string(),
+                        ..head
+                    };
+                    let tx = self.conn.transaction()?;
+                    tx.execute("DELETE FROM span_messages WHERE span_id IN (?1, ?2)", params![op.span_id, child_id])?;
+                    tx.execute("DELETE FROM message_spans WHERE span_id IN (?1, ?2)", params![op.span_id, child_id])?;
+                    insert_span_tx(&tx, &merged_span)?;
+                    tx.execute("DELETE FROM channel_bind_ops WHERE op_id = ?1", params![op.op_id])?;
+                    tx.commit()?;
+                    let _ = self.bump_proactive_rev();
+                    return Ok(op);
+                }
+            }
+        }
+
+        let tx = self.conn.transaction()?;
+        for aid in &op.learned_anchor_ids {
+            tx.execute("DELETE FROM channel_anchors WHERE anchor_id = ?1", params![aid])?;
+        }
+        tx.execute(
+            "UPDATE message_spans
+             SET channel_id = ?1, manually_locked = ?2, bind_reason = '已撤销上次归位'
+             WHERE span_id = ?3",
+            params![op.prev_channel_id, i32::from(op.prev_manually_locked), op.span_id],
+        )?;
+        tx.execute(
+            "UPDATE span_messages SET channel_id = ?1 WHERE span_id = ?2",
+            params![op.prev_channel_id, op.span_id],
+        )?;
+        if let Some(created_ch) = &op.created_channel_id {
+            // 将因建档被自动吸附到该新频道的其他未锁定话轮也一并退回待归属收件箱
+            tx.execute(
+                "UPDATE message_spans
+                 SET channel_id = ?1, manually_locked = 0, bind_reason = '已撤销新建频道，退回待归属收件箱'
+                 WHERE channel_id = ?2",
+                params![TRIAGE_INBOX_CHANNEL_ID, created_ch],
+            )?;
+            tx.execute(
+                "UPDATE span_messages SET channel_id = ?1 WHERE channel_id = ?2",
+                params![TRIAGE_INBOX_CHANNEL_ID, created_ch],
+            )?;
+            tx.execute("DELETE FROM channel_anchors WHERE channel_id = ?1", params![created_ch])?;
+            tx.execute("DELETE FROM virtual_channels WHERE channel_id = ?1", params![created_ch])?;
+        }
+        tx.execute("DELETE FROM channel_bind_ops WHERE op_id = ?1", params![op.op_id])?;
+        tx.commit()?;
+        let _ = self.bump_proactive_rev();
+        Ok(op)
+    }
+
+    pub fn list_channel_todos(&self, channel_id: &str) -> Result<Vec<ActionTodo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.todo_id, t.session_id, t.session_title, t.title, t.category,
+                    t.due_hint, t.amount_hint, t.owner_name, t.completed,
+                    t.source_message_id, t.source_excerpt, t.pushed_targets_json, t.created_at
+             FROM todos t
+             INNER JOIN span_messages sm ON sm.message_id = t.source_message_id
+             WHERE sm.channel_id = ?1
+             ORDER BY t.completed ASC, t.created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![channel_id], |r| {
+            let cat_str: String = r.get(4)?;
+            let pushed_str: String = r.get(11)?;
+            Ok(ActionTodo {
+                todo_id: r.get(0)?,
+                session_id: r.get(1)?,
+                session_title: r.get(2)?,
+                title: r.get(3)?,
+                category: serde_json::from_value(serde_json::Value::String(cat_str))
+                    .unwrap_or(TodoCategory::Commitment),
+                due_hint: r.get(5)?,
+                amount_hint: r.get(6)?,
+                owner_name: r.get(7)?,
+                completed: r.get::<_, i32>(8)? != 0,
+                source_message_id: r.get(9)?,
+                source_excerpt: r.get(10)?,
+                pushed_targets: serde_json::from_str(&pushed_str).unwrap_or_default(),
+                created_at: r.get(12)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn hybrid_search_in_channel(
+        &self,
+        query: &str,
+        channel_id: &str,
+        top_k: usize,
+    ) -> Result<HybridSearchResponse> {
+        let mut res = self.hybrid_search(query, None, (top_k * 4).max(32))?;
+        let mut allowed_ids = HashSet::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT message_id FROM span_messages WHERE channel_id = ?1")?;
+            let rows = stmt.query_map(params![channel_id], |r| r.get::<_, String>(0))?;
+            for id in rows.flatten() {
+                allowed_ids.insert(id);
+            }
+        }
+        res.hits.retain(|h| allowed_ids.contains(&h.message.message_id));
+        res.hits.truncate(top_k);
+        Ok(res)
+    }
+}
+
+fn insert_span_tx(tx: &rusqlite::Transaction<'_>, span: &MessageSpan) -> Result<()> {
+    let msg_ids_json = serde_json::to_string(&span.message_ids).unwrap_or_else(|_| "[]".into());
+    let domains_json = serde_json::to_string(&span.extracted_domains).unwrap_or_else(|_| "[]".into());
+    let people_json = serde_json::to_string(&span.extracted_people).unwrap_or_else(|_| "[]".into());
+    let files_json = serde_json::to_string(&span.extracted_files).unwrap_or_else(|_| "[]".into());
+    let prop_json = span
+        .proposed_channel
+        .as_ref()
+        .and_then(|p| serde_json::to_string(p).ok());
+    let cands_json = serde_json::to_string(&span.candidate_channels).unwrap_or_else(|_| "[]".into());
+
+    tx.execute(
+        "INSERT OR REPLACE INTO message_spans(
+            span_id, channel_id, session_id, session_title, visibility_lane,
+            start_ts, end_ts, message_ids_json, message_count, topic_headline,
+            extracted_domains_json, extracted_people_json, extracted_files_json,
+            has_call_boundary, confidence, bind_reason, proposed_channel_json,
+            candidate_channels_json, manually_locked, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        params![
+            span.span_id,
+            span.channel_id,
+            span.session_id,
+            span.session_title,
+            span.visibility_lane.as_str(),
+            span.start_ts,
+            span.end_ts,
+            msg_ids_json,
+            span.message_count as i64,
+            span.topic_headline,
+            domains_json,
+            people_json,
+            files_json,
+            i32::from(span.has_call_boundary),
+            span.confidence,
+            span.bind_reason,
+            prop_json,
+            cands_json,
+            i32::from(span.manually_locked),
+            span.updated_at,
+        ],
+    )?;
+    for mid in &span.message_ids {
+        tx.execute(
+            "INSERT OR REPLACE INTO span_messages(message_id, span_id, channel_id, session_id, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![mid, span.span_id, span.channel_id, span.session_id, span.end_ts],
+        )?;
+    }
+    Ok(())
+}
+
+fn map_virtual_channel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VirtualChannel> {
+    let kind_raw: String = r.get(3)?;
+    let circle_raw: String = r.get(4)?;
+    Ok(VirtualChannel {
+        channel_id: r.get(0)?,
+        slug: r.get(1)?,
+        display_name: r.get(2)?,
+        kind: ChannelKind::from_str_lossy(&kind_raw),
+        circle: CircleTier::from_str_lossy(&circle_raw),
+        primary_domain: r.get(5)?,
+        crm_account_hint: r.get(6)?,
+        summary_snapshot: r.get(7)?,
+        pinned: r.get::<_, i32>(8)? != 0,
+        archived: r.get::<_, i32>(9)? != 0,
+        unread_span_count: r.get::<_, i64>(10)?.max(0) as usize,
+        last_active_ts: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+        span_count: r.get::<_, i64>(14)?.max(0) as usize,
+        anchors: Vec::new(),
+    })
+}
+
+fn map_channel_anchor_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelAnchor> {
+    let atype_raw: String = r.get(2)?;
+    Ok(ChannelAnchor {
+        anchor_id: r.get(0)?,
+        channel_id: r.get(1)?,
+        anchor_type: AnchorType::from_str_lossy(&atype_raw),
+        anchor_value: r.get(3)?,
+        normalized_value: r.get(4)?,
+        weight: r.get(5)?,
+        is_mutex: r.get::<_, i32>(6)? != 0,
+        source: r.get(7)?,
+        hit_count: r.get::<_, i64>(8)?.max(0) as usize,
+        created_at: r.get(9)?,
+    })
+}
+
+fn map_message_span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSpan> {
+    let lane_raw: String = r.get(4)?;
+    let ids_raw: String = r.get(7)?;
+    let dom_raw: String = r.get(10)?;
+    let ppl_raw: String = r.get(11)?;
+    let files_raw: String = r.get(12)?;
+    let prop_raw: Option<String> = r.get(16)?;
+    let cands_raw: String = r.get(17)?;
+    let proposed_channel = prop_raw.and_then(|s| serde_json::from_str::<ProposedChannelDraft>(&s).ok());
+    Ok(MessageSpan {
+        span_id: r.get(0)?,
+        channel_id: r.get(1)?,
+        session_id: r.get(2)?,
+        session_title: r.get(3)?,
+        visibility_lane: VisibilityLane::from_str_lossy(&lane_raw),
+        start_ts: r.get(5)?,
+        end_ts: r.get(6)?,
+        message_ids: serde_json::from_str(&ids_raw).unwrap_or_default(),
+        message_count: r.get::<_, i64>(8)?.max(0) as usize,
+        topic_headline: r.get(9)?,
+        preview_lines: Vec::new(),
+        messages: Vec::new(),
+        extracted_domains: serde_json::from_str(&dom_raw).unwrap_or_default(),
+        extracted_people: serde_json::from_str(&ppl_raw).unwrap_or_default(),
+        extracted_files: serde_json::from_str(&files_raw).unwrap_or_default(),
+        has_call_boundary: r.get::<_, i32>(13)? != 0,
+        confidence: r.get(14)?,
+        bind_reason: r.get(15)?,
+        proposed_channel,
+        candidate_channels: serde_json::from_str::<Vec<CandidateChannelHint>>(&cands_raw)
+            .unwrap_or_default(),
+        manually_locked: r.get::<_, i32>(18)? != 0,
+        updated_at: r.get(19)?,
+    })
+}
+
+fn map_channel_bind_op_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelBindOp> {
+    let anchors_raw: String = r.get(7)?;
+    Ok(ChannelBindOp {
+        op_id: r.get(0)?,
+        op_kind: r.get(1)?,
+        span_id: r.get(2)?,
+        prev_channel_id: r.get(3)?,
+        new_channel_id: r.get(4)?,
+        created_channel_id: r.get(5)?,
+        prev_manually_locked: r.get::<_, i32>(6)? != 0,
+        learned_anchor_ids: serde_json::from_str(&anchors_raw).unwrap_or_default(),
+        split_child_span_id: r.get(8)?,
+        created_at: r.get(9)?,
+    })
 }
 
 fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSession> {
     let circle_raw: String = r.get(9)?;
+    let routing_raw: String = r.get(11)?;
     Ok(ChatSession {
         session_id: r.get(0)?,
         title: r.get(1)?,
@@ -1817,6 +2764,8 @@ fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSession> {
         message_count: r.get::<_, i64>(8)? as usize,
         circle: CircleTier::from_str_lossy(&circle_raw),
         proactive_muted: r.get::<_, i32>(10)? != 0,
+        routing_mode: SessionRoutingMode::from_str_lossy(&routing_raw),
+        bound_channel_id: r.get(12)?,
     })
 }
 

@@ -318,6 +318,9 @@ pub fn run_daemon_tick(
                 }
             }
         }
+        if cdc_synced_messages > 0 {
+            let _ = crate::channels::rebuild_virtual_channels(&mut store);
+        }
     }
 
     // 3. 逐个白名单会话运行主动事件分诊（非白名单硬隔离，零感知）

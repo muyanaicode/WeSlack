@@ -9,7 +9,7 @@
     "build": "tsc --noEmit && vite build",
     "lint:invariants": "node scripts/lint-invariants.mjs",
     "preview:sidecar": "node scripts/preview-server.mjs",
-    "test": "node scripts/lint-invariants.mjs && node scripts/lint-invariants.mjs --selftest && tsc --noEmit && node --test tests/frontend-rpc.test.mjs tests/proactive-agent.test.mjs"
+    "test": "node scripts/lint-invariants.mjs && node scripts/lint-invariants.mjs --selftest && tsc --noEmit && node --test tests/frontend-rpc.test.mjs tests/proactive-agent.test.mjs tests/virtual-channels.test.mjs"
   },
   "dependencies": {
     "react": "^19.0.0",

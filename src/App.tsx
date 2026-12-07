@@ -14,11 +14,14 @@ import {
   IconClose,
   IconCopy,
   IconFolder,
+  IconHash,
   IconHelp,
+  IconLock,
   IconRefresh,
   IconSearch,
   IconSendExternal,
   IconSettings,
+  IconUndo,
 } from "./components/Icons";
 import cloudCatalogJson from "./catalog/plans.json";
 import { HELP_BUNDLES } from "./i18n/helpContent";
@@ -27,8 +30,11 @@ import { attachDialogEnhancements, initFormValidationAriaSync } from "./lib/mode
 import type {
   ActionTodo,
   AnalysisEntry,
+  AnchorType,
   AppSettings,
   BootstrapPayload,
+  ChannelBindOp,
+  ChannelKind,
   ChatSession,
   CircleTier,
   CloudCatalog,
@@ -39,6 +45,7 @@ import type {
   MaterialAsset,
   MaterialKind,
   MaterialStageResult,
+  MessageSpan,
   NormalizedMessage,
   ProactiveItem,
   ProactiveKind,
@@ -46,16 +53,20 @@ import type {
   ProviderSlotId,
   PublicProviderSettings,
   SelfHealingError,
+  SessionRoutingMode,
   SidecarSnapPlan,
   ThreadClusterCard,
   VaultStatusReport,
+  VirtualChannel,
+  VisibilityLane,
   WatchSubscription,
   WebhookReceipt,
 } from "./types";
 
 const CLOUD_CATALOG: CloudCatalog = cloudCatalogJson as CloudCatalog;
+const TRIAGE_INBOX_CHANNEL_ID = "ch-inbox-triage";
 
-type ActiveTab = "pulse" | "materials" | "clusters" | "deep" | "todos" | "search";
+type ActiveTab = "channels" | "pulse" | "materials" | "clusters" | "deep" | "todos" | "search";
 
 const CIRCLE_META: Record<CircleTier, { label: string; badge: string; hint: string }> = {
   family_inner: {
@@ -271,12 +282,68 @@ function categoryLabel(cat: ActionTodo["category"]): string {
   }
 }
 
+function channelKindLabel(kind: ChannelKind): string {
+  switch (kind) {
+    case "triage_inbox":
+      return "待归属分诊";
+    case "customer_deal":
+      return "客户与商机";
+    case "partner_ops":
+      return "伙伴与协同";
+    case "topic_radar":
+      return "机会雷达";
+    case "family_private":
+      return "家人私密锁";
+  }
+}
+
+function laneMeta(lane: VisibilityLane): { label: string; cardClass: string; badgeClass: string } {
+  switch (lane) {
+    case "customer_facing":
+      return { label: "对客台面", cardClass: "span-lane-facing", badgeClass: "tag-accent" };
+    case "internal_backchannel":
+      return { label: "幕后底牌", cardClass: "span-lane-backchannel", badgeClass: "tag-warning" };
+    case "radar_signal":
+      return { label: "社群信号", cardClass: "", badgeClass: "" };
+  }
+}
+
+function anchorTypeLabel(kind: AnchorType): string {
+  switch (kind) {
+    case "domain":
+      return "企业域名";
+    case "company_name":
+      return "企业简称";
+    case "external_person":
+      return "外部联系人";
+    case "file_prefix":
+      return "文件前缀";
+    case "keyword_phrase":
+      return "业务短语";
+  }
+}
+
 export function App(): ReactElement {
-  const [tab, setTab] = useState<ActiveTab>("pulse");
+  const [tab, setTab] = useState<ActiveTab>("channels");
   const [loading, setLoading] = useState<boolean>(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorState, setErrorState] = useState<SelfHealingError | null>(null);
   const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
+
+  const [channels, setChannels] = useState<VirtualChannel[]>([]);
+  const [activeChannelId, setActiveChannelId] = useState<string>("");
+  const [channelSpans, setChannelSpans] = useState<MessageSpan[]>([]);
+  const [channelTodos, setChannelTodos] = useState<ActionTodo[]>([]);
+  const [lastChannelOp, setLastChannelOp] = useState<ChannelBindOp | null>(null);
+  const [expandedSpanIds, setExpandedSpanIds] = useState<Set<string>>(new Set());
+  const [proposalNames, setProposalNames] = useState<Record<string, string>>({});
+  const [proposalBindPeople, setProposalBindPeople] = useState<Record<string, boolean>>({});
+  const [showCreateChannel, setShowCreateChannel] = useState<boolean>(false);
+  const [newChannelName, setNewChannelName] = useState<string>("");
+  const [newChannelDomain, setNewChannelDomain] = useState<string>("");
+  const [newAnchorType, setNewAnchorType] = useState<AnchorType>("domain");
+  const [newAnchorValue, setNewAnchorValue] = useState<string>("");
+  const [searchChannelId, setSearchChannelId] = useState<string>("");
 
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>("");
@@ -411,6 +478,12 @@ export function App(): ReactElement {
 
     const d = res.data;
     setSessions(d.sessions);
+    setChannels(d.channels ?? []);
+    const initialChannelId = d.active_channel_id ?? d.channels?.[0]?.channel_id ?? "";
+    setActiveChannelId(initialChannelId);
+    setChannelSpans(d.channel_spans ?? []);
+    setChannelTodos([]);
+    setLastChannelOp(d.last_channel_op ?? null);
     setSettings(d.settings);
     setProviderSettings(d.provider_settings);
     setProviderDraft(toProviderDraft(d.provider_settings));
@@ -488,6 +561,295 @@ export function App(): ReactElement {
       setProactiveItems(res.data.items);
       setDaemonStatus(res.data.daemon_status);
     }
+    const chRes = await callBackendRpc<{
+      channels: VirtualChannel[];
+      last_channel_op?: ChannelBindOp | null;
+    }>("list_channels", {});
+    if (chRes.ok) {
+      setChannels(chRes.data.channels);
+      setLastChannelOp(chRes.data.last_channel_op ?? null);
+    }
+  };
+
+  const handleSelectChannel = async (channelId: string) => {
+    setActiveChannelId(channelId);
+    setNoticeBanner(null);
+    if (!channelId) {
+      setChannelSpans([]);
+      setChannelTodos([]);
+      return;
+    }
+    setBusyAction(`ch-select-${channelId}`);
+    const res = await callBackendRpc<{
+      channel: VirtualChannel;
+      spans: MessageSpan[];
+      todos: ActionTodo[];
+      last_channel_op?: ChannelBindOp | null;
+    }>("select_channel", { channel_id: channelId, limit: 80 });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setChannelSpans(res.data.spans);
+    setChannelTodos(res.data.todos);
+    setLastChannelOp(res.data.last_channel_op ?? null);
+    setChannels((prev) =>
+      prev.map((c) => (c.channel_id === res.data.channel.channel_id ? res.data.channel : c)),
+    );
+  };
+
+  const handleCreateChannel = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const displayName = newChannelName.trim();
+    if (!displayName) return;
+    setBusyAction("create-channel");
+    const res = await callBackendRpc<{
+      channel: VirtualChannel;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+    }>("create_channel", {
+      display_name: displayName,
+      kind: "customer_deal",
+      primary_domain: newChannelDomain.trim() || undefined,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setChannels(res.data.channels);
+    setActiveChannelId(res.data.channel.channel_id);
+    setChannelSpans(res.data.spans);
+    setChannelTodos([]);
+    setNewChannelName("");
+    setNewChannelDomain("");
+    setShowCreateChannel(false);
+    setNoticeBanner(`已新建频道 #${res.data.channel.display_name} 并完成跨会话自动回扫。`);
+  };
+
+  const handleConfirmProposedChannel = async (span: MessageSpan) => {
+    const proposal = span.proposed_channel;
+    if (!proposal) return;
+    const chosenName = (proposalNames[span.span_id] ?? proposal.suggested_name).trim();
+    if (!chosenName) return;
+    const shouldBindPeople = proposalBindPeople[span.span_id] ?? true;
+    const peopleToBind = shouldBindPeople ? proposal.candidate_people : [];
+    setBusyAction(`confirm-prop-${span.span_id}`);
+    const res = await callBackendRpc<{
+      channel: VirtualChannel;
+      op: ChannelBindOp;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+      triage_spans: MessageSpan[];
+    }>("confirm_proposed_channel", {
+      span_id: span.span_id,
+      display_name: chosenName,
+      primary_domain: proposal.primary_domain || undefined,
+      bind_people: peopleToBind,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setChannels(res.data.channels);
+    setLastChannelOp(res.data.op);
+    setActiveChannelId(res.data.channel.channel_id);
+    setChannelSpans(res.data.spans);
+    setChannelTodos([]);
+    setNoticeBanner(
+      `已建档 #${res.data.channel.display_name}（锚定 ${proposal.primary_domain}${peopleToBind.length > 0 ? ` + ${peopleToBind.join("、")}` : ""}），并自动拉回同主题片段，可随时一键撤销。`,
+    );
+  };
+
+  const handleAssignSpanChannel = async (
+    span: MessageSpan,
+    targetChannelId: string,
+    learnContext = true,
+  ) => {
+    if (!targetChannelId || targetChannelId === span.channel_id) return;
+    setBusyAction(`assign-${span.span_id}`);
+    const res = await callBackendRpc<{
+      span: MessageSpan;
+      op: ChannelBindOp;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+      triage_spans: MessageSpan[];
+    }>("assign_span_channel", {
+      span_id: span.span_id,
+      target_channel_id: targetChannelId,
+      learn_people: learnContext ? span.extracted_people : [],
+      learn_domains: learnContext ? span.extracted_domains : [],
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setChannels(res.data.channels);
+    setLastChannelOp(res.data.op);
+    if (activeChannelId === TRIAGE_INBOX_CHANNEL_ID) {
+      setChannelSpans(res.data.triage_spans);
+    } else if (activeChannelId === targetChannelId) {
+      setChannelSpans(res.data.spans);
+    } else {
+      await handleSelectChannel(activeChannelId);
+    }
+    const targetName =
+      res.data.channels.find((c) => c.channel_id === targetChannelId)?.display_name ??
+      targetChannelId;
+    setNoticeBanner(`已将该段对话归入 #${targetName} 并锁定，支持一键撤销。`);
+  };
+
+  const handleSplitSpan = async (spanId: string, splitAtMessageId: string) => {
+    setBusyAction(`split-${splitAtMessageId}`);
+    const res = await callBackendRpc<{
+      head_span: MessageSpan;
+      tail_span: MessageSpan;
+      op: ChannelBindOp;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+    }>("split_message_span", {
+      span_id: spanId,
+      split_at_message_id: splitAtMessageId,
+      target_channel_id: TRIAGE_INBOX_CHANNEL_ID,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setChannels(res.data.channels);
+    setLastChannelOp(res.data.op);
+    setChannelSpans(res.data.spans);
+    setNoticeBanner("已从该句拆出独立话轮并送入 #待归属收件箱，可继续改绑或撤销。");
+  };
+
+  const handleAddAnchor = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!activeChannelId || !newAnchorValue.trim()) return;
+    setBusyAction("add-anchor");
+    const res = await callBackendRpc<{
+      channel: VirtualChannel | null;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+    }>("upsert_channel_anchor", {
+      channel_id: activeChannelId,
+      anchor_type: newAnchorType,
+      anchor_value: newAnchorValue.trim(),
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setNewAnchorValue("");
+    setChannels(res.data.channels);
+    setChannelSpans(res.data.spans);
+    setNoticeBanner("已新增频道识别锚点并重新归位匹配话轮。");
+  };
+
+  const handleDeleteAnchor = async (anchorId: string) => {
+    setBusyAction(`del-anchor-${anchorId}`);
+    const res = await callBackendRpc<{ channels: VirtualChannel[] }>("delete_channel_anchor", {
+      anchor_id: anchorId,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setChannels(res.data.channels);
+    if (activeChannelId) {
+      await handleSelectChannel(activeChannelId);
+    }
+  };
+
+  const handleSetSessionRouting = async (sessionId: string, mode: SessionRoutingMode) => {
+    setBusyAction(`routing-${sessionId}`);
+    const res = await callBackendRpc<{
+      session: ChatSession;
+      sessions: ChatSession[];
+      channels: VirtualChannel[];
+    }>("set_session_routing", {
+      session_id: sessionId,
+      routing_mode: mode,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setSessions(res.data.sessions);
+    setChannels(res.data.channels);
+    if (activeChannelId) {
+      await handleSelectChannel(activeChannelId);
+    }
+    setNoticeBanner(`已更新「${res.data.session.title}」的频道分诊模式并重算频道。`);
+  };
+
+  const handleUndoChannelOp = async () => {
+    setBusyAction("undo-channel-op");
+    const res = await callBackendRpc<{
+      active_channel_id: string;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+      last_channel_op?: ChannelBindOp | null;
+    }>("undo_channel_op", { op_id: lastChannelOp?.op_id });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setChannels(res.data.channels);
+    setActiveChannelId(res.data.active_channel_id);
+    setChannelSpans(res.data.spans);
+    setChannelTodos([]);
+    setLastChannelOp(res.data.last_channel_op ?? null);
+    setNoticeBanner("已撤销上次频道归位/拆分操作，并自动回滚相关学习锚点。");
+  };
+
+  const handleRebuildChannels = async () => {
+    setBusyAction("rebuild-channels");
+    const res = await callBackendRpc<{
+      channels: VirtualChannel[];
+      active_channel_id?: string | null;
+      spans: MessageSpan[];
+    }>("rebuild_channels", { channel_id: activeChannelId || undefined });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setChannels(res.data.channels);
+    if (res.data.active_channel_id) {
+      setActiveChannelId(res.data.active_channel_id);
+    }
+    setChannelSpans(res.data.spans);
+    setNoticeBanner("已完成全部白名单会话的跨群话题分诊与频道重算。");
+  };
+
+  const toggleSpanExpanded = (spanId: string) => {
+    setExpandedSpanIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(spanId)) {
+        next.delete(spanId);
+      } else {
+        next.add(spanId);
+      }
+      return next;
+    });
   };
 
   useEffect(() => {
@@ -749,12 +1111,15 @@ export function App(): ReactElement {
     setTodos((prev) => prev.map((t) => (t.todo_id === todoId ? res.data.todo : t)));
   };
 
-  const handleRunHybridSearch = async (e?: FormEvent) => {
+  const handleRunHybridSearch = async (e?: FormEvent, overrideChannelId?: string) => {
     if (e) e.preventDefault();
+    const effectiveChannelId =
+      overrideChannelId !== undefined ? overrideChannelId : searchChannelId;
     setBusyAction("search");
     const res = await callBackendRpc<HybridSearchResponse>("hybrid_search", {
       query: searchQuery,
       top_k: 10,
+      channel_id: effectiveChannelId || undefined,
     });
     setBusyAction(null);
     if (!res.ok) {
@@ -1304,6 +1669,19 @@ export function App(): ReactElement {
       : messages;
 
   const activeSession = sessions.find((s) => s.session_id === activeSessionId) ?? null;
+  const activeChannel = channels.find((c) => c.channel_id === activeChannelId) ?? null;
+  const triageChannel = channels.find((c) => c.channel_id === TRIAGE_INBOX_CHANNEL_ID) ?? null;
+  const businessChannels = channels.filter(
+    (c) => c.channel_id !== TRIAGE_INBOX_CHANNEL_ID && c.kind !== "family_private",
+  );
+  const customerChannels = channels.filter((c) => c.kind === "customer_deal");
+  const partnerChannels = channels.filter((c) => c.kind === "partner_ops");
+  const radarChannels = channels.filter((c) => c.kind === "topic_radar");
+  const familyChannels = channels.filter((c) => c.kind === "family_private");
+  const channelsBadgeCount =
+    triageChannel && triageChannel.span_count > 0
+      ? triageChannel.span_count
+      : channels.filter((c) => c.channel_id !== TRIAGE_INBOX_CHANNEL_ID).length;
   const filteredProactiveItems = proactiveItems.filter((item) => {
     if (pulseFilter === "all") return true;
     if (pulseFilter === "reminders") {
@@ -1313,7 +1691,7 @@ export function App(): ReactElement {
   });
 
   return (
-    <div className="sidecar-shell">
+    <div className={`sidecar-shell ${tab === "channels" ? "sidecar-shell-wide" : ""}`}>
       <header className="topbar">
         <div className="topbar-row">
           <div className="brand-group">
@@ -1383,90 +1761,106 @@ export function App(): ReactElement {
           </button>
         </div>
 
-        <div className="session-bar">
-          <label htmlFor="session-select" className="visually-hidden">
-            选择关注会话
-          </label>
-          <div className="select-wrap">
-            <select
-              id="session-select"
-              className="select-control"
-              value={activeSessionId}
-              onChange={(e) => void handleSelectSession(e.target.value)}
-            >
-              <option value="">选择需要降噪的会话</option>
-              {sessions.map((s) => (
-                <option key={s.session_id} value={s.session_id}>
-                  {s.session_id.startsWith("beeper:")
-                    ? "Beeper · "
-                    : s.session_id === "paste-archive"
-                      ? "深析 · "
-                      : "微信 · "}
-                  {s.title}（{CIRCLE_META[s.circle ?? "customer_delivery"].badge} ·{" "}
-                  {s.whitelisted ? `${s.message_count} 条` : "未授权"}）
-                </option>
-              ))}
-            </select>
-            <IconChevronDown size={16} className="select-chevron" />
-          </div>
-          {activeSession && (
-            <div className="select-wrap circle-select-wrap">
-              <label htmlFor="circle-select" className="visually-hidden">
-                切换该会话关系圈层
-              </label>
+        {tab !== "channels" && (
+          <div className="session-bar">
+            <label htmlFor="session-select" className="visually-hidden">
+              选择关注会话
+            </label>
+            <div className="select-wrap">
               <select
-                id="circle-select"
+                id="session-select"
                 className="select-control"
-                value={activeSession.circle ?? "customer_delivery"}
-                disabled={busyAction === "set-circle"}
-                onChange={(e) =>
-                  void handleSetSessionCircle(
-                    activeSession.session_id,
-                    e.target.value as CircleTier,
-                  )
-                }
+                value={activeSessionId}
+                onChange={(e) => void handleSelectSession(e.target.value)}
               >
-                <option value="family_inner">圈层：家人与至亲（本机私密锁）</option>
-                <option value="customer_delivery">圈层：接单与客户服务</option>
-                <option value="prospect_followup">圈层：商机推进跟进</option>
-                <option value="network_nurture">圈层：好友与人脉维护</option>
-                <option value="community_radar">圈层：行业社群机会雷达</option>
+                <option value="">选择需要降噪的会话</option>
+                {sessions.map((s) => (
+                  <option key={s.session_id} value={s.session_id}>
+                    {s.session_id.startsWith("beeper:")
+                      ? "Beeper · "
+                      : s.session_id === "paste-archive"
+                        ? "深析 · "
+                        : "微信 · "}
+                    {s.title}（{CIRCLE_META[s.circle ?? "customer_delivery"].badge} ·{" "}
+                    {s.whitelisted ? `${s.message_count} 条` : "未授权"}）
+                  </option>
+                ))}
               </select>
               <IconChevronDown size={16} className="select-chevron" />
             </div>
-          )}
-          {vaultStatus?.vault_ready && (
+            {activeSession && (
+              <div className="select-wrap circle-select-wrap">
+                <label htmlFor="circle-select" className="visually-hidden">
+                  切换该会话关系圈层
+                </label>
+                <select
+                  id="circle-select"
+                  className="select-control"
+                  value={activeSession.circle ?? "customer_delivery"}
+                  disabled={busyAction === "set-circle"}
+                  onChange={(e) =>
+                    void handleSetSessionCircle(
+                      activeSession.session_id,
+                      e.target.value as CircleTier,
+                    )
+                  }
+                >
+                  <option value="family_inner">圈层：家人与至亲（本机私密锁）</option>
+                  <option value="customer_delivery">圈层：接单与客户服务</option>
+                  <option value="prospect_followup">圈层：商机推进跟进</option>
+                  <option value="network_nurture">圈层：好友与人脉维护</option>
+                  <option value="community_radar">圈层：行业社群机会雷达</option>
+                </select>
+                <IconChevronDown size={16} className="select-chevron" />
+              </div>
+            )}
+            {vaultStatus?.vault_ready && (
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={() => void handleSyncVaultSessions()}
+                disabled={busyAction === "vault-sessions"}
+              >
+                {busyAction === "vault-sessions" ? "读取中" : "导入本地会话"}
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-compact"
-              onClick={() => void handleSyncVaultSessions()}
-              disabled={busyAction === "vault-sessions"}
+              onClick={() => void handleSyncBeeperSessions()}
+              disabled={busyAction === "beeper-sessions"}
+              title="通过本机 Beeper 网关读取多渠道会话（只读）"
             >
-              {busyAction === "vault-sessions" ? "读取中" : "导入本地会话"}
+              {busyAction === "beeper-sessions" ? "接入中" : "接入 Beeper"}
             </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-compact"
-            onClick={() => void handleSyncBeeperSessions()}
-            disabled={busyAction === "beeper-sessions"}
-            title="通过本机 Beeper 网关读取多渠道会话（只读）"
-          >
-            {busyAction === "beeper-sessions" ? "接入中" : "接入 Beeper"}
-          </button>
-          {activeSessionId.startsWith("beeper:") && (
-            <button
-              type="button"
-              className="btn btn-compact"
-              onClick={() => void handleSyncBeeperHistory()}
-              disabled={busyAction === "beeper-history"}
-            >
-              {busyAction === "beeper-history" ? "同步中" : "同步该会话"}
-            </button>
-          )}
-        </div>
+            {activeSessionId.startsWith("beeper:") && (
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={() => void handleSyncBeeperHistory()}
+                disabled={busyAction === "beeper-history"}
+              >
+                {busyAction === "beeper-history" ? "同步中" : "同步该会话"}
+              </button>
+            )}
+          </div>
+        )}
 
         <nav className="segmented-nav" role="tablist" aria-label="侧边栏功能视图">
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === "channels"}
+            data-testid="tab-channels"
+            onClick={() => {
+              setTab("channels");
+              setContextExpanded(false);
+            }}
+          >
+            <span>#频道</span>
+            <span className="count-pill">{channelsBadgeCount}</span>
+          </button>
           <button
             type="button"
             role="tab"
@@ -1627,6 +2021,7 @@ export function App(): ReactElement {
           </div>
         </section>
       ) : !activeSessionId &&
+        tab !== "channels" &&
         tab !== "search" &&
         tab !== "deep" &&
         tab !== "pulse" &&
@@ -1662,6 +2057,783 @@ export function App(): ReactElement {
       ) : (
         <main className={showContextDrawer ? "workspace-split" : "workspace-single"}>
           <div className="primary-column">
+            {tab === "channels" && (
+              <section className="channel-workspace-grid" data-testid="channels-workspace">
+                <div className="channel-mobile-bar surface-card">
+                  <div className="card-header">
+                    <span className="field-label">虚拟话题频道</span>
+                    <div className="topbar-row">
+                      {triageChannel && (
+                        <button
+                          type="button"
+                          className={`btn btn-compact ${activeChannelId === TRIAGE_INBOX_CHANNEL_ID ? "btn-primary" : ""}`}
+                          onClick={() => void handleSelectChannel(TRIAGE_INBOX_CHANNEL_ID)}
+                        >
+                          <span>#待归属</span>
+                          <span className="count-pill">{triageChannel.span_count}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        disabled={busyAction === "rebuild-channels"}
+                        onClick={() => void handleRebuildChannels()}
+                      >
+                        <IconRefresh size={16} />
+                        <span>{busyAction === "rebuild-channels" ? "重算中" : "重算"}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="select-wrap">
+                    <label htmlFor="mobile-channel-select" className="visually-hidden">
+                      切换虚拟频道
+                    </label>
+                    <select
+                      id="mobile-channel-select"
+                      className="select-control"
+                      value={activeChannelId}
+                      onChange={(e) => void handleSelectChannel(e.target.value)}
+                    >
+                      {channels.map((ch) => (
+                        <option key={ch.channel_id} value={ch.channel_id}>
+                          #{ch.display_name}（{ch.span_count} 段）
+                        </option>
+                      ))}
+                    </select>
+                    <IconChevronDown size={16} className="select-chevron" />
+                  </div>
+                  <details className="raw-details">
+                    <summary className="raw-summary">
+                      原始微信会话与新建频道（{sessions.length}）
+                    </summary>
+                    <div className="form-stack">
+                      <form
+                        className="form-stack"
+                        onSubmit={(e) => void handleCreateChannel(e)}
+                      >
+                        <input
+                          type="text"
+                          className="text-input"
+                          placeholder="新建客户或项目频道名，如 枣阳军创"
+                          value={newChannelName}
+                          onChange={(e) => setNewChannelName(e.target.value)}
+                        />
+                        <div className="topbar-row">
+                          <input
+                            type="text"
+                            className="text-input"
+                            placeholder="可选企业域名，如 zyjcxs.com"
+                            value={newChannelDomain}
+                            onChange={(e) => setNewChannelDomain(e.target.value)}
+                          />
+                          <button
+                            type="submit"
+                            className="btn btn-primary btn-compact"
+                            disabled={busyAction === "create-channel"}
+                          >
+                            新建频道
+                          </button>
+                        </div>
+                      </form>
+                      <div className="select-wrap">
+                        <label htmlFor="mobile-raw-session-select" className="visually-hidden">
+                          跳转到单会话聚类视图
+                        </label>
+                        <select
+                          id="mobile-raw-session-select"
+                          className="select-control"
+                          value={activeSessionId}
+                          onChange={(e) => {
+                            void handleSelectSession(e.target.value);
+                            if (e.target.value) setTab("clusters");
+                          }}
+                        >
+                          <option value="">切换到单会话聚类视图...</option>
+                          {sessions.map((s) => (
+                            <option key={`m-raw-${s.session_id}`} value={s.session_id}>
+                              {s.title}（{s.whitelisted ? `${s.message_count} 条` : "未授权"}）
+                            </option>
+                          ))}
+                        </select>
+                        <IconChevronDown size={16} className="select-chevron" />
+                      </div>
+                    </div>
+                  </details>
+                </div>
+
+                <aside className="channel-rail-desktop surface-card" aria-label="虚拟话题频道目录">
+                  <div className="card-header">
+                    <span className="field-label">跨会话话题频道</span>
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={() => setShowCreateChannel((prev) => !prev)}
+                    >
+                      {showCreateChannel ? "收起" : "+ 新建"}
+                    </button>
+                  </div>
+
+                  {showCreateChannel && (
+                    <form
+                      className="form-stack"
+                      onSubmit={(e) => void handleCreateChannel(e)}
+                    >
+                      <label htmlFor="new-channel-name" className="visually-hidden">
+                        新频道名称
+                      </label>
+                      <input
+                        id="new-channel-name"
+                        type="text"
+                        required
+                        className="text-input"
+                        placeholder="客户/项目频道名，如 枣阳军创"
+                        value={newChannelName}
+                        onChange={(e) => setNewChannelName(e.target.value)}
+                      />
+                      <label htmlFor="new-channel-domain" className="visually-hidden">
+                        企业主域名（可选）
+                      </label>
+                      <input
+                        id="new-channel-domain"
+                        type="text"
+                        className="text-input"
+                        placeholder="主域名（可选），如 zyjcxs.com"
+                        value={newChannelDomain}
+                        onChange={(e) => setNewChannelDomain(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="btn btn-primary btn-compact"
+                        disabled={busyAction === "create-channel"}
+                      >
+                        {busyAction === "create-channel" ? "建档回扫中" : "建档并自动回扫"}
+                      </button>
+                    </form>
+                  )}
+
+                  {triageChannel && (
+                    <div className="channel-rail-group">
+                      <span className="channel-rail-heading">新线索分诊</span>
+                      <button
+                        type="button"
+                        data-testid="channel-nav-triage"
+                        className={`channel-nav-item ${
+                          activeChannelId === TRIAGE_INBOX_CHANNEL_ID
+                            ? "channel-nav-item-active"
+                            : triageChannel.span_count > 0
+                              ? "channel-nav-triage"
+                              : ""
+                        }`}
+                        onClick={() => void handleSelectChannel(TRIAGE_INBOX_CHANNEL_ID)}
+                      >
+                        <span className="channel-nav-label">
+                          <IconHash size={16} />
+                          <span>{triageChannel.display_name}</span>
+                        </span>
+                        <span className="count-pill">{triageChannel.span_count}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {customerChannels.length > 0 && (
+                    <div className="channel-rail-group">
+                      <span className="channel-rail-heading">客户与商机</span>
+                      {customerChannels.map((ch) => (
+                        <button
+                          key={ch.channel_id}
+                          type="button"
+                          data-testid={`channel-nav-${ch.channel_id}`}
+                          className={`channel-nav-item ${
+                            activeChannelId === ch.channel_id ? "channel-nav-item-active" : ""
+                          }`}
+                          onClick={() => void handleSelectChannel(ch.channel_id)}
+                        >
+                          <span className="channel-nav-label">
+                            <IconHash size={16} />
+                            <span>{ch.display_name}</span>
+                          </span>
+                          <span className="count-pill">{ch.span_count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {partnerChannels.length > 0 && (
+                    <div className="channel-rail-group">
+                      <span className="channel-rail-heading">伙伴与协同</span>
+                      {partnerChannels.map((ch) => (
+                        <button
+                          key={ch.channel_id}
+                          type="button"
+                          className={`channel-nav-item ${
+                            activeChannelId === ch.channel_id ? "channel-nav-item-active" : ""
+                          }`}
+                          onClick={() => void handleSelectChannel(ch.channel_id)}
+                        >
+                          <span className="channel-nav-label">
+                            <IconHash size={16} />
+                            <span>{ch.display_name}</span>
+                          </span>
+                          <span className="count-pill">{ch.span_count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {radarChannels.length > 0 && (
+                    <div className="channel-rail-group">
+                      <span className="channel-rail-heading">机会雷达</span>
+                      {radarChannels.map((ch) => (
+                        <button
+                          key={ch.channel_id}
+                          type="button"
+                          className={`channel-nav-item ${
+                            activeChannelId === ch.channel_id ? "channel-nav-item-active" : ""
+                          }`}
+                          onClick={() => void handleSelectChannel(ch.channel_id)}
+                        >
+                          <span className="channel-nav-label">
+                            <IconHash size={16} />
+                            <span>{ch.display_name}</span>
+                          </span>
+                          <span className="count-pill">{ch.span_count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {familyChannels.length > 0 && (
+                    <div className="channel-rail-group">
+                      <span className="channel-rail-heading">家人与至亲</span>
+                      {familyChannels.map((ch) => (
+                        <button
+                          key={ch.channel_id}
+                          type="button"
+                          className={`channel-nav-item ${
+                            activeChannelId === ch.channel_id ? "channel-nav-item-active" : ""
+                          }`}
+                          onClick={() => void handleSelectChannel(ch.channel_id)}
+                        >
+                          <span className="channel-nav-label">
+                            <IconLock size={16} />
+                            <span>{ch.display_name}</span>
+                          </span>
+                          <span className="count-pill">{ch.span_count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <details className="raw-details">
+                    <summary className="raw-summary">
+                      原始微信会话与路由（{sessions.length}）
+                    </summary>
+                    <div className="form-stack">
+                      <div className="select-wrap">
+                        <label htmlFor="rail-raw-session-select" className="visually-hidden">
+                          选择原始微信会话
+                        </label>
+                        <select
+                          id="rail-raw-session-select"
+                          className="select-control"
+                          value={activeSessionId}
+                          onChange={(e) => void handleSelectSession(e.target.value)}
+                        >
+                          <option value="">选择原始会话...</option>
+                          {sessions.map((s) => (
+                            <option key={`rail-raw-${s.session_id}`} value={s.session_id}>
+                              {s.title}（{s.whitelisted ? `${s.message_count} 条` : "未授权"}）
+                            </option>
+                          ))}
+                        </select>
+                        <IconChevronDown size={16} className="select-chevron" />
+                      </div>
+                      {activeSession && (
+                        <>
+                          <div className="select-wrap">
+                            <label htmlFor="rail-routing-mode" className="visually-hidden">
+                              设置该会话的频道路由模式
+                            </label>
+                            <select
+                              id="rail-routing-mode"
+                              className="select-control"
+                              value={activeSession.routing_mode ?? "auto"}
+                              disabled={busyAction === `routing-${activeSession.session_id}`}
+                              onChange={(e) =>
+                                void handleSetSessionRouting(
+                                  activeSession.session_id,
+                                  e.target.value as SessionRoutingMode,
+                                )
+                              }
+                            >
+                              <option value="auto">路由：自动判定</option>
+                              <option value="dedicated">路由：专群直通单频道</option>
+                              <option value="multiplexed_hub">路由：多客户串线拆封</option>
+                              <option value="radar_pool">路由：社群雷达池</option>
+                              <option value="family_locked">路由：家人私密隔离</option>
+                            </select>
+                            <IconChevronDown size={16} className="select-chevron" />
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            onClick={() => setTab("clusters")}
+                          >
+                            查看该会话单聊聚类
+                          </button>
+                        </>
+                      )}
+                      {vaultStatus?.vault_ready && (
+                        <button
+                          type="button"
+                          className="btn btn-compact"
+                          onClick={() => void handleSyncVaultSessions()}
+                          disabled={busyAction === "vault-sessions"}
+                        >
+                          {busyAction === "vault-sessions" ? "读取中" : "导入本地会话"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        onClick={() => void handleSyncBeeperSessions()}
+                        disabled={busyAction === "beeper-sessions"}
+                      >
+                        {busyAction === "beeper-sessions" ? "接入中" : "接入 Beeper"}
+                      </button>
+                    </div>
+                  </details>
+                </aside>
+
+                <div className="primary-column">
+                  {lastChannelOp && (
+                    <div className="undo-bar" data-testid="channel-undo-bar">
+                      <span className="body-copy">
+                        最近操作：
+                        {lastChannelOp.op_kind === "confirm_proposed_channel"
+                          ? "一键建档并归位"
+                          : lastChannelOp.op_kind === "split_span"
+                            ? "拆分话轮"
+                            : "手动改绑频道"}
+                        （支持随时回滚与恢复锚点）
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        data-testid="undo-channel-op-btn"
+                        disabled={busyAction === "undo-channel-op"}
+                        onClick={() => void handleUndoChannelOp()}
+                      >
+                        <IconUndo size={16} />
+                        <span>{busyAction === "undo-channel-op" ? "撤销中" : "撤销上次操作"}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {activeChannel ? (
+                    <article className="surface-card" data-testid="active-channel-header">
+                      <div className="card-header">
+                        <div className="topbar-row">
+                          <h2 className="card-title channel-title-inline">
+                            {activeChannel.kind === "family_private" ? (
+                              <IconLock size={16} />
+                            ) : (
+                              <IconHash size={16} />
+                            )}
+                            <span>{activeChannel.display_name}</span>
+                          </h2>
+                          <span className="tag-badge">
+                            {channelKindLabel(activeChannel.kind)}
+                          </span>
+                          <span className="tag-badge">
+                            {CIRCLE_META[activeChannel.circle].badge}
+                          </span>
+                          {activeChannel.primary_domain && (
+                            <span className="mono tag-badge tag-accent">
+                              {activeChannel.primary_domain}
+                            </span>
+                          )}
+                        </div>
+                        <div className="topbar-row">
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            onClick={() => {
+                              setSearchChannelId(activeChannel.channel_id);
+                              setTab("search");
+                              if (searchQuery.trim()) {
+                                void handleRunHybridSearch(undefined, activeChannel.channel_id);
+                              }
+                            }}
+                          >
+                            <IconSearch size={16} />
+                            <span>频道内检索</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busyAction === "rebuild-channels"}
+                            onClick={() => void handleRebuildChannels()}
+                          >
+                            <IconRefresh size={16} />
+                            <span>{busyAction === "rebuild-channels" ? "重算中" : "重算频道"}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <p className="muted-copy">
+                        {activeChannel.kind === "triage_inbox"
+                          ? "汇聚多客户串线会话中新冒出的未知域名与低置信度片段：确认建档后自动拉回同域名、同联系人历史话轮，绝不静默误并。"
+                          : activeChannel.kind === "family_private"
+                            ? "家人与至亲专属隔离空间：仅收敛家人对话，严禁与任何工作/客户频道交叉绑定或外发。"
+                            : activeChannel.summary_snapshot ||
+                              "聚合跨客户专群与内部/伙伴私聊中围绕本主题的全部对客台面与幕后底牌。"}
+                      </p>
+
+                      {activeChannel.kind !== "triage_inbox" &&
+                        activeChannel.kind !== "family_private" && (
+                          <div className="section-block">
+                            <span className="section-heading">
+                              频道识别锚点（命中域名、简称或联系人即自动聚合）
+                            </span>
+                            {activeChannel.anchors.length > 0 && (
+                              <div className="anchor-chip-list">
+                                {activeChannel.anchors.map((anc) => (
+                                  <span key={anc.anchor_id} className="anchor-chip">
+                                    <span>
+                                      {anchorTypeLabel(anc.anchor_type)}：{anc.anchor_value}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="anchor-chip-remove"
+                                      aria-label={`移除锚点 ${anc.anchor_value}`}
+                                      onClick={() => void handleDeleteAnchor(anc.anchor_id)}
+                                    >
+                                      <IconClose size={16} />
+                                    </button>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <form
+                              className="search-bar"
+                              onSubmit={(e) => void handleAddAnchor(e)}
+                            >
+                              <div className="select-wrap">
+                                <label htmlFor="anchor-type-select" className="visually-hidden">
+                                  锚点类型
+                                </label>
+                                <select
+                                  id="anchor-type-select"
+                                  className="select-control"
+                                  value={newAnchorType}
+                                  onChange={(e) =>
+                                    setNewAnchorType(e.target.value as AnchorType)
+                                  }
+                                >
+                                  <option value="domain">企业域名</option>
+                                  <option value="company_name">企业简称</option>
+                                  <option value="external_person">外部联系人</option>
+                                  <option value="file_prefix">文件前缀</option>
+                                </select>
+                                <IconChevronDown size={16} className="select-chevron" />
+                              </div>
+                              <div className="search-input-wrap">
+                                <label htmlFor="anchor-value-input" className="visually-hidden">
+                                  输入新锚点值
+                                </label>
+                                <input
+                                  id="anchor-value-input"
+                                  type="text"
+                                  className="text-input"
+                                  placeholder="例如：zyjcxs.com / Grace Qian / 军创"
+                                  value={newAnchorValue}
+                                  onChange={(e) => setNewAnchorValue(e.target.value)}
+                                />
+                              </div>
+                              <button
+                                type="submit"
+                                className="btn btn-compact"
+                                disabled={busyAction === "add-anchor"}
+                              >
+                                {busyAction === "add-anchor" ? "添加中" : "添加锚点"}
+                              </button>
+                            </form>
+                          </div>
+                        )}
+
+                      {channelTodos.length > 0 && (
+                        <details className="raw-details">
+                          <summary className="raw-summary">
+                            本频道关联待办（{channelTodos.length} 条）
+                          </summary>
+                          <ul className="decision-box">
+                            {channelTodos.map((td) => (
+                              <li key={td.todo_id} className="decision-item">
+                                <span className="status-dot" aria-hidden="true" />
+                                <span>
+                                  {td.title}
+                                  {td.due_hint ? `（${td.due_hint}）` : ""}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      )}
+                    </article>
+                  ) : (
+                    <section className="surface-card">
+                      <h2 className="card-title">尚未生成虚拟话题频道</h2>
+                      <p className="body-copy">
+                        请先在上方或设置中授权至少一个微信/Beeper 会话加入白名单，或点击重算频道。
+                      </p>
+                    </section>
+                  )}
+
+                  {activeChannel && channelSpans.length === 0 ? (
+                    <section className="surface-card">
+                      <h3 className="card-title">
+                        {activeChannel.kind === "triage_inbox"
+                          ? "收件箱已清空，暂无待归属的跨群线索"
+                          : `频道 #${activeChannel.display_name} 暂无已聚合的对话片段`}
+                      </h3>
+                      <p className="body-copy">
+                        {activeChannel.kind === "triage_inbox"
+                          ? "当伙伴或内部私聊中出现新客户域名、陌生联系人或跨主题串线时，会自动浮出在此等待你一键建档归位。"
+                          : "可为本频道补充企业域名、客户简称或联系人锚点，系统将自动跨白名单会话回扫相关话轮。"}
+                      </p>
+                    </section>
+                  ) : (
+                    channelSpans.map((span) => {
+                      const lane = laneMeta(span.visibility_lane);
+                      const isExpanded = expandedSpanIds.has(span.span_id);
+                      const proposal = span.proposed_channel;
+                      const isFamilySpan = activeChannel?.kind === "family_private";
+                      const allowedTargets = isFamilySpan
+                        ? familyChannels.filter((c) => c.channel_id !== span.channel_id)
+                        : businessChannels.filter((c) => c.channel_id !== span.channel_id);
+                      const quickButtons =
+                        span.candidate_channels.length > 0
+                          ? span.candidate_channels
+                              .filter((cand) => cand.channel_id !== span.channel_id)
+                              .slice(0, 3)
+                          : allowedTargets.slice(0, 3).map((c) => ({
+                              channel_id: c.channel_id,
+                              display_name: c.display_name,
+                              score: 0,
+                              reason: "",
+                            }));
+
+                      return (
+                        <article
+                          key={span.span_id}
+                          className={`surface-card ${lane.cardClass}`}
+                          data-testid="channel-span-card"
+                        >
+                          <div className="card-header">
+                            <h3 className="card-title">{span.topic_headline}</h3>
+                            <div className="meta-row">
+                              <span className={`tag-badge ${lane.badgeClass}`}>{lane.label}</span>
+                              <span className="tag-badge">来自：{span.session_title}</span>
+                              <span className="mono muted-copy">
+                                {formatDateTimeShort(span.start_ts)} · {span.message_count} 条
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="meta-row">
+                            <span className="muted-copy">归属依据：{span.bind_reason}</span>
+                            {span.extracted_domains.map((dom) => (
+                              <span key={`${span.span_id}-dom-${dom}`} className="mono tag-badge">
+                                {dom}
+                              </span>
+                            ))}
+                            {span.extracted_people.map((person) => (
+                              <span key={`${span.span_id}-p-${person}`} className="tag-badge">
+                                联系人：{person}
+                              </span>
+                            ))}
+                            {span.has_call_boundary && (
+                              <span className="tag-badge tag-warning">含通话切题边界</span>
+                            )}
+                            {span.manually_locked && (
+                              <span className="tag-badge tag-accent">已锁定归属</span>
+                            )}
+                          </div>
+
+                          {proposal && (
+                            <div className="proposal-box" data-testid="proposed-channel-box">
+                              <div className="card-header">
+                                <span className="field-label">
+                                  发现未建档企业线索 · 确认后一键建档并拉回同主题片段
+                                </span>
+                                <span className="mono tag-badge tag-accent">
+                                  {proposal.primary_domain}
+                                </span>
+                              </div>
+                              <div className="search-bar">
+                                <div className="search-input-wrap">
+                                  <label
+                                    htmlFor={`prop-name-${span.span_id}`}
+                                    className="visually-hidden"
+                                  >
+                                    建议新建频道名称
+                                  </label>
+                                  <input
+                                    id={`prop-name-${span.span_id}`}
+                                    type="text"
+                                    className="text-input"
+                                    value={proposalNames[span.span_id] ?? proposal.suggested_name}
+                                    onChange={(e) =>
+                                      setProposalNames((prev) => ({
+                                        ...prev,
+                                        [span.span_id]: e.target.value,
+                                      }))
+                                    }
+                                  />
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-compact"
+                                  data-testid="confirm-proposed-channel-btn"
+                                  disabled={busyAction === `confirm-prop-${span.span_id}`}
+                                  onClick={() => void handleConfirmProposedChannel(span)}
+                                >
+                                  {busyAction === `confirm-prop-${span.span_id}`
+                                    ? "建档归位中"
+                                    : "一键建档并归位"}
+                                </button>
+                              </div>
+                              {proposal.candidate_people.length > 0 && (
+                                <label className="checkbox-label">
+                                  <input
+                                    type="checkbox"
+                                    className="checkbox-input"
+                                    checked={proposalBindPeople[span.span_id] ?? true}
+                                    onChange={(e) =>
+                                      setProposalBindPeople((prev) => ({
+                                        ...prev,
+                                        [span.span_id]: e.target.checked,
+                                      }))
+                                    }
+                                  />
+                                  <span>
+                                    同时将联系人 {proposal.candidate_people.join("、")} 绑定到该频道
+                                  </span>
+                                </label>
+                              )}
+                            </div>
+                          )}
+
+                          {!isExpanded ? (
+                            <ul className="decision-box">
+                              {span.preview_lines.map((line, idx) => (
+                                <li key={`${span.span_id}-pre-${idx}`} className="decision-item">
+                                  <span className="status-dot" aria-hidden="true" />
+                                  <span>{line}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <div className="span-msg-list">
+                              {span.messages.map((msg, idx) => (
+                                <div key={msg.message_id} className="span-msg-row">
+                                  <div className="span-msg-body">
+                                    <span className="field-label">{msg.sender_name}</span>{" "}
+                                    <span className="mono muted-copy">
+                                      {formatClock(msg.timestamp)}
+                                    </span>
+                                    <p className="body-copy">{msg.display_text}</p>
+                                  </div>
+                                  {idx >= 1 && !isFamilySpan && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-compact"
+                                      disabled={busyAction === `split-${msg.message_id}`}
+                                      onClick={() =>
+                                        void handleSplitSpan(span.span_id, msg.message_id)
+                                      }
+                                    >
+                                      从本句拆出话轮
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="card-footer">
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              onClick={() => toggleSpanExpanded(span.span_id)}
+                            >
+                              {isExpanded
+                                ? "收起原话"
+                                : `展开全部 ${span.message_count} 条原话${!isFamilySpan && span.message_count > 1 ? " / 拆话轮" : ""}`}
+                            </button>
+
+                            {activeChannel?.kind === "triage_inbox" &&
+                              quickButtons.map((cand) => (
+                                <button
+                                  key={`${span.span_id}-q-${cand.channel_id}`}
+                                  type="button"
+                                  className="btn btn-compact"
+                                  disabled={busyAction === `assign-${span.span_id}`}
+                                  onClick={() =>
+                                    void handleAssignSpanChannel(span, cand.channel_id, true)
+                                  }
+                                >
+                                  归入 #{cand.display_name}
+                                </button>
+                              ))}
+
+                            {allowedTargets.length > 0 && (
+                              <div className="select-wrap">
+                                <label
+                                  htmlFor={`reassign-${span.span_id}`}
+                                  className="visually-hidden"
+                                >
+                                  改绑该段话轮到其他频道
+                                </label>
+                                <select
+                                  id={`reassign-${span.span_id}`}
+                                  className="select-control"
+                                  value=""
+                                  disabled={busyAction === `assign-${span.span_id}`}
+                                  onChange={(e) => {
+                                    const nextId = e.target.value;
+                                    if (nextId) {
+                                      void handleAssignSpanChannel(span, nextId, true);
+                                    }
+                                  }}
+                                >
+                                  <option value="">
+                                    {activeChannel?.kind === "triage_inbox"
+                                      ? "归入指定频道..."
+                                      : "改绑到其他频道..."}
+                                  </option>
+                                  {allowedTargets.map((target) => (
+                                    <option
+                                      key={`${span.span_id}-t-${target.channel_id}`}
+                                      value={target.channel_id}
+                                    >
+                                      #{target.display_name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <IconChevronDown size={16} className="select-chevron" />
+                              </div>
+                            )}
+                          </div>
+                        </article>
+                      );
+                    })
+                  )}
+                </div>
+              </section>
+            )}
+
             {tab === "pulse" && (
               <>
                 <section className="surface-card" data-testid="proactive-brief-panel">
@@ -2817,7 +3989,24 @@ export function App(): ReactElement {
 
             {tab === "search" && (
               <section className="surface-card">
-                <h2 className="card-title">跨群自然语言与关键词混合检索</h2>
+                <div className="card-header">
+                  <h2 className="card-title">跨群自然语言与关键词混合检索</h2>
+                  {searchChannelId && (
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={() => {
+                        setSearchChannelId("");
+                        void handleRunHybridSearch(undefined, "");
+                      }}
+                    >
+                      当前仅搜 #
+                      {channels.find((c) => c.channel_id === searchChannelId)?.display_name ??
+                        searchChannelId}{" "}
+                      · 切回全白名单
+                    </button>
+                  )}
+                </div>
                 <form className="search-bar" onSubmit={(e) => void handleRunHybridSearch(e)}>
                   <div className="search-input-wrap">
                     <label htmlFor="hybrid-search-input" className="visually-hidden">

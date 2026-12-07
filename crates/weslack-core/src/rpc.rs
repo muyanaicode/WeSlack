@@ -1,4 +1,8 @@
 use crate::beeper_adapter::BeeperAdapter;
+use crate::channels::{
+    assign_span_to_channel, confirm_proposed_channel, normalize_customer_domain,
+    rebuild_virtual_channels,
+};
 use crate::cloud_events;
 use crate::cognitive::analyze_session_messages;
 use crate::connectors::{
@@ -13,9 +17,10 @@ use crate::degrade::VisualOcrDeduplicator;
 use crate::demo_seed::seed_demo_workspace;
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    ActionTodo, AnalysisEntry, AppSettings, CircleTier, ContactEntry, CrmQuoteSummary,
-    MaterialAsset, MaterialKind, ProactiveSettings, ProactiveStatus, RawChatMessage, TodoCategory,
-    WatchSubscription,
+    ActionTodo, AnalysisEntry, AnchorType, AppSettings, ChannelAnchor, ChannelKind, CircleTier,
+    ContactEntry, CrmQuoteSummary, MaterialAsset, MaterialKind, ProactiveSettings, ProactiveStatus,
+    RawChatMessage, SessionRoutingMode, TodoCategory, VirtualChannel, WatchSubscription,
+    TRIAGE_INBOX_CHANNEL_ID,
 };
 use crate::proactive::{
     create_manual_reminder, evaluate_session_proactive_events, stage_material_for_send,
@@ -89,9 +94,40 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let daemon_status = read_daemon_status(db_path, &store);
             let proactive_rev = store.current_proactive_rev()?;
             let contacts = store.list_contacts()?;
+            let mut channels = store.list_virtual_channels()?;
+            if channels.len() <= 1 && sessions.iter().any(|s| s.whitelisted && !s.blacklisted) {
+                channels = rebuild_virtual_channels(&mut store).unwrap_or(channels);
+            }
+            let active_channel_id = params
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    channels
+                        .iter()
+                        .find(|c| c.channel_id == TRIAGE_INBOX_CHANNEL_ID && c.span_count > 0)
+                        .map(|c| c.channel_id.clone())
+                })
+                .or_else(|| {
+                    channels
+                        .iter()
+                        .find(|c| c.kind == ChannelKind::CustomerDeal && c.span_count > 0)
+                        .map(|c| c.channel_id.clone())
+                })
+                .or_else(|| channels.first().map(|c| c.channel_id.clone()));
+            let channel_spans = match active_channel_id.as_deref() {
+                Some(cid) => store.list_channel_spans(cid, 80).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let last_channel_op = store.latest_channel_bind_op().ok().flatten();
             Ok(json!({
                 "sessions": sessions,
                 "contacts": contacts,
+                "channels": channels,
+                "active_channel_id": active_channel_id,
+                "channel_spans": channel_spans,
+                "last_channel_op": last_channel_op,
                 "active_session_id": active_sid,
                 "clusters": clusters,
                 "messages": messages,
@@ -157,7 +193,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     store.save_clusters(&sid, &out.clusters)?;
                 }
             }
-            Ok(json!({ "sessions": store.list_sessions()? }))
+            let channels = rebuild_virtual_channels(&mut store).unwrap_or_default();
+            Ok(json!({ "sessions": store.list_sessions()?, "channels": channels }))
         }
         "hybrid_search" => {
             let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -165,8 +202,16 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .get("session_id")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty());
+            let cid = params
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
             let top_k = params.get("top_k").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
-            let res = store.hybrid_search(query, sid, top_k)?;
+            let res = if let Some(channel_id) = cid {
+                store.hybrid_search_in_channel(query, channel_id, top_k)?
+            } else {
+                store.hybrid_search(query, sid, top_k)?
+            };
             Ok(serde_json::to_value(res).unwrap_or_default())
         }
         "update_todo" => {
@@ -410,6 +455,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             for todo in &out.todos {
                 store.upsert_todo(todo)?;
             }
+            let channels = rebuild_virtual_channels(&mut store).unwrap_or_default();
             Ok(json!({
                 "session_id": target_sid,
                 "fetched": raw_msgs.len(),
@@ -417,6 +463,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "clusters": out.clusters,
                 "messages": messages,
                 "todos": store.list_todos(Some(&target_sid))?,
+                "channels": channels,
                 "total_indexed": store.total_whitelisted_messages()?
             }))
         }
@@ -474,6 +521,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             for todo in &out.todos {
                 store.upsert_todo(todo)?;
             }
+            let channels = rebuild_virtual_channels(&mut store).unwrap_or_default();
             Ok(json!({
                 "session_id": target_sid,
                 "fetched": raw_msgs.len(),
@@ -481,6 +529,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "clusters": out.clusters,
                 "messages": messages,
                 "todos": store.list_todos(Some(&target_sid))?,
+                "channels": channels,
                 "total_indexed": store.total_whitelisted_messages()?
             }))
         }
@@ -745,9 +794,11 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 let now_ts = chrono::Utc::now().timestamp();
                 let _ = evaluate_session_proactive_events(&store, &updated, now_ts, true)?;
             }
+            let channels = rebuild_virtual_channels(&mut store).unwrap_or_default();
             Ok(json!({
                 "session": updated,
                 "sessions": store.list_sessions()?,
+                "channels": channels,
                 "proactive_items": store.list_proactive_items(None, false, 60)?,
                 "daemon_status": read_daemon_status(db_path, &store),
                 "proactive_rev": store.current_proactive_rev()?
@@ -1107,10 +1158,324 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 }
             }
 
+            let channels = rebuild_virtual_channels(&mut store).unwrap_or_default();
             Ok(json!({
                 "contact": entry,
                 "contacts": store.list_contacts()?,
-                "sessions": store.list_sessions()?
+                "sessions": store.list_sessions()?,
+                "channels": channels
+            }))
+        }
+        "list_channels" => {
+            let channels = store.list_virtual_channels()?;
+            Ok(json!({
+                "channels": channels,
+                "last_channel_op": store.latest_channel_bind_op().ok().flatten()
+            }))
+        }
+        "select_channel" => {
+            let channel_id = req_str(params, "channel_id")?;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
+            let channel = store
+                .get_virtual_channel(&channel_id)?
+                .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到频道 {}", channel_id)))?;
+            let spans = store.list_channel_spans(&channel_id, limit)?;
+            let todos = store.list_channel_todos(&channel_id)?;
+            Ok(json!({
+                "channel": channel,
+                "spans": spans,
+                "todos": todos,
+                "last_channel_op": store.latest_channel_bind_op().ok().flatten()
+            }))
+        }
+        "create_channel" => {
+            let display_name = req_str(params, "display_name")?;
+            let kind = params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(ChannelKind::from_str_lossy)
+                .unwrap_or(ChannelKind::CustomerDeal);
+            let circle = params
+                .get("circle")
+                .and_then(|v| v.as_str())
+                .map(CircleTier::from_str_lossy)
+                .unwrap_or(if kind == ChannelKind::FamilyPrivate {
+                    CircleTier::FamilyInner
+                } else {
+                    CircleTier::ProspectFollowup
+                });
+            let primary_domain = params
+                .get("primary_domain")
+                .and_then(|v| v.as_str())
+                .and_then(normalize_customer_domain);
+            let now_ts = chrono::Utc::now().timestamp();
+            let raw_slug: String = display_name
+                .trim()
+                .to_lowercase()
+                .chars()
+                .map(|c| if c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&c) { c } else { '-' })
+                .collect();
+            let channel_id = format!("ch-manual-{}", now_ts);
+            let slug = format!("{}-{}", raw_slug.trim_matches('-'), now_ts % 10000);
+            let ch = store.upsert_virtual_channel(&VirtualChannel {
+                channel_id: channel_id.clone(),
+                slug,
+                display_name: display_name.clone(),
+                kind,
+                circle,
+                primary_domain: primary_domain.clone(),
+                crm_account_hint: Some(display_name.clone()),
+                summary_snapshot: String::new(),
+                pinned: false,
+                archived: false,
+                span_count: 0,
+                unread_span_count: 0,
+                last_active_ts: now_ts,
+                anchors: Vec::new(),
+                created_at: now_ts,
+                updated_at: now_ts,
+            })?;
+            let norm_name = display_name.trim().to_lowercase();
+            if norm_name.chars().count() >= 2 && kind != ChannelKind::FamilyPrivate {
+                let _ = store.upsert_channel_anchor(&ChannelAnchor {
+                    anchor_id: format!("anc-name-{}-{}", channel_id, now_ts),
+                    channel_id: channel_id.clone(),
+                    anchor_type: AnchorType::CompanyName,
+                    anchor_value: display_name.clone(),
+                    normalized_value: norm_name,
+                    weight: AnchorType::CompanyName.default_weight(),
+                    is_mutex: true,
+                    source: "user_confirmed".to_string(),
+                    hit_count: 0,
+                    created_at: now_ts,
+                })?;
+            }
+            if let Some(dom) = primary_domain {
+                let _ = store.upsert_channel_anchor(&ChannelAnchor {
+                    anchor_id: format!("anc-dom-{}-{}", channel_id, now_ts),
+                    channel_id: channel_id.clone(),
+                    anchor_type: AnchorType::Domain,
+                    anchor_value: dom.clone(),
+                    normalized_value: dom,
+                    weight: AnchorType::Domain.default_weight(),
+                    is_mutex: true,
+                    source: "user_confirmed".to_string(),
+                    hit_count: 0,
+                    created_at: now_ts,
+                })?;
+            }
+            let channels = rebuild_virtual_channels(&mut store)?;
+            let spans = store.list_channel_spans(&channel_id, 80)?;
+            Ok(json!({
+                "channel": store.get_virtual_channel(&channel_id)?.unwrap_or(ch),
+                "channels": channels,
+                "spans": spans
+            }))
+        }
+        "confirm_proposed_channel" => {
+            let span_id = req_str(params, "span_id")?;
+            let display_name = req_str(params, "display_name")?;
+            let primary_domain = params
+                .get("primary_domain")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let bind_people: Vec<String> = params
+                .get("bind_people")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let extra_aliases: Vec<String> = params
+                .get("extra_aliases")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (channel, op) = confirm_proposed_channel(
+                &mut store,
+                &span_id,
+                &display_name,
+                primary_domain,
+                &bind_people,
+                &extra_aliases,
+            )?;
+            let channels = store.list_virtual_channels()?;
+            let spans = store.list_channel_spans(&channel.channel_id, 80)?;
+            let triage_spans = store.list_channel_spans(TRIAGE_INBOX_CHANNEL_ID, 80)?;
+            Ok(json!({
+                "channel": channel,
+                "op": op,
+                "channels": channels,
+                "spans": spans,
+                "triage_spans": triage_spans
+            }))
+        }
+        "assign_span_channel" => {
+            let span_id = req_str(params, "span_id")?;
+            let target_channel_id = req_str(params, "target_channel_id")?;
+            let learn_people: Vec<String> = params
+                .get("learn_people")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let learn_domains: Vec<String> = params
+                .get("learn_domains")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (span, op) = assign_span_to_channel(
+                &mut store,
+                &span_id,
+                &target_channel_id,
+                &learn_people,
+                &learn_domains,
+            )?;
+            let channels = store.list_virtual_channels()?;
+            let target_spans = store.list_channel_spans(&target_channel_id, 80)?;
+            let triage_spans = store.list_channel_spans(TRIAGE_INBOX_CHANNEL_ID, 80)?;
+            Ok(json!({
+                "span": span,
+                "op": op,
+                "channels": channels,
+                "spans": target_spans,
+                "triage_spans": triage_spans
+            }))
+        }
+        "split_message_span" => {
+            let span_id = req_str(params, "span_id")?;
+            let split_at_message_id = req_str(params, "split_at_message_id")?;
+            let target_channel_for_tail = params
+                .get("target_channel_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let (head, tail, op) =
+                store.split_span_at_message(&span_id, &split_at_message_id, target_channel_for_tail)?;
+            let channels = store.list_virtual_channels()?;
+            let spans = store.list_channel_spans(&head.channel_id, 80)?;
+            Ok(json!({
+                "head_span": head,
+                "tail_span": tail,
+                "op": op,
+                "channels": channels,
+                "spans": spans
+            }))
+        }
+        "upsert_channel_anchor" => {
+            let channel_id = req_str(params, "channel_id")?;
+            let anchor_value = req_str(params, "anchor_value")?;
+            let anchor_type = params
+                .get("anchor_type")
+                .and_then(|v| v.as_str())
+                .map(AnchorType::from_str_lossy)
+                .unwrap_or(AnchorType::CompanyName);
+            let normalized = if anchor_type == AnchorType::Domain {
+                normalize_customer_domain(&anchor_value)
+                    .ok_or_else(|| WeSlackError::InvalidInput("请输入有效的企业域名（不能是公共工具域名）".into()))?
+            } else {
+                anchor_value.trim().to_lowercase()
+            };
+            let now_ts = chrono::Utc::now().timestamp();
+            let anchor = store.upsert_channel_anchor(&ChannelAnchor {
+                anchor_id: format!("anc-u-{}-{}", now_ts, normalized.len()),
+                channel_id: channel_id.clone(),
+                anchor_type,
+                anchor_value: anchor_value.trim().to_string(),
+                normalized_value: normalized,
+                weight: anchor_type.default_weight(),
+                is_mutex: anchor_type.default_is_mutex(),
+                source: "user_confirmed".to_string(),
+                hit_count: 0,
+                created_at: now_ts,
+            })?;
+            let channels = rebuild_virtual_channels(&mut store)?;
+            let spans = store.list_channel_spans(&channel_id, 80)?;
+            Ok(json!({
+                "anchor": anchor,
+                "channel": store.get_virtual_channel(&channel_id)?,
+                "channels": channels,
+                "spans": spans
+            }))
+        }
+        "delete_channel_anchor" => {
+            let anchor_id = req_str(params, "anchor_id")?;
+            let deleted = store.delete_channel_anchor(&anchor_id)?;
+            let channels = rebuild_virtual_channels(&mut store)?;
+            Ok(json!({
+                "deleted": deleted,
+                "channels": channels
+            }))
+        }
+        "set_session_routing" => {
+            let sid = req_str(params, "session_id")?;
+            let mode_raw = req_str(params, "routing_mode")?;
+            let mode = SessionRoutingMode::from_str_lossy(&mode_raw);
+            let bound = params
+                .get("bound_channel_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let updated = store.set_session_routing(&sid, mode, bound)?;
+            let channels = rebuild_virtual_channels(&mut store)?;
+            Ok(json!({
+                "session": updated,
+                "sessions": store.list_sessions()?,
+                "channels": channels
+            }))
+        }
+        "undo_channel_op" => {
+            let op_id = params.get("op_id").and_then(|v| v.as_i64());
+            let undone = store.undo_channel_bind_op(op_id)?;
+            let channels = rebuild_virtual_channels(&mut store)?;
+            let active_id = if store.get_virtual_channel(&undone.prev_channel_id)?.is_some() {
+                undone.prev_channel_id.clone()
+            } else {
+                TRIAGE_INBOX_CHANNEL_ID.to_string()
+            };
+            let spans = store.list_channel_spans(&active_id, 80)?;
+            Ok(json!({
+                "undone_op": undone,
+                "active_channel_id": active_id,
+                "channels": channels,
+                "spans": spans,
+                "last_channel_op": store.latest_channel_bind_op().ok().flatten()
+            }))
+        }
+        "rebuild_channels" => {
+            let channels = rebuild_virtual_channels(&mut store)?;
+            let active_id = params
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    channels
+                        .iter()
+                        .find(|c| c.channel_id == TRIAGE_INBOX_CHANNEL_ID && c.span_count > 0)
+                        .map(|c| c.channel_id.clone())
+                })
+                .or_else(|| channels.first().map(|c| c.channel_id.clone()));
+            let spans = match active_id.as_deref() {
+                Some(cid) => store.list_channel_spans(cid, 80)?,
+                None => Vec::new(),
+            };
+            Ok(json!({
+                "channels": channels,
+                "active_channel_id": active_id,
+                "spans": spans
             }))
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),

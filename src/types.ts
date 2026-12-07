@@ -41,6 +41,13 @@ export type CircleTier =
   | "network_nurture"
   | "community_radar";
 
+export type SessionRoutingMode =
+  | "auto"
+  | "dedicated"
+  | "multiplexed_hub"
+  | "radar_pool"
+  | "family_locked";
+
 export interface ChatSession {
   session_id: string;
   title: string;
@@ -53,6 +60,111 @@ export interface ChatSession {
   message_count: number;
   circle: CircleTier;
   proactive_muted: boolean;
+  routing_mode?: SessionRoutingMode;
+  bound_channel_id?: string | null;
+}
+
+export type ChannelKind =
+  | "triage_inbox"
+  | "customer_deal"
+  | "partner_ops"
+  | "topic_radar"
+  | "family_private";
+
+export type AnchorType =
+  | "domain"
+  | "company_name"
+  | "external_person"
+  | "file_prefix"
+  | "keyword_phrase";
+
+export type VisibilityLane =
+  | "customer_facing"
+  | "internal_backchannel"
+  | "radar_signal";
+
+export interface ChannelAnchor {
+  anchor_id: string;
+  channel_id: string;
+  anchor_type: AnchorType;
+  anchor_value: string;
+  normalized_value: string;
+  weight: number;
+  is_mutex: boolean;
+  source: string;
+  hit_count: number;
+  created_at: number;
+}
+
+export interface VirtualChannel {
+  channel_id: string;
+  slug: string;
+  display_name: string;
+  kind: ChannelKind;
+  circle: CircleTier;
+  primary_domain: string | null;
+  crm_account_hint: string | null;
+  summary_snapshot: string;
+  pinned: boolean;
+  archived: boolean;
+  span_count: number;
+  unread_span_count: number;
+  last_active_ts: number;
+  anchors: ChannelAnchor[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ProposedChannelDraft {
+  suggested_name: string;
+  primary_domain: string;
+  candidate_people: string[];
+  candidate_files: string[];
+}
+
+export interface CandidateChannelHint {
+  channel_id: string;
+  display_name: string;
+  score: number;
+  reason: string;
+}
+
+export interface MessageSpan {
+  span_id: string;
+  channel_id: string;
+  session_id: string;
+  session_title: string;
+  visibility_lane: VisibilityLane;
+  start_ts: number;
+  end_ts: number;
+  message_ids: string[];
+  message_count: number;
+  topic_headline: string;
+  preview_lines: string[];
+  messages: NormalizedMessage[];
+  extracted_domains: string[];
+  extracted_people: string[];
+  extracted_files: string[];
+  has_call_boundary: boolean;
+  confidence: number;
+  bind_reason: string;
+  proposed_channel: ProposedChannelDraft | null;
+  candidate_channels: CandidateChannelHint[];
+  manually_locked: boolean;
+  updated_at: number;
+}
+
+export interface ChannelBindOp {
+  op_id: number;
+  op_kind: string;
+  span_id: string;
+  prev_channel_id: string;
+  new_channel_id: string;
+  created_channel_id: string | null;
+  prev_manually_locked: boolean;
+  learned_anchor_ids: string[];
+  split_child_span_id: string | null;
+  created_at: number;
 }
 
 export interface NormalizedMessage {
@@ -367,6 +479,10 @@ export interface MaterialStageResult {
 
 export interface BootstrapPayload {
   sessions: ChatSession[];
+  channels?: VirtualChannel[];
+  active_channel_id?: string | null;
+  channel_spans?: MessageSpan[];
+  last_channel_op?: ChannelBindOp | null;
   active_session_id: string | null;
   clusters: ThreadClusterCard[];
   messages: NormalizedMessage[];

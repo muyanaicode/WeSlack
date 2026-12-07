@@ -9,6 +9,13 @@
 3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
 
+## 2026-12-07 · 跨微信虚拟 `#频道` 话题工作台与多客户串线拆封引擎（checkpoint，本地全绿）
+
+- 同步引擎判定（`sync-engine.md` §1）：延续单用户本地 SQLite WAL 权威 **LWW + 单调递增 `proactive_rev` SSE/Tauri 增量通知 + 可逆 `channel_bind_ops` 撤销栈**，人工改绑与一键建档均锁定 `manually_locked` 并支持一键回滚。
+- 产出：Rust 核心新增 `channels.rs` 与 5 张频道表（`virtual_channels` / `channel_anchors` / `message_spans` / `span_messages` / `channel_bind_ops`），实现专群直通、多客户枢纽三切口拆封（强互斥实体碰撞 / 25 分钟静默含 60 分钟问答续接 / 通话切题）、尾部补注回吸与代词关联提案、家人私密硬隔离与 11 个频道 RPC；严格按决议落实「默认打开 `#频道` 工作台（`1.符合`）」与「未建档企业域名进 `#待归属收件箱` 展示 `一键建档并归位` 提案卡，绝不静默建频道（`2.B`）」，补齐左侧频道目录、`对客台面`/`幕后底牌`双泳道、单句拆话轮、锚点增删与撤销条。
+- 验证：`cargo test --workspace --offline`（21/21，含 `tests/virtual_channels.rs` 潘立锋四话题黄金回归与家人隔离）、`cargo build --release -p weslack-cli --offline` & `cargo check --manifest-path src-tauri/Cargo.toml --offline` 0 警告、`npm test`（3/3 E2E + `lint-invariants` 0 违规 + `--selftest` 13/13）& `npm run build` PASS、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings；已在 `.weslack-data/weslack.db` 实跑 `rebuild_channels`（实测拆清 `whdsbio.com` 德晟、`zyjcxs.com` + `Grace Qian`、`Anita` 与 `潘立锋 · 渠道协同`）并通过 `ego-browser` `1440/1280/768/375` 四视口实测（`pageOverflow = false`、`error = 0`）。
+- 下一步：用户打开 WeSlack 即可在 `#待归属收件箱` 对 `whdsbio.com`（德晟）与 `zyjcxs.com`（枣阳军创 + `Grace Qian`）点击「一键建档并归位」，后续新消息与专群将自动归位到对应 `#频道`。
+
 ## 2026-12-07 · 联系人角色标记 RPC（`upsert_contact` / `list_contacts`）与渠道合作伙伴建档（checkpoint，本地全绿）
 
 - 产出：`crates/weslack-core/src/rpc.rs` 新增 `list_contacts` 与 `upsert_contact` RPC（并在 `bootstrap` 返回 `contacts`），支持标记联系人角色并在传入 `ensure_partner_session` 时自动将「合作伙伴/渠道」会话纳入白名单与 `network_nurture` 圈层；完成销售渠道合作伙伴潘立锋（`wxid_m99msmhjh5p311`）本机入库建档与竞品报价台账归档。

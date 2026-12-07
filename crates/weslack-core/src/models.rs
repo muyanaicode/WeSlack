@@ -137,6 +137,44 @@ impl CircleTier {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRoutingMode {
+    Auto,
+    Dedicated,
+    MultiplexedHub,
+    RadarPool,
+    FamilyLocked,
+}
+
+impl Default for SessionRoutingMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl SessionRoutingMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dedicated => "dedicated",
+            Self::MultiplexedHub => "multiplexed_hub",
+            Self::RadarPool => "radar_pool",
+            Self::FamilyLocked => "family_locked",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "dedicated" => Self::Dedicated,
+            "multiplexed_hub" | "hub" => Self::MultiplexedHub,
+            "radar_pool" | "radar" => Self::RadarPool,
+            "family_locked" | "family" => Self::FamilyLocked,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatSession {
     pub session_id: String,
@@ -152,6 +190,10 @@ pub struct ChatSession {
     pub circle: CircleTier,
     #[serde(default)]
     pub proactive_muted: bool,
+    #[serde(default)]
+    pub routing_mode: SessionRoutingMode,
+    #[serde(default)]
+    pub bound_channel_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -785,4 +827,223 @@ pub struct DaemonRuntimeStatus {
     pub pending_total_count: usize,
     pub autostart_installed: bool,
     pub mode_label: String,
+}
+
+pub const TRIAGE_INBOX_CHANNEL_ID: &str = "ch-inbox-triage";
+pub const FAMILY_PRIVATE_CHANNEL_ID: &str = "ch-family-private";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    TriageInbox,
+    CustomerDeal,
+    PartnerOps,
+    TopicRadar,
+    FamilyPrivate,
+}
+
+impl Default for ChannelKind {
+    fn default() -> Self {
+        Self::CustomerDeal
+    }
+}
+
+impl ChannelKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TriageInbox => "triage_inbox",
+            Self::CustomerDeal => "customer_deal",
+            Self::PartnerOps => "partner_ops",
+            Self::TopicRadar => "topic_radar",
+            Self::FamilyPrivate => "family_private",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "triage_inbox" | "triage" | "inbox" => Self::TriageInbox,
+            "partner_ops" | "partner" => Self::PartnerOps,
+            "topic_radar" | "radar" => Self::TopicRadar,
+            "family_private" | "family" => Self::FamilyPrivate,
+            _ => Self::CustomerDeal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorType {
+    Domain,
+    CompanyName,
+    ExternalPerson,
+    FilePrefix,
+    KeywordPhrase,
+}
+
+impl AnchorType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Domain => "domain",
+            Self::CompanyName => "company_name",
+            Self::ExternalPerson => "external_person",
+            Self::FilePrefix => "file_prefix",
+            Self::KeywordPhrase => "keyword_phrase",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "domain" => Self::Domain,
+            "external_person" | "person" => Self::ExternalPerson,
+            "file_prefix" | "file" => Self::FilePrefix,
+            "keyword_phrase" | "keyword" => Self::KeywordPhrase,
+            _ => Self::CompanyName,
+        }
+    }
+
+    pub fn default_weight(&self) -> f32 {
+        match self {
+            Self::Domain => 1.0,
+            Self::CompanyName => 0.95,
+            Self::ExternalPerson => 0.90,
+            Self::FilePrefix => 0.90,
+            Self::KeywordPhrase => 0.55,
+        }
+    }
+
+    pub fn default_is_mutex(&self) -> bool {
+        !matches!(self, Self::KeywordPhrase)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum VisibilityLane {
+    CustomerFacing,
+    InternalBackchannel,
+    RadarSignal,
+}
+
+impl Default for VisibilityLane {
+    fn default() -> Self {
+        Self::CustomerFacing
+    }
+}
+
+impl VisibilityLane {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CustomerFacing => "customer_facing",
+            Self::InternalBackchannel => "internal_backchannel",
+            Self::RadarSignal => "radar_signal",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "internal_backchannel" | "backchannel" | "internal" => Self::InternalBackchannel,
+            "radar_signal" | "radar" => Self::RadarSignal,
+            _ => Self::CustomerFacing,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelAnchor {
+    pub anchor_id: String,
+    pub channel_id: String,
+    pub anchor_type: AnchorType,
+    pub anchor_value: String,
+    pub normalized_value: String,
+    pub weight: f32,
+    pub is_mutex: bool,
+    pub source: String,
+    pub hit_count: usize,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualChannel {
+    pub channel_id: String,
+    pub slug: String,
+    pub display_name: String,
+    pub kind: ChannelKind,
+    pub circle: CircleTier,
+    pub primary_domain: Option<String>,
+    pub crm_account_hint: Option<String>,
+    pub summary_snapshot: String,
+    pub pinned: bool,
+    pub archived: bool,
+    pub span_count: usize,
+    pub unread_span_count: usize,
+    pub last_active_ts: i64,
+    #[serde(default)]
+    pub anchors: Vec<ChannelAnchor>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProposedChannelDraft {
+    pub suggested_name: String,
+    pub primary_domain: String,
+    #[serde(default)]
+    pub candidate_people: Vec<String>,
+    #[serde(default)]
+    pub candidate_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateChannelHint {
+    pub channel_id: String,
+    pub display_name: String,
+    pub score: f32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageSpan {
+    pub span_id: String,
+    pub channel_id: String,
+    pub session_id: String,
+    pub session_title: String,
+    pub visibility_lane: VisibilityLane,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub message_ids: Vec<String>,
+    pub message_count: usize,
+    pub topic_headline: String,
+    #[serde(default)]
+    pub preview_lines: Vec<String>,
+    #[serde(default)]
+    pub messages: Vec<NormalizedMessage>,
+    #[serde(default)]
+    pub extracted_domains: Vec<String>,
+    #[serde(default)]
+    pub extracted_people: Vec<String>,
+    #[serde(default)]
+    pub extracted_files: Vec<String>,
+    pub has_call_boundary: bool,
+    pub confidence: f32,
+    pub bind_reason: String,
+    #[serde(default)]
+    pub proposed_channel: Option<ProposedChannelDraft>,
+    #[serde(default)]
+    pub candidate_channels: Vec<CandidateChannelHint>,
+    pub manually_locked: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelBindOp {
+    pub op_id: i64,
+    pub op_kind: String,
+    pub span_id: String,
+    pub prev_channel_id: String,
+    pub new_channel_id: String,
+    pub created_channel_id: Option<String>,
+    pub prev_manually_locked: bool,
+    pub learned_anchor_ids: Vec<String>,
+    pub split_child_span_id: Option<String>,
+    pub created_at: i64,
 }
