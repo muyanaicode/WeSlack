@@ -9,6 +9,13 @@
 3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
 
+## 2026-12-07 · WeSlack 双常驻 LaunchAgent 上线（`io.weslack.daemon` + `io.weslack.ui`）与实库实测闭环（checkpoint，本地全绿）
+
+- 产出：修复 `crates/weslack-cli/src/main.rs` 在 `launchd` `/dev/null` EOF 下 `daemon` 立即退出的缺陷，新增 `install-ui-autostart` / `uninstall-ui-autostart`；加固 `crates/weslack-core/src/daemon.rs` 生成带绝对路径、`WorkingDirectory`、`PATH` 与日志的 `io.weslack.daemon.plist` 与 `io.weslack.ui.plist`；升级 `scripts/preview-server.mjs` 支持 `WESLACK_EXTERNAL_DAEMON=1` 零锁冲突监控 `daemon.status.json` 推送 SSE 及全量频道变更广播。
+- 上线与实操验证：已在本机 `launchd`（`gui/501`）常驻拉起 `io.weslack.daemon`（`running: true`, `autostart_installed: true`, 实跑微信 CDC）与 `io.weslack.ui`（`http://127.0.0.1:4173` `200 OK`）；通过 `ego-browser` 在真实工作台完成 `#湖北新德晟`（`whdsbio.com`）与 `#枣阳军创`（`zyjcxs.com` + `Grace Qian`，自动拉回合并转发 2 段）建档并保持打开；同步核验 `com.paibao.company-daemon`（4 团队 `--tick` 刷新 `task-wall.html` 与 `staff-weekly.md`，`5/5` 可追溯）及 `com.paibaowork.hq-kb-sync`（`last exit code = 0`）。
+- 门禁：`cargo test --workspace --offline`（21/21）、`cargo build --release -p weslack-cli --offline` & `cargo check --manifest-path src-tauri/Cargo.toml --offline` 0 警告、`npm test`（3/3 E2E + `lint-invariants` 0 违规 + `--selftest` 13/13）& `npm run build` PASS、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings。
+- 下一步：排查存量迪凯采集脚本 `com.paibaowork.wechat-intake` 的 `exit code 1` 告警并按需在 `WeSlack` 接入 HQ CRM 自动报价端点。
+
 ## 2026-12-07 · 跨微信虚拟 `#频道` 话题工作台与多客户串线拆封引擎（checkpoint，本地全绿）
 
 - 同步引擎判定（`sync-engine.md` §1）：延续单用户本地 SQLite WAL 权威 **LWW + 单调递增 `proactive_rev` SSE/Tauri 增量通知 + 可逆 `channel_bind_ops` 撤销栈**，人工改绑与一键建档均锁定 `manually_locked` 并支持一键回滚。

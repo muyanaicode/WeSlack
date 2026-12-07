@@ -4,8 +4,8 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 use weslack_core::daemon::{
-    install_macos_launch_agent, read_daemon_status, run_daemon_tick, spawn_background_daemon,
-    uninstall_macos_launch_agent,
+    install_macos_launch_agent, install_macos_ui_launch_agent, read_daemon_status, run_daemon_tick,
+    spawn_background_daemon, uninstall_macos_launch_agent, uninstall_macos_ui_launch_agent,
 };
 use weslack_core::demo_seed::seed_demo_workspace;
 use weslack_core::mcp_bridge::{handle_mcp_jsonrpc, mcp_tools_manifest};
@@ -181,12 +181,22 @@ fn main() {
                 });
                 eprintln!("[weslack-daemon] resident loop started for {}", db.display());
                 let stdin = io::stdin();
+                let mut quit_requested = false;
                 for line in stdin.lock().lines() {
                     if let Ok(cmd) = line {
-                        if cmd.trim() == "quit" || cmd.trim() == "stop" {
+                        let trimmed = cmd.trim();
+                        if trimmed == "quit" || trimmed == "stop" {
+                            quit_requested = true;
                             break;
                         }
                     } else {
+                        break;
+                    }
+                }
+                if !quit_requested {
+                    // launchd / detached mode sends immediate EOF on /dev/null stdin;
+                    // stay resident until terminated by signal.
+                    loop {
                         std::thread::sleep(std::time::Duration::from_secs(60));
                     }
                 }
@@ -228,6 +238,37 @@ fn main() {
             Ok(removed) => println!("{}", json!({ "removed": removed })),
             Err(e) => {
                 eprintln!("Uninstall autostart failed: {}", e);
+                std::process::exit(1);
+            }
+        },
+        "install-ui-autostart" => {
+            let db = PathBuf::from(
+                flag_val(&args, "--db").unwrap_or_else(|| ".weslack-data/weslack.db".into()),
+            );
+            let node = PathBuf::from(
+                flag_val(&args, "--node").unwrap_or_else(|| "/Users/clarkfan/.local/bin/node".into()),
+            );
+            let script = PathBuf::from(
+                flag_val(&args, "--script").unwrap_or_else(|| "scripts/preview-server.mjs".into()),
+            );
+            let port: u16 = flag_val(&args, "--port")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4173);
+            match install_macos_ui_launch_agent(&node, &script, &db, port, None) {
+                Ok(p) => println!(
+                    "{}",
+                    json!({ "installed": true, "plist": p, "url": format!("http://127.0.0.1:{}", port) })
+                ),
+                Err(e) => {
+                    eprintln!("Install UI autostart failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "uninstall-ui-autostart" => match uninstall_macos_ui_launch_agent(None) {
+            Ok(removed) => println!("{}", json!({ "removed": removed })),
+            Err(e) => {
+                eprintln!("Uninstall UI autostart failed: {}", e);
                 std::process::exit(1);
             }
         },

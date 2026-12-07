@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { extname, join, normalize, resolve } from "node:path";
+import { dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -52,11 +52,22 @@ const MUTATING_METHODS = new Set([
   "trigger_crm_quote",
   "sync_vault_history",
   "sync_beeper_history",
+  "upsert_contact",
+  "create_channel",
+  "confirm_proposed_channel",
+  "assign_span_channel",
+  "split_message_span",
+  "upsert_channel_anchor",
+  "delete_channel_anchor",
+  "set_session_routing",
+  "undo_channel_op",
+  "rebuild_channels",
 ]);
 
 export function createSidecarPreviewServer({
   dbPath = join(ROOT, ".weslack-data", "weslack.db"),
   enableDaemon = false,
+  externalDaemonWatcher = false,
   daemonIntervalMs = 15000,
 } = {}) {
   const sseClients = new Set();
@@ -198,10 +209,32 @@ export function createSidecarPreviewServer({
     daemonTimer.unref();
   }
 
+  let statusWatchTimer = null;
+  if (externalDaemonWatcher) {
+    const statusPath = join(dirname(dbPath), "daemon.status.json");
+    statusWatchTimer = setInterval(async () => {
+      if (sseClients.size === 0 || !existsSync(statusPath)) return;
+      try {
+        const raw = await readFile(statusPath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (typeof parsed.proactive_rev === "number" && parsed.proactive_rev !== lastBroadcastRev) {
+          broadcastDelta(parsed.proactive_rev);
+        }
+      } catch (err) {
+        console.error("[preview-server] external daemon status watch error:", err instanceof Error ? err.message : err);
+      }
+    }, 3000);
+    statusWatchTimer.unref();
+  }
+
   server.on("close", () => {
     if (daemonTimer) {
       clearInterval(daemonTimer);
       daemonTimer = null;
+    }
+    if (statusWatchTimer) {
+      clearInterval(statusWatchTimer);
+      statusWatchTimer = null;
     }
     for (const client of sseClients) {
       try {
@@ -219,7 +252,12 @@ export function createSidecarPreviewServer({
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.env.PORT || 4173);
   const dbPath = process.env.WESLACK_DB_PATH || join(ROOT, ".weslack-data", "weslack.db");
-  const server = createSidecarPreviewServer({ dbPath, enableDaemon: true });
+  const externalDaemon = process.env.WESLACK_EXTERNAL_DAEMON === "1";
+  const server = createSidecarPreviewServer({
+    dbPath,
+    enableDaemon: !externalDaemon,
+    externalDaemonWatcher: externalDaemon,
+  });
   server.listen(port, "127.0.0.1", () => {
     console.log(`WeSlack sidecar preview listening at http://127.0.0.1:${port}`);
   });

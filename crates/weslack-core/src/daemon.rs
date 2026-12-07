@@ -25,6 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const LAUNCH_AGENT_LABEL: &str = "io.weslack.daemon";
+const UI_LAUNCH_AGENT_LABEL: &str = "io.weslack.ui";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonTickReport {
@@ -446,19 +447,31 @@ where
     }
 }
 
-fn resolve_launch_agent_plist_path(override_dir: Option<&Path>) -> Result<PathBuf> {
+fn resolve_plist_path_for(label: &str, override_dir: Option<&Path>) -> Result<PathBuf> {
     if let Some(dir) = override_dir {
-        return Ok(dir.join(format!("{}.plist", LAUNCH_AGENT_LABEL)));
+        return Ok(dir.join(format!("{}.plist", label)));
     }
     let home = std::env::var("HOME")
         .map_err(|_| WeSlackError::StorageIo("无法解析用户 HOME 目录".into()))?;
     Ok(PathBuf::from(home)
         .join("Library/LaunchAgents")
-        .join(format!("{}.plist", LAUNCH_AGENT_LABEL)))
+        .join(format!("{}.plist", label)))
+}
+
+fn resolve_abs_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub fn is_launch_agent_installed(override_dir: Option<&Path>) -> bool {
-    resolve_launch_agent_plist_path(override_dir)
+    resolve_plist_path_for(LAUNCH_AGENT_LABEL, override_dir)
         .map(|p| p.exists())
         .unwrap_or(false)
 }
@@ -468,10 +481,26 @@ pub fn install_macos_launch_agent(
     db_path: &Path,
     override_dir: Option<&Path>,
 ) -> Result<PathBuf> {
-    let plist_path = resolve_launch_agent_plist_path(override_dir)?;
+    let plist_path = resolve_plist_path_for(LAUNCH_AGENT_LABEL, override_dir)?;
     if let Some(parent) = plist_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let abs_bin = resolve_abs_path(cli_bin_path);
+    let abs_db = resolve_abs_path(db_path);
+    let log_dir = abs_db
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let _ = std::fs::create_dir_all(&log_dir);
+    let work_dir = log_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| log_dir.clone());
+    let home_str = std::env::var("HOME").unwrap_or_else(|_| "/Users/clarkfan".to_string());
+    let env_path = format!(
+        "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        home_str
+    );
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -486,23 +515,132 @@ pub fn install_macos_launch_agent(
     <string>--db</string>
     <string>{db}</string>
   </array>
+  <key>WorkingDirectory</key>
+  <string>{work_dir}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>{home}</string>
+    <key>PATH</key>
+    <string>{env_path}</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>StandardOutPath</key>
+  <string>{out_log}</string>
+  <key>StandardErrorPath</key>
+  <string>{err_log}</string>
 </dict>
 </plist>
 "#,
         label = LAUNCH_AGENT_LABEL,
-        bin = cli_bin_path.display(),
-        db = db_path.display()
+        bin = abs_bin.display(),
+        db = abs_db.display(),
+        work_dir = work_dir.display(),
+        home = home_str,
+        env_path = env_path,
+        out_log = log_dir.join("daemon.out.log").display(),
+        err_log = log_dir.join("daemon.err.log").display(),
     );
     write_secure_file(&plist_path, plist.as_bytes())?;
     Ok(plist_path)
 }
 
 pub fn uninstall_macos_launch_agent(override_dir: Option<&Path>) -> Result<bool> {
-    let plist_path = resolve_launch_agent_plist_path(override_dir)?;
+    let plist_path = resolve_plist_path_for(LAUNCH_AGENT_LABEL, override_dir)?;
+    if plist_path.exists() {
+        std::fs::remove_file(&plist_path)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn install_macos_ui_launch_agent(
+    node_bin_path: &Path,
+    script_path: &Path,
+    db_path: &Path,
+    port: u16,
+    override_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let plist_path = resolve_plist_path_for(UI_LAUNCH_AGENT_LABEL, override_dir)?;
+    if let Some(parent) = plist_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let abs_node = resolve_abs_path(node_bin_path);
+    let abs_script = resolve_abs_path(script_path);
+    let abs_db = resolve_abs_path(db_path);
+    let log_dir = abs_db
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let _ = std::fs::create_dir_all(&log_dir);
+    let repo_root = abs_script
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| log_dir.clone());
+    let home_str = std::env::var("HOME").unwrap_or_else(|_| "/Users/clarkfan".to_string());
+    let env_path = format!(
+        "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        home_str
+    );
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{node}</string>
+    <string>{script}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>{work_dir}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>{home}</string>
+    <key>PATH</key>
+    <string>{env_path}</string>
+    <key>PORT</key>
+    <string>{port}</string>
+    <key>WESLACK_DB_PATH</key>
+    <string>{db}</string>
+    <key>WESLACK_EXTERNAL_DAEMON</key>
+    <string>1</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{out_log}</string>
+  <key>StandardErrorPath</key>
+  <string>{err_log}</string>
+</dict>
+</plist>
+"#,
+        label = UI_LAUNCH_AGENT_LABEL,
+        node = abs_node.display(),
+        script = abs_script.display(),
+        work_dir = repo_root.display(),
+        home = home_str,
+        env_path = env_path,
+        port = port,
+        db = abs_db.display(),
+        out_log = log_dir.join("ui.out.log").display(),
+        err_log = log_dir.join("ui.err.log").display(),
+    );
+    write_secure_file(&plist_path, plist.as_bytes())?;
+    Ok(plist_path)
+}
+
+pub fn uninstall_macos_ui_launch_agent(override_dir: Option<&Path>) -> Result<bool> {
+    let plist_path = resolve_plist_path_for(UI_LAUNCH_AGENT_LABEL, override_dir)?;
     if plist_path.exists() {
         std::fs::remove_file(&plist_path)?;
         return Ok(true);
