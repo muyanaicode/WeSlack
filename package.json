@@ -1,7 +1,7 @@
 {
   "name": "weslack",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "WeSlack — 桌面微信旁路式只读认知副驾驶（Tauri 2.0 + Rust SQLite Hybrid RAG）",
   "type": "module",
   "scripts": {

@@ -8,6 +8,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -19,6 +20,8 @@ const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const DIST_INDEX = join(ROOT, "dist", "index.html");
 const TAURI_DIR = join(ROOT, "src-tauri");
 const TAURI_BIN = join(TAURI_DIR, "target", "release", "weslack-desktop");
+const OTHER_ARCH_BIN = join(TAURI_DIR, "target", process.arch === "arm64" ? "x86_64-apple-darwin" : "aarch64-apple-darwin", "release", "weslack-desktop");
+const VERSION = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
 const ICON_SRC = join(TAURI_DIR, "icons", "icon.png");
 const BUNDLE_DIR = join(TAURI_DIR, "target", "release", "bundle", "macos");
 const APP_BUNDLE = join(BUNDLE_DIR, "WeSlack.app");
@@ -59,7 +62,15 @@ mkdirSync(macosDir, { recursive: true });
 mkdirSync(resourcesDir, { recursive: true });
 
 const destBin = join(macosDir, "weslack-desktop");
-copyFileSync(TAURI_BIN, destBin);
+let appBinary = TAURI_BIN;
+if (existsSync(OTHER_ARCH_BIN)) {
+  const universalBin = join(TAURI_DIR, "target", "release", "weslack-desktop-universal");
+  execFileSync("/usr/bin/lipo", ["-create", TAURI_BIN, OTHER_ARCH_BIN, "-output", universalBin], {
+    stdio: "inherit",
+  });
+  appBinary = universalBin;
+}
+copyFileSync(appBinary, destBin);
 chmodSync(destBin, 0o755);
 
 // Generate multi-resolution macOS AppIcon.icns via sips + iconutil
@@ -122,9 +133,9 @@ const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>0.1.0</string>
+  <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
