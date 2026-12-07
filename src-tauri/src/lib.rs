@@ -1,13 +1,17 @@
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::{LogicalPosition, LogicalSize, Manager, State, WebviewWindow};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewWindow, WindowEvent};
+use weslack_core::daemon::{run_daemon_tick, spawn_background_daemon, BackgroundDaemonHandle};
 use weslack_core::models::SidecarSnapPlan;
 use weslack_core::rpc::dispatch_rpc;
 use weslack_core::window_tracker::probe_desktop_wechat_snap;
 
 pub struct SidecarAppState {
     pub db_path: Mutex<PathBuf>,
+    pub daemon_handle: Mutex<Option<BackgroundDaemonHandle>>,
 }
 
 #[tauri::command]
@@ -41,6 +45,14 @@ fn sync_sidecar_bounds(window: WebviewWindow, desired_width: Option<i32>) -> Sid
     plan
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
@@ -50,10 +62,98 @@ pub fn run() {
                 .unwrap_or_else(|_| PathBuf::from(".weslack-data"));
             let _ = weslack_core::security::ensure_secure_data_dir(&app_data_dir);
             let db_path = app_data_dir.join("weslack.db");
-            app.manage(SidecarAppState {
-                db_path: Mutex::new(db_path),
+
+            // 启动后台常驻守护线程：文件指纹静默防抖感知 + 15 秒墙钟提醒调度 + 实时推送前端刷新
+            let delta_handle = app.handle().clone();
+            let daemon = spawn_background_daemon(db_path.clone(), move |proactive_rev, pending_total| {
+                let _ = delta_handle.emit(
+                    "weslack://proactive-delta",
+                    json!({ "proactive_rev": proactive_rev, "pending_total": pending_total }),
+                );
+                if let Some(tray) = delta_handle.tray_by_id("weslack-tray") {
+                    let tip = if pending_total > 0 {
+                        format!("WeSlack 常驻守护中 · {} 项待关注", pending_total)
+                    } else {
+                        "WeSlack 常驻守护中 · 暂无待处理提醒".to_string()
+                    };
+                    let _ = tray.set_tooltip(Some(tip));
+                }
             });
+
+            app.manage(SidecarAppState {
+                db_path: Mutex::new(db_path.clone()),
+                daemon_handle: Mutex::new(Some(daemon)),
+            });
+
+            // 构建系统托盘 / macOS 菜单栏常驻图标与快捷菜单
+            let show_item = MenuItemBuilder::with_id("tray_show", "打开 WeSlack 主动简报").build(app)?;
+            let patrol_item = MenuItemBuilder::with_id("tray_patrol", "立即巡检新消息与提醒").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("tray_quit", "彻底退出 WeSlack").build(app)?;
+            let tray_menu = MenuBuilder::new(app)
+                .items(&[&show_item, &patrol_item, &quit_item])
+                .build()?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("weslack-tray")
+                .tooltip("WeSlack 常驻守护中")
+                .menu(&tray_menu)
+                .on_menu_event(move |app_handle, event| match event.id().as_ref() {
+                    "tray_show" => show_main_window(app_handle),
+                    "tray_patrol" => {
+                        let now_ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let target_db = app_handle
+                            .try_state::<SidecarAppState>()
+                            .and_then(|s| s.db_path.lock().ok().map(|g| g.clone()))
+                            .unwrap_or_else(|| PathBuf::from(".weslack-data/weslack.db"));
+                        if let Ok(report) = run_daemon_tick(&target_db, now_ts, true, true) {
+                            let _ = app_handle.emit(
+                                "weslack://proactive-delta",
+                                json!({
+                                    "proactive_rev": report.proactive_rev,
+                                    "pending_total": report.pending_total_count
+                                }),
+                            );
+                        }
+                        show_main_window(app_handle);
+                    }
+                    "tray_quit" => {
+                        if let Some(state) = app_handle.try_state::<SidecarAppState>() {
+                            if let Ok(mut guard) = state.daemon_handle.lock() {
+                                if let Some(mut handle) = guard.take() {
+                                    handle.stop();
+                                }
+                            }
+                        }
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _ = tray_builder.build(app)?;
+
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // 关窗隐藏至菜单栏/系统托盘，保持后台常驻守护与定时提醒不断线
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
         })
         .invoke_handler(tauri::generate_handler![weslack_rpc, sync_sidecar_bounds])
         .run(tauri::generate_context!())

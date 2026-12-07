@@ -48,6 +48,95 @@ impl Default for DegradationKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CircleTier {
+    FamilyInner,
+    CustomerDelivery,
+    ProspectFollowup,
+    NetworkNurture,
+    CommunityRadar,
+}
+
+impl Default for CircleTier {
+    fn default() -> Self {
+        Self::CustomerDelivery
+    }
+}
+
+impl CircleTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FamilyInner => "family_inner",
+            Self::CustomerDelivery => "customer_delivery",
+            Self::ProspectFollowup => "prospect_followup",
+            Self::NetworkNurture => "network_nurture",
+            Self::CommunityRadar => "community_radar",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "family_inner" | "family" => Self::FamilyInner,
+            "customer_delivery" | "customer" | "delivery" => Self::CustomerDelivery,
+            "prospect_followup" | "prospect" | "followup" => Self::ProspectFollowup,
+            "network_nurture" | "network" | "friend" => Self::NetworkNurture,
+            "community_radar" | "community" | "radar" => Self::CommunityRadar,
+            _ => Self::CustomerDelivery,
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::FamilyInner => "家人与至亲",
+            Self::CustomerDelivery => "接单与客户服务",
+            Self::ProspectFollowup => "商机跟进",
+            Self::NetworkNurture => "好友人脉维护",
+            Self::CommunityRadar => "社群机会雷达",
+        }
+    }
+
+    pub fn allows_external_business_sync(&self) -> bool {
+        !matches!(self, Self::FamilyInner)
+    }
+
+    pub fn infer_from_session(title: &str, is_group: bool, participant_count: usize) -> Self {
+        let lower = title.to_lowercase();
+        let family_hints = [
+            "一家人", "家人", "家族", "爸", "妈", "老婆", "老公", "媳妇", "宝贝", "亲友",
+            "相亲相爱", "family", "mom", "dad", "wife", "husband",
+        ];
+        if family_hints.iter().any(|k| lower.contains(k)) {
+            return Self::FamilyInner;
+        }
+        let delivery_hints = [
+            "交付", "项目", "服务", "售后", "跟单", "vip", "订单", "接单", "客户", "对接",
+            "执行", "实施", "支持",
+        ];
+        if delivery_hints.iter().any(|k| lower.contains(k)) {
+            return Self::CustomerDelivery;
+        }
+        let prospect_hints = [
+            "报价", "咨询", "评估", "商务", "洽谈", "方案", "意向", "寻访", "采购", "合作",
+        ];
+        if prospect_hints.iter().any(|k| lower.contains(k)) {
+            return Self::ProspectFollowup;
+        }
+        let community_hints = [
+            "社群", "交流群", "联盟", "协会", "俱乐部", "出海群", "创业群", "资源群", "大会",
+            "行业群", "同城", "羽毛球", "约球", "community",
+        ];
+        if is_group && (participant_count >= 15 || community_hints.iter().any(|k| lower.contains(k)))
+        {
+            return Self::CommunityRadar;
+        }
+        if !is_group {
+            return Self::NetworkNurture;
+        }
+        Self::CustomerDelivery
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatSession {
     pub session_id: String,
@@ -59,6 +148,10 @@ pub struct ChatSession {
     pub last_message_preview: String,
     pub last_active_ts: i64,
     pub message_count: usize,
+    #[serde(default)]
+    pub circle: CircleTier,
+    #[serde(default)]
+    pub proactive_muted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,4 +500,289 @@ pub struct AnalysisEntry {
     pub warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crm_quote: Option<CrmQuoteSummary>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialKind {
+    File,
+    Link,
+    Snippet,
+}
+
+impl Default for MaterialKind {
+    fn default() -> Self {
+        Self::Snippet
+    }
+}
+
+impl MaterialKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Link => "link",
+            Self::Snippet => "snippet",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "file" => Self::File,
+            "link" | "url" => Self::Link,
+            _ => Self::Snippet,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaterialAsset {
+    pub asset_id: String,
+    pub title: String,
+    pub kind: MaterialKind,
+    pub file_path: String,
+    pub content_or_url: String,
+    pub tags: String,
+    pub use_count: usize,
+    pub last_used_ts: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatchSubscription {
+    pub sub_id: String,
+    pub name: String,
+    pub intent_query: String,
+    pub exclude_keywords: String,
+    pub scope_circles: Vec<CircleTier>,
+    pub notify_level: String,
+    pub enabled: bool,
+    pub hit_count: usize,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProactiveKind {
+    FamilyCare,
+    OrderOrService,
+    OpportunityRadar,
+    FollowupNudge,
+    FriendNurture,
+    ScheduledReminder,
+    FactConflict,
+    DailyBrief,
+}
+
+impl ProactiveKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FamilyCare => "family_care",
+            Self::OrderOrService => "order_or_service",
+            Self::OpportunityRadar => "opportunity_radar",
+            Self::FollowupNudge => "followup_nudge",
+            Self::FriendNurture => "friend_nurture",
+            Self::ScheduledReminder => "scheduled_reminder",
+            Self::FactConflict => "fact_conflict",
+            Self::DailyBrief => "daily_brief",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "family_care" => Self::FamilyCare,
+            "order_or_service" => Self::OrderOrService,
+            "opportunity_radar" => Self::OpportunityRadar,
+            "followup_nudge" => Self::FollowupNudge,
+            "friend_nurture" => Self::FriendNurture,
+            "scheduled_reminder" => Self::ScheduledReminder,
+            "fact_conflict" => Self::FactConflict,
+            "daily_brief" => Self::DailyBrief,
+            _ => Self::OrderOrService,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProactivePriority {
+    P0Urgent,
+    P1Important,
+    P2Digest,
+}
+
+impl ProactivePriority {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::P0Urgent => "p0_urgent",
+            Self::P1Important => "p1_important",
+            Self::P2Digest => "p2_digest",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "p0_urgent" | "p0" => Self::P0Urgent,
+            "p2_digest" | "p2" => Self::P2Digest,
+            _ => Self::P1Important,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProactiveStatus {
+    Pending,
+    Notified,
+    Snoozed,
+    Done,
+    AutoResolved,
+    Dismissed,
+}
+
+impl ProactiveStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Notified => "notified",
+            Self::Snoozed => "snoozed",
+            Self::Done => "done",
+            Self::AutoResolved => "auto_resolved",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "pending" => Self::Pending,
+            "notified" => Self::Notified,
+            "snoozed" => Self::Snoozed,
+            "done" => Self::Done,
+            "auto_resolved" => Self::AutoResolved,
+            "dismissed" => Self::Dismissed,
+            _ => Self::Pending,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        matches!(self, Self::Pending | Self::Notified | Self::Snoozed)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProactiveItem {
+    pub item_id: String,
+    pub dedup_key: String,
+    pub kind: ProactiveKind,
+    pub circle: CircleTier,
+    pub priority: ProactivePriority,
+    pub status: ProactiveStatus,
+    pub session_id: String,
+    pub session_title: String,
+    pub title: String,
+    pub summary: String,
+    pub evidence_excerpt: String,
+    pub suggested_reply: String,
+    #[serde(default)]
+    pub matched_materials: Vec<MaterialAsset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified_at_ts: Option<i64>,
+    pub created_at_ts: i64,
+    pub updated_at_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProactiveSettings {
+    #[serde(default = "default_true")]
+    pub daemon_enabled: bool,
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
+    #[serde(default)]
+    pub autostart_enabled: bool,
+    #[serde(default = "default_quiet_start")]
+    pub quiet_hours_start: String,
+    #[serde(default = "default_quiet_end")]
+    pub quiet_hours_end: String,
+    #[serde(default = "default_true")]
+    pub family_bypass_quiet_hours: bool,
+    #[serde(default = "default_customer_sla")]
+    pub customer_sla_minutes: u32,
+    #[serde(default = "default_prospect_hours")]
+    pub prospect_followup_hours: u32,
+    #[serde(default = "default_friend_days")]
+    pub friend_nurture_days: u32,
+    #[serde(default = "default_cooldown_min")]
+    pub session_cooldown_minutes: u32,
+    #[serde(default = "default_morning_brief")]
+    pub morning_brief_time: String,
+    #[serde(default = "default_evening_brief")]
+    pub evening_brief_time: String,
+    #[serde(default)]
+    pub mobile_alert_webhook_url: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_quiet_start() -> String {
+    "22:30".to_string()
+}
+fn default_quiet_end() -> String {
+    "08:30".to_string()
+}
+fn default_customer_sla() -> u32 {
+    30
+}
+fn default_prospect_hours() -> u32 {
+    48
+}
+fn default_friend_days() -> u32 {
+    30
+}
+fn default_cooldown_min() -> u32 {
+    30
+}
+fn default_morning_brief() -> String {
+    "08:45".to_string()
+}
+fn default_evening_brief() -> String {
+    "18:30".to_string()
+}
+
+impl Default for ProactiveSettings {
+    fn default() -> Self {
+        Self {
+            daemon_enabled: true,
+            desktop_notifications: true,
+            autostart_enabled: false,
+            quiet_hours_start: default_quiet_start(),
+            quiet_hours_end: default_quiet_end(),
+            family_bypass_quiet_hours: true,
+            customer_sla_minutes: default_customer_sla(),
+            prospect_followup_hours: default_prospect_hours(),
+            friend_nurture_days: default_friend_days(),
+            session_cooldown_minutes: default_cooldown_min(),
+            morning_brief_time: default_morning_brief(),
+            evening_brief_time: default_evening_brief(),
+            mobile_alert_webhook_url: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonRuntimeStatus {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub last_tick_ts: i64,
+    pub last_cdc_ts: i64,
+    pub proactive_rev: u64,
+    pub pending_p0_count: usize,
+    pub pending_total_count: usize,
+    pub autostart_installed: bool,
+    pub mode_label: String,
 }

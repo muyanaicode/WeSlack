@@ -5,15 +5,26 @@ use crate::connectors::{
     build_cluster_webhook_payload, build_crm_quote_event_payload, build_feishu_todo_payload,
     build_notion_todo_payload, deliver_crm_quote_event, deliver_webhook_json,
 };
+use crate::daemon::{
+    install_macos_launch_agent, read_daemon_status, run_daemon_tick, uninstall_macos_launch_agent,
+};
 use crate::deep_analysis::analyze_pasted_text;
 use crate::degrade::VisualOcrDeduplicator;
 use crate::demo_seed::seed_demo_workspace;
 use crate::error::{Result, WeSlackError};
-use crate::models::{ActionTodo, AnalysisEntry, AppSettings, CrmQuoteSummary, RawChatMessage, TodoCategory};
+use crate::models::{
+    ActionTodo, AnalysisEntry, AppSettings, CircleTier, CrmQuoteSummary, MaterialAsset,
+    MaterialKind, ProactiveSettings, ProactiveStatus, RawChatMessage, TodoCategory,
+    WatchSubscription,
+};
+use crate::proactive::{
+    create_manual_reminder, evaluate_session_proactive_events, stage_material_for_send,
+};
 use crate::provider_config::{
     load_provider_config, resolve_crm_auth_credential, to_public_settings, update_provider_config,
 };
 use crate::storage::HybridStore;
+use crate::temporal::compute_snooze_until;
 use crate::vault_adapter::WechatVaultAdapter;
 use crate::window_tracker::probe_desktop_wechat_snap;
 use serde_json::{json, Value};
@@ -71,6 +82,12 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let provider_settings = to_public_settings(&provider_cfg);
             let mut entries = store.list_analysis_entries("", 50)?;
             hydrate_entry_quotes(&store, &mut entries);
+            let proactive_items = store.list_proactive_items(None, false, 60)?;
+            let subscriptions = store.list_subscriptions()?;
+            let materials = store.list_materials("", 60)?;
+            let proactive_settings = store.load_proactive_settings()?;
+            let daemon_status = read_daemon_status(db_path, &store);
+            let proactive_rev = store.current_proactive_rev()?;
             Ok(json!({
                 "sessions": sessions,
                 "active_session_id": active_sid,
@@ -80,6 +97,12 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "settings": settings,
                 "provider_settings": provider_settings,
                 "entries": entries,
+                "proactive_items": proactive_items,
+                "subscriptions": subscriptions,
+                "materials": materials,
+                "proactive_settings": proactive_settings,
+                "daemon_status": daemon_status,
+                "proactive_rev": proactive_rev,
                 "snap": snap,
                 "vault_status": vault_status,
                 "total_indexed": store.total_whitelisted_messages()?
@@ -161,6 +184,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let target = req_str(params, "target")?;
             let dry_run = params.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
             let todo = store.get_todo(&todo_id)?;
+            store.ensure_session_allows_external_sync(&todo.session_id)?;
             let settings = store.load_settings()?;
 
             let (url, payload, label) = match target.as_str() {
@@ -202,6 +226,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
         }
         "push_cluster_external" => {
             let sid = req_str(params, "session_id")?;
+            store.ensure_session_allows_external_sync(&sid)?;
             let cluster_id = req_str(params, "cluster_id")?;
             let target = req_str(params, "target")?;
             let dry_run = params.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -461,6 +486,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let kind = req_str(params, "kind")?;
             let id = req_str(params, "id")?;
             let session_id = req_str(params, "session_id")?;
+            store.ensure_session_allows_external_sync(&session_id)?;
             let revision = params.get("revision").and_then(|v| v.as_u64()).unwrap_or_else(cloud_events::now_revision);
             let token = std::env::var("WESLACK_EDGE_TOKEN").unwrap_or_default();
             let url = std::env::var("WESLACK_INSIGHT_URL").unwrap_or_default();
@@ -650,6 +676,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let entry = store.get_analysis_entry(id)?;
+            store.ensure_chat_title_allows_external_sync(&entry.chat)?;
             let settings = store.load_settings()?;
             let provider_cfg = load_provider_config(Some(&settings));
             let crm_cfg = &provider_cfg.crm_connector;
@@ -704,6 +731,307 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             Ok(json!({
                 "receipt": receipt,
                 "entries": entries
+            }))
+        }
+        "set_session_circle" => {
+            let sid = req_str(params, "session_id")?;
+            let circle_raw = req_str(params, "circle")?;
+            let circle = CircleTier::from_str_lossy(&circle_raw);
+            let proactive_muted = params.get("proactive_muted").and_then(|v| v.as_bool());
+            let updated = store.set_session_circle(&sid, circle, proactive_muted)?;
+            if updated.whitelisted && !updated.blacklisted {
+                let now_ts = chrono::Utc::now().timestamp();
+                let _ = evaluate_session_proactive_events(&store, &updated, now_ts, true)?;
+            }
+            Ok(json!({
+                "session": updated,
+                "sessions": store.list_sessions()?,
+                "proactive_items": store.list_proactive_items(None, false, 60)?,
+                "daemon_status": read_daemon_status(db_path, &store),
+                "proactive_rev": store.current_proactive_rev()?
+            }))
+        }
+        "list_proactive_feed" => {
+            let circle = params
+                .get("circle")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty() && *s != "all")
+                .map(CircleTier::from_str_lossy);
+            let include_resolved = params
+                .get("include_resolved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
+            Ok(json!({
+                "items": store.list_proactive_items(circle, include_resolved, limit)?,
+                "daemon_status": read_daemon_status(db_path, &store),
+                "proactive_rev": store.current_proactive_rev()?
+            }))
+        }
+        "act_proactive_item" => {
+            let item_id = req_str(params, "item_id")?;
+            let action = req_str(params, "action")?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let updated = match action.as_str() {
+                "done" => store.update_proactive_item_status(&item_id, ProactiveStatus::Done, None)?,
+                "dismiss" => {
+                    store.update_proactive_item_status(&item_id, ProactiveStatus::Dismissed, None)?
+                }
+                "snooze" => {
+                    let preset = params
+                        .get("snooze_preset")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("30m");
+                    let until = compute_snooze_until(now_ts, preset);
+                    store.update_proactive_item_status(
+                        &item_id,
+                        ProactiveStatus::Snoozed,
+                        Some(until),
+                    )?
+                }
+                other => {
+                    return Err(WeSlackError::InvalidInput(format!(
+                        "不支持的主动简报操作: {}",
+                        other
+                    )))
+                }
+            };
+            Ok(json!({
+                "item": updated,
+                "items": store.list_proactive_items(None, false, 60)?,
+                "daemon_status": read_daemon_status(db_path, &store),
+                "proactive_rev": store.current_proactive_rev()?
+            }))
+        }
+        "create_manual_reminder" => {
+            let title = req_str(params, "title")?;
+            let session_id = params.get("session_id").and_then(|v| v.as_str());
+            let when_text = params.get("when_text").and_then(|v| v.as_str());
+            let remind_at_ts = params.get("remind_at_ts").and_then(|v| v.as_i64());
+            let now_ts = chrono::Utc::now().timestamp();
+            let item = create_manual_reminder(
+                &store,
+                &title,
+                session_id,
+                when_text,
+                remind_at_ts,
+                now_ts,
+            )?;
+            Ok(json!({
+                "item": item,
+                "items": store.list_proactive_items(None, false, 60)?,
+                "daemon_status": read_daemon_status(db_path, &store),
+                "proactive_rev": store.current_proactive_rev()?
+            }))
+        }
+        "run_proactive_tick" => {
+            let refresh_sources = params
+                .get("refresh_sources")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let send_os_notification = params
+                .get("send_os_notification")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let now_ts = params
+                .get("now_ts")
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| chrono::Utc::now().timestamp());
+            drop(store);
+            let report = run_daemon_tick(db_path, now_ts, refresh_sources, send_os_notification)?;
+            let refreshed_store = HybridStore::open(db_path)?;
+            Ok(json!({
+                "report": report,
+                "items": refreshed_store.list_proactive_items(None, false, 60)?,
+                "daemon_status": read_daemon_status(db_path, &refreshed_store),
+                "proactive_rev": refreshed_store.current_proactive_rev()?
+            }))
+        }
+        "save_proactive_settings" => {
+            let raw_cfg = params.get("proactive_settings").unwrap_or(params);
+            let next: ProactiveSettings = serde_json::from_value(raw_cfg.clone())
+                .map_err(|e| WeSlackError::InvalidInput(format!("守护配置格式无效: {}", e)))?;
+            store.save_proactive_settings(&next)?;
+            let skip_la = std::env::var("WESLACK_SKIP_LAUNCHAGENT")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !skip_la {
+                if next.autostart_enabled {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = install_macos_launch_agent(&exe, db_path, None);
+                    }
+                } else {
+                    let _ = uninstall_macos_launch_agent(None);
+                }
+            }
+            Ok(json!({
+                "proactive_settings": next,
+                "daemon_status": read_daemon_status(db_path, &store),
+                "proactive_rev": store.current_proactive_rev()?
+            }))
+        }
+        "upsert_subscription" => {
+            let now_ts = chrono::Utc::now().timestamp();
+            let name = req_str(params, "name")?;
+            let intent_query = req_str(params, "intent_query")?;
+            let sub_id = params
+                .get("sub_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("sub-{}", now_ts));
+            let exclude_keywords = params
+                .get("exclude_keywords")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let notify_level = params
+                .get("notify_level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("p1_important")
+                .to_string();
+            let enabled = params
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let scope_circles: Vec<CircleTier> = params
+                .get("scope_circles")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.as_str().map(CircleTier::from_str_lossy))
+                        .collect()
+                })
+                .filter(|v: &Vec<CircleTier>| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec![
+                        CircleTier::CommunityRadar,
+                        CircleTier::ProspectFollowup,
+                        CircleTier::CustomerDelivery,
+                        CircleTier::NetworkNurture,
+                    ]
+                });
+            let sub = WatchSubscription {
+                sub_id,
+                name,
+                intent_query,
+                exclude_keywords,
+                scope_circles,
+                notify_level,
+                enabled,
+                hit_count: 0,
+                created_at: now_ts,
+            };
+            let saved = store.upsert_subscription(&sub)?;
+            // 立即回扫已授权白名单会话，使新订阅即时发现已有机会
+            let sessions = store.list_sessions()?;
+            for sess in sessions.iter().filter(|s| s.whitelisted && !s.blacklisted) {
+                let _ = evaluate_session_proactive_events(&store, sess, now_ts, true)?;
+            }
+            Ok(json!({
+                "subscription": saved,
+                "subscriptions": store.list_subscriptions()?,
+                "items": store.list_proactive_items(None, false, 60)?,
+                "proactive_rev": store.current_proactive_rev()?
+            }))
+        }
+        "delete_subscription" => {
+            let sub_id = req_str(params, "sub_id")?;
+            let deleted = store.delete_subscription(&sub_id)?;
+            Ok(json!({
+                "deleted": deleted,
+                "subscriptions": store.list_subscriptions()?
+            }))
+        }
+        "list_materials" => {
+            let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
+            Ok(json!({
+                "materials": store.list_materials(query, limit)?
+            }))
+        }
+        "upsert_material" => {
+            let now_ts = chrono::Utc::now().timestamp();
+            let title = req_str(params, "title")?;
+            let kind = params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(MaterialKind::from_str_lossy)
+                .unwrap_or(MaterialKind::Snippet);
+            let file_path = params
+                .get("file_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let content_or_url = params
+                .get("content_or_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let tags = params
+                .get("tags")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let asset_id = params
+                .get("asset_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("mat-{}", now_ts));
+            let asset = MaterialAsset {
+                asset_id,
+                title,
+                kind,
+                file_path,
+                content_or_url,
+                tags,
+                use_count: 0,
+                last_used_ts: 0,
+                updated_at: now_ts,
+            };
+            let saved = store.upsert_material(&asset)?;
+            Ok(json!({
+                "material": saved,
+                "materials": store.list_materials("", 60)?
+            }))
+        }
+        "delete_material" => {
+            let asset_id = req_str(params, "asset_id")?;
+            let deleted = store.delete_material(&asset_id)?;
+            Ok(json!({
+                "deleted": deleted,
+                "materials": store.list_materials("", 60)?
+            }))
+        }
+        "scan_material_dir" => {
+            let dir_str = req_str(params, "dir_path")?;
+            let expanded = if let Some(rest) = dir_str.strip_prefix("~/") {
+                std::env::var("HOME")
+                    .map(|h| std::path::PathBuf::from(h).join(rest))
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&dir_str))
+            } else {
+                std::path::PathBuf::from(&dir_str)
+            };
+            let indexed = store.scan_material_directory(&expanded, 80)?;
+            Ok(json!({
+                "indexed": indexed,
+                "materials": store.list_materials("", 80)?
+            }))
+        }
+        "stage_material_send" => {
+            let asset_id = req_str(params, "asset_id")?;
+            let mode = params
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("copy_text");
+            let staged = stage_material_for_send(&store, &asset_id, mode)?;
+            Ok(json!({
+                "staged": staged,
+                "materials": store.list_materials("", 60)?
             }))
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),

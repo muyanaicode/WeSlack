@@ -9,6 +9,13 @@
 3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
 
+## 2026-12-07 · 常驻守护、事件驱动主动简报、关注订阅雷达、随手资料库与五档关系圈（checkpoint，本地全绿）
+
+- 同步引擎判定（`sync-engine.md` §1）：已判定采用单用户本地权威 **LWW + 单调递增 `proactive_rev` 实时 Delta 广播**（SQLite WAL 为唯一权威源，Tauri `weslack://proactive-delta` 与本地预览 `/api/events` SSE 驱动界面自动刷新，无需重型多端 CRDT）。
+- 产出：新增 `temporal.rs`（中英文相对/绝对时间解析与免打扰计算）、`proactive.rs`（五档关系圈 `CircleTier` 自动推断与 `family_inner` 本机隐私硬锁、关注订阅与合作机会雷达、随手资料语义自动匹配与 macOS `POSIX file` 剪贴板装填、双向未回防漏单 SLA 与我方回复自动消警 `auto_resolved`、抗合盖休眠突发折叠与晨晚报）、`daemon.rs`（`std::fs::metadata` 4 秒静默防抖 CDC、15 秒墙钟调度、原生系统通知、离席 Webhook 与 LaunchAgent 自启）；接入 `weslack-cli daemon/daemon-status`、Tauri v2 系统托盘与关窗隐藏常驻、`scripts/preview-server.mjs` SSE 增量推送与 `src/App.tsx` 6 栏主动简报/随手资料界面；`tests/invariants.rs` 新增 3 项可执行不变量测试。
+- 验证：`cargo test --workspace --offline`（19/19，含 7 项不变量测试）、`cargo build -p weslack-cli --offline` & `cargo check --manifest-path src-tauri/Cargo.toml --offline` 0 警告、`lint-invariants.mjs` 0 违规（`--selftest` 13/13）、`node --test tests/frontend-rpc.test.mjs` PASS、`npm run build` PASS、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings、`weslack-cli daemon --once` PASS、`ego-browser` 1440/1280/768/375 四视口 `pageOverflow = false`、`consoleErrors = 0`。
+- 下一步：在真实微信白名单会话上运行 `weslack-cli daemon` 或打包 Tauri 桌面版开启开机自启，持续用日常真实群聊反馈调优订阅阈值与圈层话术。
+
 ## 2026-12-07 · 前端客户可见文案纯度加固与不变量门禁第 13 条（checkpoint，本地全绿）
 
 - 产出：清理 `src/App.tsx` 中模型与 CRM 连接器卡片的工程/内部表述（移除 `Console CRM`、`0600 权限`、`~/.weslack/config.json`、`Bearer，0600 本机落盘`），改为清晰的本机安全存储说明；扩展 `scripts/lint-invariants.mjs` 新增 `[NO_INTERNAL_LEAK]` 客户可见文案纯度拦截（涵盖内部黑话、库表名与系统权限术语）及 `--selftest` 第 13 项突变验证。

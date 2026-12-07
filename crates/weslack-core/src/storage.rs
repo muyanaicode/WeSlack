@@ -2,9 +2,10 @@ use crate::deep_analysis::DraftAnalysisEntry;
 use crate::degrade::normalize_raw_message;
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    ActionTodo, AnalysisEntry, AppSettings, ChatSession, ContactEntry, DeepBreakdown,
-    DegradationKind, HybridSearchHit, HybridSearchResponse, NormalizedMessage, RawChatMessage,
-    ThreadClusterCard, TodoCategory,
+    ActionTodo, AnalysisEntry, AppSettings, ChatSession, CircleTier, ContactEntry, DeepBreakdown,
+    DegradationKind, HybridSearchHit, HybridSearchResponse, MaterialAsset, MaterialKind,
+    NormalizedMessage, ProactiveItem, ProactiveKind, ProactivePriority, ProactiveSettings,
+    ProactiveStatus, RawChatMessage, ThreadClusterCard, TodoCategory, WatchSubscription,
 };
 use crate::security::{ensure_secure_data_dir, write_secure_file};
 use jieba_rs::Jieba;
@@ -258,8 +259,70 @@ impl HybridStore {
                 deep_json TEXT NOT NULL DEFAULT '{}',
                 engine_source TEXT NOT NULL DEFAULT 'local-rule-v2',
                 warning TEXT
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS ingestion_cursors (
+                session_id TEXT PRIMARY KEY,
+                source_channel TEXT NOT NULL DEFAULT 'wechat_vault',
+                last_msg_ts INTEGER NOT NULL DEFAULT 0,
+                last_msg_id TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS watch_subscriptions (
+                sub_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                intent_query TEXT NOT NULL,
+                exclude_keywords TEXT NOT NULL DEFAULT '',
+                scope_circles_json TEXT NOT NULL DEFAULT '[\"community_radar\",\"network_nurture\",\"prospect_followup\"]',
+                notify_level TEXT NOT NULL DEFAULT 'p1_important',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS material_assets (
+                asset_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'snippet',
+                file_path TEXT NOT NULL DEFAULT '',
+                content_or_url TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '',
+                embedding_blob BLOB NOT NULL,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                last_used_ts INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS proactive_items (
+                item_id TEXT PRIMARY KEY,
+                dedup_key TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL,
+                circle TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                session_id TEXT NOT NULL,
+                session_title TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                evidence_excerpt TEXT NOT NULL DEFAULT '',
+                suggested_reply TEXT NOT NULL DEFAULT '',
+                matched_asset_ids_json TEXT NOT NULL DEFAULT '[]',
+                subscription_id TEXT,
+                due_at_ts INTEGER,
+                remind_at_ts INTEGER,
+                notified_at_ts INTEGER,
+                created_at_ts INTEGER NOT NULL,
+                updated_at_ts INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_proactive_status_remind
+                ON proactive_items(status, remind_at_ts);
+            CREATE INDEX IF NOT EXISTS idx_proactive_session
+                ON proactive_items(session_id, status);",
         )?;
+
+        self.ensure_session_columns()?;
 
         let existing_dim: Option<String> = self
             .conn
@@ -376,6 +439,30 @@ impl HybridStore {
         Ok(rows.len())
     }
 
+    fn ensure_session_columns(&self) -> Result<()> {
+        let mut cols = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(sessions)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                cols.insert(name);
+            }
+        }
+        if !cols.contains("circle") {
+            self.conn.execute(
+                "ALTER TABLE sessions ADD COLUMN circle TEXT NOT NULL DEFAULT 'customer_delivery'",
+                [],
+            )?;
+        }
+        if !cols.contains("proactive_muted") {
+            self.conn.execute(
+                "ALTER TABLE sessions ADD COLUMN proactive_muted INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn upsert_session(
         &self,
         session_id: &str,
@@ -385,9 +472,10 @@ impl HybridStore {
         whitelisted: bool,
         blacklisted: bool,
     ) -> Result<()> {
+        let inferred = CircleTier::infer_from_session(title, is_group, participant_count);
         self.conn.execute(
-            "INSERT INTO sessions(session_id, title, is_group, participant_count, whitelisted, blacklisted)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO sessions(session_id, title, is_group, participant_count, whitelisted, blacklisted, circle, proactive_muted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
              ON CONFLICT(session_id) DO UPDATE SET
                title = excluded.title,
                is_group = excluded.is_group,
@@ -401,8 +489,86 @@ impl HybridStore {
                 participant_count as i64,
                 i32::from(whitelisted),
                 i32::from(blacklisted),
+                inferred.as_str(),
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn set_session_circle(
+        &self,
+        session_id: &str,
+        circle: CircleTier,
+        proactive_muted: Option<bool>,
+    ) -> Result<ChatSession> {
+        let changed = match proactive_muted {
+            Some(muted) => self.conn.execute(
+                "UPDATE sessions SET circle = ?1, proactive_muted = ?2 WHERE session_id = ?3",
+                params![circle.as_str(), i32::from(muted), session_id],
+            )?,
+            None => self.conn.execute(
+                "UPDATE sessions SET circle = ?1 WHERE session_id = ?2",
+                params![circle.as_str(), session_id],
+            )?,
+        };
+        if changed == 0 {
+            return Err(WeSlackError::InvalidInput(format!("未找到会话 {}", session_id)));
+        }
+        let _ = self.bump_proactive_rev();
+        self.get_session(session_id)?
+            .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到会话 {}", session_id)))
+    }
+
+    pub fn get_session(&self, session_id: &str) -> Result<Option<ChatSession>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT s.session_id, s.title, s.is_group, s.participant_count,
+                        s.whitelisted, s.blacklisted, s.last_message_preview, s.last_active_ts,
+                        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS msg_cnt,
+                        s.circle, s.proactive_muted
+                 FROM sessions s
+                 WHERE s.session_id = ?1",
+                params![session_id],
+                map_session_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// 家人与至亲圈层本机隐私硬闸：物理阻断外发至任何外部业务系统（CRM / 云洞察 / 飞书 / Notion）。
+    pub fn ensure_session_allows_external_sync(&self, session_id: &str) -> Result<()> {
+        if let Some(session) = self.get_session(session_id)? {
+            if !session.circle.allows_external_business_sync() {
+                return Err(WeSlackError::InvalidInput(
+                    "家人与至亲圈层受本机隐私锁保护，禁止同步至外部业务系统".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 当粘贴深析台账标题匹配本机已标记为「家人与至亲」的会话时，同样阻断外部业务同步。
+    pub fn ensure_chat_title_allows_external_sync(&self, chat_title: &str) -> Result<()> {
+        let trimmed = chat_title.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let matched: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT circle FROM sessions WHERE title = ?1 LIMIT 1",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(circle_str) = matched {
+            if !CircleTier::from_str_lossy(&circle_str).allows_external_business_sync() {
+                return Err(WeSlackError::InvalidInput(
+                    "家人与至亲圈层受本机隐私锁保护，禁止同步至外部业务系统".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -550,25 +716,13 @@ impl HybridStore {
         let mut stmt = self.conn.prepare(
             "SELECT s.session_id, s.title, s.is_group, s.participant_count,
                     s.whitelisted, s.blacklisted, s.last_message_preview, s.last_active_ts,
-                    COUNT(m.rowid) AS msg_cnt
+                    COUNT(m.rowid) AS msg_cnt, s.circle, s.proactive_muted
              FROM sessions s
              LEFT JOIN messages m ON m.session_id = s.session_id
              GROUP BY s.session_id
              ORDER BY s.whitelisted DESC, s.last_active_ts DESC, s.session_id ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ChatSession {
-                session_id: r.get(0)?,
-                title: r.get(1)?,
-                is_group: r.get::<_, i32>(2)? != 0,
-                participant_count: r.get::<_, i64>(3)? as usize,
-                whitelisted: r.get::<_, i32>(4)? != 0,
-                blacklisted: r.get::<_, i32>(5)? != 0,
-                last_message_preview: r.get(6)?,
-                last_active_ts: r.get(7)?,
-                message_count: r.get::<_, i64>(8)? as usize,
-            })
-        })?;
+        let rows = stmt.query_map([], map_session_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -1027,6 +1181,689 @@ impl HybridStore {
             .execute("DELETE FROM analysis_entries WHERE id = ?1", params![id])?;
         Ok(changed > 0)
     }
+
+    pub fn current_proactive_rev(&self) -> Result<u64> {
+        Ok(self
+            .engine_get("proactive_rev")?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0))
+    }
+
+    pub fn bump_proactive_rev(&self) -> Result<u64> {
+        let next = self.current_proactive_rev()?.saturating_add(1);
+        self.engine_set("proactive_rev", &next.to_string())?;
+        Ok(next)
+    }
+
+    pub fn load_proactive_settings(&self) -> Result<ProactiveSettings> {
+        match self.engine_get("proactive_settings")? {
+            Some(raw) => serde_json::from_str::<ProactiveSettings>(&raw)
+                .map_err(|e| WeSlackError::StorageIo(format!("主动守护配置解析失败: {}", e))),
+            None => Ok(ProactiveSettings::default()),
+        }
+    }
+
+    pub fn save_proactive_settings(&self, cfg: &ProactiveSettings) -> Result<()> {
+        let json = serde_json::to_string_pretty(cfg)
+            .map_err(|e| WeSlackError::StorageIo(e.to_string()))?;
+        self.engine_set("proactive_settings", &json)?;
+        let _ = self.bump_proactive_rev();
+        Ok(())
+    }
+
+    pub fn get_ingestion_cursor(&self, session_id: &str) -> Result<Option<(i64, String)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT last_msg_ts, last_msg_id FROM ingestion_cursors WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn set_ingestion_cursor(
+        &self,
+        session_id: &str,
+        source_channel: &str,
+        last_msg_ts: i64,
+        last_msg_id: &str,
+    ) -> Result<()> {
+        let now_ts = chrono::Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO ingestion_cursors(session_id, source_channel, last_msg_ts, last_msg_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id) DO UPDATE SET
+               source_channel = excluded.source_channel,
+               last_msg_ts = MAX(ingestion_cursors.last_msg_ts, excluded.last_msg_ts),
+               last_msg_id = excluded.last_msg_id,
+               updated_at = excluded.updated_at",
+            params![session_id, source_channel, last_msg_ts, last_msg_id, now_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session_messages_since(
+        &self,
+        session_id: &str,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<NormalizedMessage>> {
+        self.ensure_session_whitelisted(session_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id, session_id, session_title, sender_id, sender_name,
+                    timestamp, msg_type, display_text, segmented_terms, degradation, source_channel
+             FROM messages
+             WHERE session_id = ?1 AND timestamp > ?2
+             ORDER BY timestamp ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![session_id, since_ts, limit.clamp(1, 500) as i64],
+            map_message_row,
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_subscriptions(&self) -> Result<Vec<WatchSubscription>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sub_id, name, intent_query, exclude_keywords, scope_circles_json,
+                    notify_level, enabled, hit_count, created_at
+             FROM watch_subscriptions
+             ORDER BY enabled DESC, created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let scopes_raw: String = r.get(4)?;
+            let scopes: Vec<CircleTier> = serde_json::from_str(&scopes_raw).unwrap_or_else(|_| {
+                vec![
+                    CircleTier::CommunityRadar,
+                    CircleTier::NetworkNurture,
+                    CircleTier::ProspectFollowup,
+                ]
+            });
+            Ok(WatchSubscription {
+                sub_id: r.get(0)?,
+                name: r.get(1)?,
+                intent_query: r.get(2)?,
+                exclude_keywords: r.get(3)?,
+                scope_circles: scopes,
+                notify_level: r.get(5)?,
+                enabled: r.get::<_, i32>(6)? != 0,
+                hit_count: r.get::<_, i64>(7)? as usize,
+                created_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn upsert_subscription(&self, sub: &WatchSubscription) -> Result<WatchSubscription> {
+        if sub.name.trim().is_empty() || sub.intent_query.trim().is_empty() {
+            return Err(WeSlackError::InvalidInput(
+                "关注订阅名称与意图关键词均不能为空".to_string(),
+            ));
+        }
+        let scopes_json = serde_json::to_string(&sub.scope_circles).unwrap_or_else(|_| {
+            "[\"community_radar\",\"network_nurture\",\"prospect_followup\"]".to_string()
+        });
+        self.conn.execute(
+            "INSERT INTO watch_subscriptions(
+                sub_id, name, intent_query, exclude_keywords, scope_circles_json,
+                notify_level, enabled, hit_count, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(sub_id) DO UPDATE SET
+                name = excluded.name,
+                intent_query = excluded.intent_query,
+                exclude_keywords = excluded.exclude_keywords,
+                scope_circles_json = excluded.scope_circles_json,
+                notify_level = excluded.notify_level,
+                enabled = excluded.enabled",
+            params![
+                sub.sub_id,
+                sub.name.trim(),
+                sub.intent_query.trim(),
+                sub.exclude_keywords.trim(),
+                scopes_json,
+                sub.notify_level,
+                i32::from(sub.enabled),
+                sub.hit_count as i64,
+                sub.created_at,
+            ],
+        )?;
+        let _ = self.bump_proactive_rev();
+        self.list_subscriptions()?
+            .into_iter()
+            .find(|s| s.sub_id == sub.sub_id)
+            .ok_or_else(|| WeSlackError::StorageIo("保存关注订阅失败".into()))
+    }
+
+    pub fn delete_subscription(&self, sub_id: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM watch_subscriptions WHERE sub_id = ?1",
+            params![sub_id],
+        )?;
+        if changed > 0 {
+            let _ = self.bump_proactive_rev();
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn increment_subscription_hit(&self, sub_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE watch_subscriptions SET hit_count = hit_count + 1 WHERE sub_id = ?1",
+            params![sub_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_material(&self, asset: &MaterialAsset) -> Result<MaterialAsset> {
+        if asset.title.trim().is_empty() {
+            return Err(WeSlackError::InvalidInput("资料标题不能为空".to_string()));
+        }
+        let dim = self.locked_embedding_dim().unwrap_or(64);
+        let semantic_text = format!(
+            "{} {} {} {}",
+            asset.title, asset.tags, asset.content_or_url, asset.file_path
+        );
+        let emb = compute_local_embedding(&semantic_text, dim);
+        let now_ts = chrono::Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO material_assets(
+                asset_id, title, kind, file_path, content_or_url, tags,
+                embedding_blob, use_count, last_used_ts, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(asset_id) DO UPDATE SET
+                title = excluded.title,
+                kind = excluded.kind,
+                file_path = excluded.file_path,
+                content_or_url = excluded.content_or_url,
+                tags = excluded.tags,
+                embedding_blob = excluded.embedding_blob,
+                updated_at = excluded.updated_at",
+            params![
+                asset.asset_id,
+                asset.title.trim(),
+                asset.kind.as_str(),
+                asset.file_path.trim(),
+                asset.content_or_url.trim(),
+                asset.tags.trim(),
+                encode_f32_blob(&emb),
+                asset.use_count as i64,
+                asset.last_used_ts,
+                if asset.updated_at > 0 { asset.updated_at } else { now_ts },
+            ],
+        )?;
+        let _ = self.bump_proactive_rev();
+        self.get_material(&asset.asset_id)?
+            .ok_or_else(|| WeSlackError::StorageIo("保存随手资料失败".into()))
+    }
+
+    pub fn get_material(&self, asset_id: &str) -> Result<Option<MaterialAsset>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT asset_id, title, kind, file_path, content_or_url, tags,
+                        use_count, last_used_ts, updated_at
+                 FROM material_assets WHERE asset_id = ?1",
+                params![asset_id],
+                map_material_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn delete_material(&self, asset_id: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM material_assets WHERE asset_id = ?1", params![asset_id])?;
+        if changed > 0 {
+            let _ = self.bump_proactive_rev();
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn record_material_used(&self, asset_id: &str) -> Result<MaterialAsset> {
+        let now_ts = chrono::Utc::now().timestamp();
+        let changed = self.conn.execute(
+            "UPDATE material_assets SET use_count = use_count + 1, last_used_ts = ?1 WHERE asset_id = ?2",
+            params![now_ts, asset_id],
+        )?;
+        if changed == 0 {
+            return Err(WeSlackError::InvalidInput(format!("未找到资料条目 {}", asset_id)));
+        }
+        self.get_material(asset_id)?
+            .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到资料条目 {}", asset_id)))
+    }
+
+    pub fn list_materials(&self, query: &str, limit: usize) -> Result<Vec<MaterialAsset>> {
+        let dim = self.locked_embedding_dim().unwrap_or(64);
+        let trimmed = query.trim();
+        let mut stmt = self.conn.prepare(
+            "SELECT asset_id, title, kind, file_path, content_or_url, tags,
+                    use_count, last_used_ts, updated_at, embedding_blob
+             FROM material_assets
+             ORDER BY use_count DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let asset = map_material_row(r)?;
+            let blob: Vec<u8> = r.get(9)?;
+            Ok((asset, blob))
+        })?;
+        let mut items: Vec<(MaterialAsset, Vec<u8>)> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if trimmed.is_empty() {
+            items.truncate(limit.clamp(1, 200));
+            return Ok(items.into_iter().map(|(a, _)| a).collect());
+        }
+
+        let q_lower = trimmed.to_lowercase();
+        let q_terms: Vec<String> = segment_for_fts(&q_lower)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let q_vec = compute_local_embedding(trimmed, dim);
+
+        let mut scored: Vec<(f32, MaterialAsset)> = items
+            .into_iter()
+            .filter_map(|(asset, blob)| {
+                let hay = format!(
+                    "{} {} {} {}",
+                    asset.title, asset.tags, asset.content_or_url, asset.file_path
+                )
+                .to_lowercase();
+                let mut kw_score = 0.0_f32;
+                if hay.contains(&q_lower) {
+                    kw_score += 2.0;
+                }
+                for term in &q_terms {
+                    if term.chars().count() >= 2 && hay.contains(term.as_str()) {
+                        kw_score += 0.65;
+                    }
+                }
+                let vec_sim = if blob.len() == dim * 4 {
+                    cosine_similarity(&q_vec, &decode_f32_blob(&blob)).max(0.0)
+                } else {
+                    0.0
+                };
+                let total = kw_score + vec_sim;
+                if kw_score > 0.0 || vec_sim >= 0.35 {
+                    Some((total, asset))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.use_count.cmp(&a.1.use_count))
+        });
+        scored.truncate(limit.clamp(1, 200));
+        Ok(scored.into_iter().map(|(_, a)| a).collect())
+    }
+
+    pub fn match_materials_for_context(&self, text: &str, top_k: usize) -> Result<Vec<MaterialAsset>> {
+        let matched = self.list_materials(text, top_k)?;
+        Ok(matched)
+    }
+
+    /// 只读扫描指定本地目录（最多 2 层深度），将常见对外文档/图片登记为可秒找秒发的随手资料索引。
+    pub fn scan_material_directory(&self, dir_path: &Path, max_files: usize) -> Result<usize> {
+        if !dir_path.exists() || !dir_path.is_dir() {
+            return Err(WeSlackError::InvalidInput(format!(
+                "资料目录不存在或不可读: {}",
+                dir_path.display()
+            )));
+        }
+        let allowed_exts = ["pdf", "docx", "pptx", "xlsx", "csv", "png", "jpg", "jpeg", "md", "txt"];
+        let mut stack: Vec<(PathBuf, usize)> = vec![(dir_path.to_path_buf(), 0)];
+        let mut indexed = 0usize;
+        let cap = max_files.clamp(1, 100);
+
+        while let Some((cur, depth)) = stack.pop() {
+            if indexed >= cap {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if indexed >= cap {
+                    break;
+                }
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if path.is_dir() {
+                    if depth < 1 {
+                        stack.push((path, depth + 1));
+                    }
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                if !allowed_exts.contains(&ext.as_str()) {
+                    continue;
+                }
+                let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+                let path_str = canonical.to_string_lossy().to_string();
+                let mut hasher = Sha256::new();
+                hasher.update(path_str.as_bytes());
+                let digest = hasher.finalize();
+                let id_hex: String = digest[..8].iter().map(|b| format!("{:02x}", b)).collect();
+                let stem = canonical
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("未命名资料")
+                    .to_string();
+                let parent_tag = canonical
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mtime = std::fs::metadata(&canonical)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp());
+
+                let asset = MaterialAsset {
+                    asset_id: format!("mat-file-{}", id_hex),
+                    title: stem.clone(),
+                    kind: MaterialKind::File,
+                    file_path: path_str,
+                    content_or_url: format!("您好，这是为您准备的《{}》，请查收，有任何问题随时沟通。", stem),
+                    tags: format!("{} {}", ext, parent_tag).trim().to_string(),
+                    use_count: 0,
+                    last_used_ts: 0,
+                    updated_at: mtime,
+                };
+                self.upsert_material(&asset)?;
+                indexed += 1;
+            }
+        }
+        Ok(indexed)
+    }
+
+    pub fn upsert_proactive_item(
+        &self,
+        item: &ProactiveItem,
+        matched_asset_ids: &[String],
+    ) -> Result<bool> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT item_id FROM proactive_items WHERE dedup_key = ?1",
+                params![item.dedup_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Ok(false);
+        }
+        let ids_json = serde_json::to_string(matched_asset_ids).unwrap_or_else(|_| "[]".into());
+        self.conn.execute(
+            "INSERT INTO proactive_items(
+                item_id, dedup_key, kind, circle, priority, status,
+                session_id, session_title, title, summary, evidence_excerpt,
+                suggested_reply, matched_asset_ids_json, subscription_id,
+                due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                item.item_id,
+                item.dedup_key,
+                item.kind.as_str(),
+                item.circle.as_str(),
+                item.priority.as_str(),
+                item.status.as_str(),
+                item.session_id,
+                item.session_title,
+                item.title,
+                item.summary,
+                item.evidence_excerpt,
+                item.suggested_reply,
+                ids_json,
+                item.subscription_id,
+                item.due_at_ts,
+                item.remind_at_ts,
+                item.notified_at_ts,
+                item.created_at_ts,
+                item.updated_at_ts,
+            ],
+        )?;
+        let _ = self.bump_proactive_rev();
+        Ok(true)
+    }
+
+    pub fn list_proactive_items(
+        &self,
+        circle_filter: Option<CircleTier>,
+        include_resolved: bool,
+        limit: usize,
+    ) -> Result<Vec<ProactiveItem>> {
+        let mut sql = String::from(
+            "SELECT item_id, dedup_key, kind, circle, priority, status,
+                    session_id, session_title, title, summary, evidence_excerpt,
+                    suggested_reply, matched_asset_ids_json, subscription_id,
+                    due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts
+             FROM proactive_items WHERE 1=1",
+        );
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(circle) = circle_filter {
+            sql.push_str(" AND circle = ?");
+            bind_vals.push(rusqlite::types::Value::Text(circle.as_str().to_string()));
+        }
+        if !include_resolved {
+            sql.push_str(" AND status IN ('pending', 'notified', 'snoozed')");
+        }
+        sql.push_str(
+            " ORDER BY CASE priority WHEN 'p0_urgent' THEN 0 WHEN 'p1_important' THEN 1 ELSE 2 END ASC,
+                       COALESCE(remind_at_ts, created_at_ts) DESC
+              LIMIT ?",
+        );
+        bind_vals.push(rusqlite::types::Value::Integer(limit.clamp(1, 200) as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let raw_rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), map_proactive_row)?;
+        let mut out = Vec::new();
+        for pair in raw_rows {
+            let (mut item, asset_ids) = pair?;
+            let mut materials = Vec::new();
+            for aid in asset_ids {
+                if let Ok(Some(asset)) = self.get_material(&aid) {
+                    materials.push(asset);
+                }
+            }
+            item.matched_materials = materials;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn update_proactive_item_status(
+        &self,
+        item_id: &str,
+        status: ProactiveStatus,
+        snooze_until: Option<i64>,
+    ) -> Result<ProactiveItem> {
+        let now_ts = chrono::Utc::now().timestamp();
+        let changed = match snooze_until {
+            Some(ts) => self.conn.execute(
+                "UPDATE proactive_items SET status = ?1, remind_at_ts = ?2, updated_at_ts = ?3 WHERE item_id = ?4",
+                params![status.as_str(), ts, now_ts, item_id],
+            )?,
+            None => self.conn.execute(
+                "UPDATE proactive_items SET status = ?1, updated_at_ts = ?2 WHERE item_id = ?3",
+                params![status.as_str(), now_ts, item_id],
+            )?,
+        };
+        if changed == 0 {
+            return Err(WeSlackError::InvalidInput(format!("未找到主动简报条目 {}", item_id)));
+        }
+        let _ = self.bump_proactive_rev();
+        self.list_proactive_items(None, true, 200)?
+            .into_iter()
+            .find(|i| i.item_id == item_id)
+            .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到主动简报条目 {}", item_id)))
+    }
+
+    /// 当我方在会话发出后续消息时，自动将此前待回复/待履约条目静默消警为 `auto_resolved`。
+    pub fn auto_resolve_session_items_before(
+        &self,
+        session_id: &str,
+        outbound_ts: i64,
+    ) -> Result<usize> {
+        let now_ts = chrono::Utc::now().timestamp();
+        let changed = self.conn.execute(
+            "UPDATE proactive_items
+             SET status = 'auto_resolved', updated_at_ts = ?1
+             WHERE session_id = ?2
+               AND status IN ('pending', 'notified', 'snoozed')
+               AND kind IN ('family_care', 'order_or_service', 'followup_nudge')
+               AND created_at_ts <= ?3",
+            params![now_ts, session_id, outbound_ts],
+        )?;
+        if changed > 0 {
+            let _ = self.bump_proactive_rev();
+        }
+        Ok(changed)
+    }
+
+    pub fn due_proactive_items(&self, now_ts: i64) -> Result<Vec<ProactiveItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_id, dedup_key, kind, circle, priority, status,
+                    session_id, session_title, title, summary, evidence_excerpt,
+                    suggested_reply, matched_asset_ids_json, subscription_id,
+                    due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts
+             FROM proactive_items
+             WHERE status IN ('pending', 'snoozed')
+               AND (
+                    (remind_at_ts IS NOT NULL AND remind_at_ts <= ?1)
+                    OR (status = 'pending' AND priority = 'p0_urgent' AND notified_at_ts IS NULL)
+               )
+             ORDER BY CASE priority WHEN 'p0_urgent' THEN 0 WHEN 'p1_important' THEN 1 ELSE 2 END ASC,
+                      COALESCE(remind_at_ts, created_at_ts) ASC
+             LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![now_ts], map_proactive_row)?;
+        let mut out = Vec::new();
+        for pair in rows {
+            let (item, _) = pair?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_proactive_items_notified(&self, item_ids: &[String], now_ts: i64) -> Result<()> {
+        for id in item_ids {
+            self.conn.execute(
+                "UPDATE proactive_items
+                 SET status = 'notified', notified_at_ts = ?1, updated_at_ts = ?1
+                 WHERE item_id = ?2 AND status IN ('pending', 'snoozed')",
+                params![now_ts, id],
+            )?;
+        }
+        if !item_ids.is_empty() {
+            let _ = self.bump_proactive_rev();
+        }
+        Ok(())
+    }
+
+    pub fn last_session_notified_ts(&self, session_id: &str) -> Result<Option<i64>> {
+        let ts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(notified_at_ts) FROM proactive_items WHERE session_id = ?1 AND notified_at_ts IS NOT NULL",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(ts)
+    }
+
+    pub fn open_proactive_counts(&self) -> Result<(usize, usize)> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM proactive_items WHERE status IN ('pending', 'notified', 'snoozed')",
+            [],
+            |r| r.get(0),
+        )?;
+        let p0: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM proactive_items WHERE status IN ('pending', 'notified', 'snoozed') AND priority = 'p0_urgent'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((p0.max(0) as usize, total.max(0) as usize))
+    }
+}
+
+fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSession> {
+    let circle_raw: String = r.get(9)?;
+    Ok(ChatSession {
+        session_id: r.get(0)?,
+        title: r.get(1)?,
+        is_group: r.get::<_, i32>(2)? != 0,
+        participant_count: r.get::<_, i64>(3)? as usize,
+        whitelisted: r.get::<_, i32>(4)? != 0,
+        blacklisted: r.get::<_, i32>(5)? != 0,
+        last_message_preview: r.get(6)?,
+        last_active_ts: r.get(7)?,
+        message_count: r.get::<_, i64>(8)? as usize,
+        circle: CircleTier::from_str_lossy(&circle_raw),
+        proactive_muted: r.get::<_, i32>(10)? != 0,
+    })
+}
+
+fn map_material_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MaterialAsset> {
+    let kind_raw: String = r.get(2)?;
+    Ok(MaterialAsset {
+        asset_id: r.get(0)?,
+        title: r.get(1)?,
+        kind: MaterialKind::from_str_lossy(&kind_raw),
+        file_path: r.get(3)?,
+        content_or_url: r.get(4)?,
+        tags: r.get(5)?,
+        use_count: r.get::<_, i64>(6)? as usize,
+        last_used_ts: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+fn map_proactive_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(ProactiveItem, Vec<String>)> {
+    let kind_raw: String = r.get(2)?;
+    let circle_raw: String = r.get(3)?;
+    let prio_raw: String = r.get(4)?;
+    let status_raw: String = r.get(5)?;
+    let asset_ids_raw: String = r.get(12)?;
+    let asset_ids: Vec<String> = serde_json::from_str(&asset_ids_raw).unwrap_or_default();
+    let item = ProactiveItem {
+        item_id: r.get(0)?,
+        dedup_key: r.get(1)?,
+        kind: ProactiveKind::from_str_lossy(&kind_raw),
+        circle: CircleTier::from_str_lossy(&circle_raw),
+        priority: ProactivePriority::from_str_lossy(&prio_raw),
+        status: ProactiveStatus::from_str_lossy(&status_raw),
+        session_id: r.get(6)?,
+        session_title: r.get(7)?,
+        title: r.get(8)?,
+        summary: r.get(9)?,
+        evidence_excerpt: r.get(10)?,
+        suggested_reply: r.get(11)?,
+        matched_materials: Vec::new(),
+        subscription_id: r.get(13)?,
+        due_at_ts: r.get(14)?,
+        remind_at_ts: r.get(15)?,
+        notified_at_ts: r.get(16)?,
+        created_at_ts: r.get(17)?,
+        updated_at_ts: r.get(18)?,
+    };
+    Ok((item, asset_ids))
 }
 
 fn map_analysis_entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AnalysisEntry> {

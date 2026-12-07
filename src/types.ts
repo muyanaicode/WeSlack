@@ -34,6 +34,13 @@ export interface SelfHealingError {
   hint: string;
 }
 
+export type CircleTier =
+  | "family_inner"
+  | "customer_delivery"
+  | "prospect_followup"
+  | "network_nurture"
+  | "community_radar";
+
 export interface ChatSession {
   session_id: string;
   title: string;
@@ -44,6 +51,8 @@ export interface ChatSession {
   last_message_preview: string;
   last_active_ts: number;
   message_count: number;
+  circle: CircleTier;
+  proactive_muted: boolean;
 }
 
 export interface NormalizedMessage {
@@ -252,6 +261,110 @@ export interface AnalysisEntry {
   crm_quote?: CrmQuoteSummary | null;
 }
 
+export type MaterialKind = "file" | "link" | "snippet";
+
+export interface MaterialAsset {
+  asset_id: string;
+  title: string;
+  kind: MaterialKind;
+  file_path: string;
+  content_or_url: string;
+  tags: string;
+  use_count: number;
+  last_used_ts: number;
+  updated_at: number;
+}
+
+export interface WatchSubscription {
+  sub_id: string;
+  name: string;
+  intent_query: string;
+  exclude_keywords: string;
+  scope_circles: CircleTier[];
+  notify_level: string;
+  enabled: boolean;
+  hit_count: number;
+  created_at: number;
+}
+
+export type ProactiveKind =
+  | "family_care"
+  | "order_or_service"
+  | "opportunity_radar"
+  | "followup_nudge"
+  | "friend_nurture"
+  | "scheduled_reminder"
+  | "fact_conflict"
+  | "daily_brief";
+
+export type ProactivePriority = "p0_urgent" | "p1_important" | "p2_digest";
+
+export type ProactiveStatus =
+  | "pending"
+  | "notified"
+  | "snoozed"
+  | "done"
+  | "auto_resolved"
+  | "dismissed";
+
+export interface ProactiveItem {
+  item_id: string;
+  dedup_key: string;
+  kind: ProactiveKind;
+  circle: CircleTier;
+  priority: ProactivePriority;
+  status: ProactiveStatus;
+  session_id: string;
+  session_title: string;
+  title: string;
+  summary: string;
+  evidence_excerpt: string;
+  suggested_reply: string;
+  matched_materials: MaterialAsset[];
+  subscription_id?: string | null;
+  due_at_ts?: number | null;
+  remind_at_ts?: number | null;
+  notified_at_ts?: number | null;
+  created_at_ts: number;
+  updated_at_ts: number;
+}
+
+export interface ProactiveSettings {
+  daemon_enabled: boolean;
+  desktop_notifications: boolean;
+  autostart_enabled: boolean;
+  quiet_hours_start: string;
+  quiet_hours_end: string;
+  family_bypass_quiet_hours: boolean;
+  customer_sla_minutes: number;
+  prospect_followup_hours: number;
+  friend_nurture_days: number;
+  session_cooldown_minutes: number;
+  morning_brief_time: string;
+  evening_brief_time: string;
+  mobile_alert_webhook_url: string;
+}
+
+export interface DaemonRuntimeStatus {
+  running: boolean;
+  pid: number | null;
+  last_tick_ts: number;
+  last_cdc_ts: number;
+  proactive_rev: number;
+  pending_p0_count: number;
+  pending_total_count: number;
+  autostart_installed: boolean;
+  mode_label: string;
+}
+
+export interface MaterialStageResult {
+  asset: MaterialAsset;
+  mode: string;
+  staged_text: string;
+  native_applied: boolean;
+  hint: string;
+}
+
 export interface BootstrapPayload {
   sessions: ChatSession[];
   active_session_id: string | null;
@@ -261,6 +374,12 @@ export interface BootstrapPayload {
   settings: AppSettings;
   provider_settings: PublicProviderSettings;
   entries: AnalysisEntry[];
+  proactive_items?: ProactiveItem[];
+  subscriptions?: WatchSubscription[];
+  materials?: MaterialAsset[];
+  proactive_settings?: ProactiveSettings;
+  daemon_status?: DaemonRuntimeStatus;
+  proactive_rev?: number;
   snap: SidecarSnapPlan;
   vault_status: VaultStatusReport;
   total_indexed: number;

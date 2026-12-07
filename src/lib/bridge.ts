@@ -59,3 +59,46 @@ export async function callBackendRpc<T>(
     };
   }
 }
+
+/** 订阅后台常驻守护进程的实时增量事件（Web 走 SSE `/api/events`，Tauri 走事件监听/兜底保活）。 */
+export function subscribeProactiveEvents(onDelta: () => void): () => void {
+  if (typeof window === "undefined") {
+    return () => {
+      // non-browser no-op
+    };
+  }
+
+  if (isTauriRuntime()) {
+    const timer = window.setInterval(() => {
+      onDelta();
+    }, 15000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }
+
+  if (typeof EventSource === "undefined") {
+    return () => {
+      // EventSource unavailable
+    };
+  }
+
+  let closed = false;
+  const source = new EventSource("/api/events");
+  source.addEventListener("proactive-delta", () => {
+    if (!closed) {
+      onDelta();
+    }
+  });
+  source.onerror = () => {
+    // 浏览器 EventSource 会自动重连，这里不静默吞错也不打断主界面
+    if (!closed) {
+      console.warn("[WeSlack SSE] 实时连接暂断，正在自动重连");
+    }
+  };
+
+  return () => {
+    closed = true;
+    source.close();
+  };
+}

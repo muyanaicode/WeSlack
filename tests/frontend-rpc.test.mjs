@@ -138,6 +138,104 @@ echo '[]'
     const promoteJson = await promoteRes.json();
     assert.equal(promoteJson.ok, true);
     assert.ok(promoteJson.data.promoted >= 1);
+
+    // 6. Proactive Agentic workflow: subscriptions, materials quick-send, manual reminder, circle lock & SSE
+    assert.ok(Array.isArray(bootJson.data.proactive_items) && bootJson.data.proactive_items.length >= 1);
+    assert.ok(Array.isArray(bootJson.data.subscriptions) && bootJson.data.subscriptions.length >= 2);
+    assert.ok(Array.isArray(bootJson.data.materials) && bootJson.data.materials.length >= 3);
+
+    // 6a. Manual natural-language timed reminder + snooze + done
+    const remRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "create_manual_reminder",
+        params: { title: "明天下午3点跟进核心客户报价确认" },
+      }),
+    });
+    const remJson = await remRes.json();
+    assert.equal(remJson.ok, true);
+    assert.ok(remJson.data.item.remind_at_ts > 0);
+
+    const snoozeRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "act_proactive_item",
+        params: { item_id: remJson.data.item.item_id, action: "snooze", snooze_preset: "30m" },
+      }),
+    });
+    const snoozeJson = await snoozeRes.json();
+    assert.equal(snoozeJson.ok, true);
+    assert.equal(snoozeJson.data.item.status, "snoozed");
+
+    // 6b. Quick-send material staging (file + text) with WESLACK_NO_OSASCRIPT=1
+    const samplePdf = join(tempDir, "company-profile.pdf");
+    await writeFile(samplePdf, "%PDF-1.4 sample", "utf8");
+    const matRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "upsert_material",
+        params: {
+          title: "企业能力画册 PDF",
+          kind: "file",
+          file_path: samplePdf,
+          content_or_url: "您好，附上公司能力画册请查收。",
+          tags: "画册 案例 介绍",
+        },
+      }),
+    });
+    const matJson = await matRes.json();
+    assert.equal(matJson.ok, true);
+    const prevNoOsa = process.env.WESLACK_NO_OSASCRIPT;
+    process.env.WESLACK_NO_OSASCRIPT = "1";
+    const stageRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "stage_material_send",
+        params: { asset_id: matJson.data.material.asset_id, mode: "clipboard_file" },
+      }),
+    });
+    if (prevNoOsa === undefined) delete process.env.WESLACK_NO_OSASCRIPT;
+    else process.env.WESLACK_NO_OSASCRIPT = prevNoOsa;
+    const stageJson = await stageRes.json();
+    assert.equal(stageJson.ok, true);
+    assert.equal(stageJson.data.staged.asset.use_count, 1);
+
+    // 6c. Circle tier switching -> family_inner privacy lock blocks external Feishu export
+    const firstTodoSessionId = bootJson.data.todos[0].session_id;
+    const circRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "set_session_circle",
+        params: { session_id: firstTodoSessionId, circle: "family_inner" },
+      }),
+    });
+    const circJson = await circRes.json();
+    assert.equal(circJson.ok, true);
+    assert.equal(circJson.data.session.circle, "family_inner");
+
+    const blockedFamilyPush = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "push_todo_external",
+        params: { todo_id: firstTodoId, target: "feishu", dry_run: true },
+      }),
+    });
+    const blockedFamilyJson = await blockedFamilyPush.json();
+    assert.equal(blockedFamilyJson.ok, false);
+    assert.ok(blockedFamilyJson.error.message.includes("家人与至亲"));
+
+    // 6d. Verify SSE live events endpoint responds with text/event-stream
+    const ac = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/events`, { signal: ac.signal });
+    assert.equal(sseRes.status, 200);
+    assert.ok((sseRes.headers.get("content-type") || "").includes("text/event-stream"));
+    ac.abort();
   } finally {
     if (prevVaultBin === undefined) {
       delete process.env.WESLACK_VAULT_BIN;

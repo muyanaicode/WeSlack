@@ -204,6 +204,17 @@ impl WechatVaultAdapter {
         self.run_vault(&["decrypt", "--mode", "incremental"], true)
     }
 
+    /// 后台常驻静默增量刷新（附加 `--no-manifest` 防止产生海量清单小文件；若旧版脚本不支持则自动回退）。
+    pub fn refresh_incremental_quiet(&self) -> Result<String> {
+        if self.windows_snapshot_dir.is_some() {
+            return Ok(String::new());
+        }
+        match self.run_vault(&["decrypt", "--mode", "incremental", "--no-manifest"], true) {
+            Ok(out) => Ok(out),
+            Err(_) => self.run_vault(&["decrypt", "--mode", "incremental"], true),
+        }
+    }
+
     /// 读取最近会话元数据（仅返回群聊/会话列表供用户在白名单中显式勾选，不自动入库聊天正文）。
     pub fn fetch_recent_sessions(&self, limit: usize) -> Result<Vec<VaultSessionItem>> {
         let lim_str = limit.clamp(1, 200).to_string();

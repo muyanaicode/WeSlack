@@ -12,6 +12,7 @@ const DIST_DIR = join(ROOT, "dist");
 const BIN_NAME = process.platform === "win32" ? "weslack-cli.exe" : "weslack-cli";
 const RELEASE_BIN = join(ROOT, "target", "release", BIN_NAME);
 const DEBUG_BIN = join(ROOT, "target", "debug", BIN_NAME);
+
 export function resolveCliBin(releaseBin = RELEASE_BIN, debugBin = DEBUG_BIN) {
   const hasRelease = existsSync(releaseBin);
   const hasDebug = existsSync(debugBin);
@@ -33,12 +34,69 @@ const MIME_MAP = {
   ".png": "image/png",
 };
 
+const MUTATING_METHODS = new Set([
+  "set_session_circle",
+  "set_session_whitelist",
+  "act_proactive_item",
+  "create_manual_reminder",
+  "run_proactive_tick",
+  "save_proactive_settings",
+  "upsert_subscription",
+  "delete_subscription",
+  "upsert_material",
+  "delete_material",
+  "scan_material_dir",
+  "stage_material_send",
+  "analyze_text",
+  "promote_entry_todos",
+  "trigger_crm_quote",
+  "sync_vault_history",
+  "sync_beeper_history",
+]);
+
 export function createSidecarPreviewServer({
   dbPath = join(ROOT, ".weslack-data", "weslack.db"),
+  enableDaemon = false,
+  daemonIntervalMs = 15000,
 } = {}) {
-  return createServer(async (req, res) => {
+  const sseClients = new Set();
+  let lastBroadcastRev = -1;
+  let tickInFlight = false;
+
+  const broadcastDelta = (rev) => {
+    if (typeof rev === "number" && rev === lastBroadcastRev) {
+      return;
+    }
+    if (typeof rev === "number") {
+      lastBroadcastRev = rev;
+    }
+    const frame = `event: proactive-delta\ndata: ${JSON.stringify({ proactive_rev: lastBroadcastRev, ts: Date.now() })}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(frame);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  const server = createServer(async (req, res) => {
     try {
       const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+
+      if (req.method === "GET" && reqUrl.pathname === "/api/events") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, ts: Date.now() })}\n\n`);
+        sseClients.add(res);
+        req.on("close", () => {
+          sseClients.delete(res);
+        });
+        return;
+      }
 
       if (req.method === "POST" && reqUrl.pathname === "/api/rpc") {
         const chunks = [];
@@ -75,8 +133,19 @@ export function createSidecarPreviewServer({
           "--params",
           paramsJson,
         ]);
+        const trimmed = stdout.trim();
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(stdout.trim());
+        res.end(trimmed);
+
+        if (MUTATING_METHODS.has(method) && sseClients.size > 0) {
+          try {
+            const resp = JSON.parse(trimmed);
+            const rev = resp?.data?.proactive_rev;
+            broadcastDelta(typeof rev === "number" ? rev : lastBroadcastRev + 1);
+          } catch {
+            broadcastDelta(lastBroadcastRev + 1);
+          }
+        }
         return;
       }
 
@@ -89,7 +158,7 @@ export function createSidecarPreviewServer({
 
       const content = await readFile(filePath);
       const mime = MIME_MAP[extname(filePath)] || "application/octet-stream";
-      res.writeHead(200, { "Content-Type": mime });
+      res.writeHead(200, { "Content-Type": mime, "Cache-Control": "no-cache" });
       res.end(content);
     } catch (err) {
       console.error("[preview-server] error:", err);
@@ -106,12 +175,51 @@ export function createSidecarPreviewServer({
       );
     }
   });
+
+  let daemonTimer = null;
+  if (enableDaemon) {
+    daemonTimer = setInterval(async () => {
+      if (tickInFlight) return;
+      const cliBin = resolveCliBin();
+      if (!existsSync(cliBin)) return;
+      tickInFlight = true;
+      try {
+        const { stdout } = await execFileAsync(cliBin, ["daemon", "--db", dbPath, "--once"]);
+        const report = JSON.parse(stdout.trim() || "{}");
+        if (typeof report.proactive_rev === "number" && report.proactive_rev !== lastBroadcastRev) {
+          broadcastDelta(report.proactive_rev);
+        }
+      } catch (err) {
+        console.error("[preview-server] daemon tick error:", err instanceof Error ? err.message : err);
+      } finally {
+        tickInFlight = false;
+      }
+    }, daemonIntervalMs);
+    daemonTimer.unref();
+  }
+
+  server.on("close", () => {
+    if (daemonTimer) {
+      clearInterval(daemonTimer);
+      daemonTimer = null;
+    }
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore closed client
+      }
+    }
+    sseClients.clear();
+  });
+
+  return server;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.env.PORT || 4173);
   const dbPath = process.env.WESLACK_DB_PATH || join(ROOT, ".weslack-data", "weslack.db");
-  const server = createSidecarPreviewServer({ dbPath });
+  const server = createSidecarPreviewServer({ dbPath, enableDaemon: true });
   server.listen(port, "127.0.0.1", () => {
     console.log(`WeSlack sidecar preview listening at http://127.0.0.1:${port}`);
   });

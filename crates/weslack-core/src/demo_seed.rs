@@ -1,7 +1,10 @@
 use crate::cognitive::analyze_session_messages;
 use crate::deep_analysis::{analyze_text_deterministic, DraftAnalysisEntry};
 use crate::error::Result;
-use crate::models::{ContactEntry, RawChatMessage};
+use crate::models::{
+    CircleTier, ContactEntry, MaterialAsset, MaterialKind, RawChatMessage, WatchSubscription,
+};
+use crate::proactive::evaluate_session_proactive_events;
 use crate::storage::HybridStore;
 
 /// 写入脱敏单兵真实工作流样本（外贸供应链群 + 猎头寻访群 + 未授权生活群），完整覆盖四类降级占位。
@@ -208,6 +211,92 @@ pub fn seed_demo_workspace(store: &mut HybridStore) -> Result<usize> {
             engine_source: "local-rule-v2".to_string(),
             warning: None,
         })?;
+    }
+
+    let now_ts = chrono::Utc::now().timestamp();
+    if store.list_materials("", 1)?.is_empty() {
+        let sample_materials = [
+            MaterialAsset {
+                asset_id: "mat-intro-01".into(),
+                title: "产品能力与标杆交付案例总览".into(),
+                kind: MaterialKind::Snippet,
+                file_path: String::new(),
+                content_or_url: "您好，这是我们最新整理的《产品能力与标杆交付案例总览》，涵盖核心交付周期、质检标准与同行业客户实证案例，方便您快速评估，需要哪一块细节随时沟通。".into(),
+                tags: "案例 介绍 合作 能力 报价 评估".into(),
+                use_count: 3,
+                last_used_ts: now_ts - 3600,
+                updated_at: now_ts,
+            },
+            MaterialAsset {
+                asset_id: "mat-spec-02".into(),
+                title: "304不锈钢铰链盐雾测试与箱单规格说明".into(),
+                kind: MaterialKind::Snippet,
+                file_path: String::new(),
+                content_or_url: "附件口径同步：304不锈钢铰链壁厚 2.0mm，72 小时盐雾测试全项达标，美标彩盒包装，宁波港 FOB 单价 USD 1.85，标准箱单与商检资料可随时提供。".into(),
+                tags: "铰链 报价 FOB 盐雾 规格 箱单 截关".into(),
+                use_count: 2,
+                last_used_ts: now_ts - 7200,
+                updated_at: now_ts,
+            },
+            MaterialAsset {
+                asset_id: "mat-talent-03".into(),
+                title: "高端研发岗位薪酬结构与面试协同清单".into(),
+                kind: MaterialKind::Snippet,
+                file_path: String::new(),
+                content_or_url: "同步候选人评估要点：涵盖技术评分、总包结构拆分、过往专利清单与竞业协议核查项，便于用人部门与 HRBP 一键对齐终面安排。".into(),
+                tags: "候选人 薪酬 总包 终面 专利 竞业".into(),
+                use_count: 1,
+                last_used_ts: now_ts - 10800,
+                updated_at: now_ts,
+            },
+        ];
+        for asset in &sample_materials {
+            let _ = store.upsert_material(asset)?;
+        }
+    }
+
+    if store.list_subscriptions()?.is_empty() {
+        let default_subs = [
+            WatchSubscription {
+                sub_id: "sub-opp-01".into(),
+                name: "合作寻源与报价接单雷达".into(),
+                intent_query: "求推荐 找团队 合作 询价 报价 预算 供应商 渠道 锁价".into(),
+                exclude_keywords: "拼团 砍价 闲聊广告".into(),
+                scope_circles: vec![
+                    CircleTier::CommunityRadar,
+                    CircleTier::ProspectFollowup,
+                    CircleTier::CustomerDelivery,
+                    CircleTier::NetworkNurture,
+                ],
+                notify_level: "p1_important".into(),
+                enabled: true,
+                hit_count: 0,
+                created_at: now_ts,
+            },
+            WatchSubscription {
+                sub_id: "sub-talent-02".into(),
+                name: "核心岗位与高端人才引荐".into(),
+                intent_query: "候选人 总包 终面 研发总监 寻访 推荐 专利".into(),
+                exclude_keywords: "外包群发".into(),
+                scope_circles: vec![
+                    CircleTier::CommunityRadar,
+                    CircleTier::ProspectFollowup,
+                    CircleTier::NetworkNurture,
+                ],
+                notify_level: "p1_important".into(),
+                enabled: true,
+                hit_count: 0,
+                created_at: now_ts,
+            },
+        ];
+        for sub in &default_subs {
+            let _ = store.upsert_subscription(sub)?;
+        }
+    }
+
+    let sessions = store.list_sessions()?;
+    for session in sessions.iter().filter(|s| s.whitelisted && !s.blacklisted) {
+        let _ = evaluate_session_proactive_events(store, session, now_ts, false)?;
     }
 
     Ok(inserted)

@@ -3,6 +3,10 @@ use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
+use weslack_core::daemon::{
+    install_macos_launch_agent, read_daemon_status, run_daemon_tick, spawn_background_daemon,
+    uninstall_macos_launch_agent,
+};
 use weslack_core::demo_seed::seed_demo_workspace;
 use weslack_core::mcp_bridge::{handle_mcp_jsonrpc, mcp_tools_manifest};
 use weslack_core::models::RawChatMessage;
@@ -147,8 +151,88 @@ fn main() {
                 .unwrap()
             );
         }
+        "daemon" => {
+            let db = PathBuf::from(
+                flag_val(&args, "--db").unwrap_or_else(|| ".weslack-data/weslack.db".into()),
+            );
+            let once = args.iter().any(|a| a == "--once");
+            let refresh_sources = args.iter().any(|a| a == "--refresh-sources");
+            let notify = args.iter().any(|a| a == "--notify");
+            if once {
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                match run_daemon_tick(&db, now_ts, refresh_sources, notify) {
+                    Ok(report) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("Daemon tick error: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                let mut handle = spawn_background_daemon(db.clone(), |rev, pending| {
+                    eprintln!("[weslack-daemon] proactive_rev={} pending={}", rev, pending);
+                });
+                eprintln!("[weslack-daemon] resident loop started for {}", db.display());
+                let stdin = io::stdin();
+                for line in stdin.lock().lines() {
+                    if let Ok(cmd) = line {
+                        if cmd.trim() == "quit" || cmd.trim() == "stop" {
+                            break;
+                        }
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                    }
+                }
+                handle.stop();
+            }
+        }
+        "daemon-status" => {
+            let db = PathBuf::from(
+                flag_val(&args, "--db").unwrap_or_else(|| ".weslack-data/weslack.db".into()),
+            );
+            match HybridStore::open(&db) {
+                Ok(store) => {
+                    let st = read_daemon_status(&db, &store);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into())
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Failed to open store: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "install-autostart" => {
+            let db = PathBuf::from(
+                flag_val(&args, "--db").unwrap_or_else(|| ".weslack-data/weslack.db".into()),
+            );
+            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("weslack-cli"));
+            match install_macos_launch_agent(&exe, &db, None) {
+                Ok(p) => println!("{}", json!({ "installed": true, "plist": p })),
+                Err(e) => {
+                    eprintln!("Install autostart failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "uninstall-autostart" => match uninstall_macos_launch_agent(None) {
+            Ok(removed) => println!("{}", json!({ "removed": removed })),
+            Err(e) => {
+                eprintln!("Uninstall autostart failed: {}", e);
+                std::process::exit(1);
+            }
+        },
         _ => {
-            println!("weslack-cli commands:\n  rpc --db <path> --method <name> --params <json>\n  mcp-stdio [--db <path>]\n  mcp-tools\n  mcp-call <tool_name> [args_json] [--db <path>]\n  bench [--count 2000]");
+            println!("weslack-cli commands:\n  rpc --db <path> --method <name> --params <json>\n  daemon [--db <path>] [--once] [--refresh-sources] [--notify]\n  daemon-status [--db <path>]\n  install-autostart [--db <path>]\n  uninstall-autostart\n  mcp-stdio [--db <path>]\n  mcp-tools\n  mcp-call <tool_name> [args_json] [--db <path>]\n  bench [--count 2000]");
         }
     }
 }

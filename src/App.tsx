@@ -9,8 +9,11 @@ import {
 } from "react";
 import {
   IconAlert,
+  IconBell,
   IconChevronDown,
   IconClose,
+  IconCopy,
+  IconFolder,
   IconHelp,
   IconRefresh,
   IconSearch,
@@ -19,7 +22,7 @@ import {
 } from "./components/Icons";
 import cloudCatalogJson from "./catalog/plans.json";
 import { HELP_BUNDLES } from "./i18n/helpContent";
-import { callBackendRpc } from "./lib/bridge";
+import { callBackendRpc, subscribeProactiveEvents } from "./lib/bridge";
 import { attachDialogEnhancements, initFormValidationAriaSync } from "./lib/modernWebEnhancements";
 import type {
   ActionTodo,
@@ -27,23 +30,92 @@ import type {
   AppSettings,
   BootstrapPayload,
   ChatSession,
+  CircleTier,
   CloudCatalog,
   CrmQuoteDeliveryReceipt,
+  DaemonRuntimeStatus,
   DegradationKind,
   HybridSearchResponse,
+  MaterialAsset,
+  MaterialKind,
+  MaterialStageResult,
   NormalizedMessage,
+  ProactiveItem,
+  ProactiveKind,
+  ProactiveSettings,
   ProviderSlotId,
   PublicProviderSettings,
   SelfHealingError,
   SidecarSnapPlan,
   ThreadClusterCard,
   VaultStatusReport,
+  WatchSubscription,
   WebhookReceipt,
 } from "./types";
 
 const CLOUD_CATALOG: CloudCatalog = cloudCatalogJson as CloudCatalog;
 
-type ActiveTab = "clusters" | "deep" | "todos" | "search";
+type ActiveTab = "pulse" | "materials" | "clusters" | "deep" | "todos" | "search";
+
+const CIRCLE_META: Record<CircleTier, { label: string; badge: string; hint: string }> = {
+  family_inner: {
+    label: "家人与至亲",
+    badge: "家人至亲",
+    hint: "高优温情关怀，启用本机隐私锁，严禁外发任何业务系统",
+  },
+  customer_delivery: {
+    label: "接单与客户服务",
+    badge: "客户接单",
+    hint: "盯防未回提问、资料索要与交付承诺，回复后自动消警",
+  },
+  prospect_followup: {
+    label: "商机推进跟进",
+    badge: "商机跟进",
+    hint: "识别报价意向、自动配资料并按节律提醒回访",
+  },
+  network_nurture: {
+    label: "好友与人脉维护",
+    badge: "好友人脉",
+    hint: "记住口头约定，长久未联系时温和提醒保温问候",
+  },
+  community_radar: {
+    label: "行业社群机会雷达",
+    badge: "机会雷达",
+    hint: "默认静默零打扰，仅命中关注订阅或合作机会时浮出",
+  },
+};
+
+function proactiveKindLabel(kind: ProactiveKind): string {
+  switch (kind) {
+    case "family_care":
+      return "家人关怀";
+    case "order_or_service":
+      return "接单与服务";
+    case "opportunity_radar":
+      return "合作机会";
+    case "followup_nudge":
+      return "跟进窗口";
+    case "friend_nurture":
+      return "好友保温";
+    case "scheduled_reminder":
+      return "定时提醒";
+    case "fact_conflict":
+      return "口径冲突";
+    case "daily_brief":
+      return "每日简报";
+  }
+}
+
+function formatDateTimeShort(unixSeconds: number): string {
+  const d = new Date(unixSeconds * 1000);
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
 
 interface ProviderDraftState {
   active: ProviderSlotId;
@@ -200,7 +272,7 @@ function categoryLabel(cat: ActionTodo["category"]): string {
 }
 
 export function App(): ReactElement {
-  const [tab, setTab] = useState<ActiveTab>("clusters");
+  const [tab, setTab] = useState<ActiveTab>("pulse");
   const [loading, setLoading] = useState<boolean>(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorState, setErrorState] = useState<SelfHealingError | null>(null);
@@ -215,6 +287,23 @@ export function App(): ReactElement {
   const [providerSettings, setProviderSettings] = useState<PublicProviderSettings | null>(null);
   const [providerDraft, setProviderDraft] = useState<ProviderDraftState | null>(null);
   const [entries, setEntries] = useState<AnalysisEntry[]>([]);
+  const [proactiveItems, setProactiveItems] = useState<ProactiveItem[]>([]);
+  const [subscriptions, setSubscriptions] = useState<WatchSubscription[]>([]);
+  const [materials, setMaterials] = useState<MaterialAsset[]>([]);
+  const [proactiveSettings, setProactiveSettings] = useState<ProactiveSettings | null>(null);
+  const [daemonStatus, setDaemonStatus] = useState<DaemonRuntimeStatus | null>(null);
+  const [pulseFilter, setPulseFilter] = useState<"all" | CircleTier | "reminders">("all");
+  const [reminderInput, setReminderInput] = useState<string>("");
+  const [subName, setSubName] = useState<string>("");
+  const [subQuery, setSubQuery] = useState<string>("");
+  const [subExclude, setSubExclude] = useState<string>("");
+  const [materialQuery, setMaterialQuery] = useState<string>("");
+  const [newMatTitle, setNewMatTitle] = useState<string>("");
+  const [newMatKind, setNewMatKind] = useState<MaterialKind>("snippet");
+  const [newMatFilePath, setNewMatFilePath] = useState<string>("");
+  const [newMatContent, setNewMatContent] = useState<string>("");
+  const [newMatTags, setNewMatTags] = useState<string>("");
+  const [scanDirInput, setScanDirInput] = useState<string>("");
   const [pasteChat, setPasteChat] = useState<string>("");
   const [pasteText, setPasteText] = useState<string>("");
   const [pasteStatus, setPasteStatus] = useState<string>("");
@@ -329,6 +418,15 @@ export function App(): ReactElement {
     if ((d.entries ?? []).length > 0) {
       setExpandedEntryId(d.entries[0].id);
     }
+    setProactiveItems(d.proactive_items ?? []);
+    setSubscriptions(d.subscriptions ?? []);
+    setMaterials(d.materials ?? []);
+    if (d.proactive_settings) {
+      setProactiveSettings(d.proactive_settings);
+    }
+    if (d.daemon_status) {
+      setDaemonStatus(d.daemon_status);
+    }
     setSnap(d.snap);
     setVaultStatus(d.vault_status);
     setTotalIndexed(d.total_indexed);
@@ -342,6 +440,7 @@ export function App(): ReactElement {
     }
 
     if (forcedState === "empty") {
+      setTab("clusters");
       setActiveSessionId("");
       setClusters([]);
       setMessages([]);
@@ -351,6 +450,7 @@ export function App(): ReactElement {
     }
 
     if (forcedState === "error") {
+      setTab("clusters");
       setActiveSessionId("grp-private-03");
       setClusters([]);
       setMessages([]);
@@ -379,8 +479,25 @@ export function App(): ReactElement {
     }
   };
 
+  const refreshProactiveFeedSilent = async () => {
+    const res = await callBackendRpc<{
+      items: ProactiveItem[];
+      daemon_status: DaemonRuntimeStatus;
+    }>("list_proactive_feed", { include_resolved: false });
+    if (res.ok) {
+      setProactiveItems(res.data.items);
+      setDaemonStatus(res.data.daemon_status);
+    }
+  };
+
   useEffect(() => {
     void loadBootstrap(true);
+    const unsub = subscribeProactiveEvents(() => {
+      void refreshProactiveFeedSilent();
+    });
+    return () => {
+      unsub();
+    };
   }, []);
 
   const handleSelectSession = async (sessionId: string) => {
@@ -693,11 +810,272 @@ export function App(): ReactElement {
         llm_api_key_env: provRes.data.providers.byok.api_key_env || nextSettings.llm_api_key_env,
       };
     }
+    if (proactiveSettings) {
+      const pRes = await callBackendRpc<{
+        proactive_settings: ProactiveSettings;
+        daemon_status: DaemonRuntimeStatus;
+      }>("save_proactive_settings", { proactive_settings: proactiveSettings });
+      if (!pRes.ok) {
+        setBusyAction(null);
+        setErrorState(pRes.error);
+        settingsDialogRef.current?.close();
+        return;
+      }
+      setProactiveSettings(pRes.data.proactive_settings);
+      setDaemonStatus(pRes.data.daemon_status);
+    }
     setBusyAction(null);
     setSettings(nextSettings);
     setErrorState(null);
-    setNoticeBanner("本地白名单、三槽位模型与外部连接器配置已保存。");
+    setNoticeBanner("本地白名单、常驻守护护栏、三槽位模型与外部连接器配置已保存。");
     settingsDialogRef.current?.close();
+  };
+
+  const handleSetSessionCircle = async (sessionId: string, circle: CircleTier) => {
+    setBusyAction("set-circle");
+    const res = await callBackendRpc<{
+      session: ChatSession;
+      sessions: ChatSession[];
+      proactive_items: ProactiveItem[];
+      daemon_status: DaemonRuntimeStatus;
+    }>("set_session_circle", { session_id: sessionId, circle });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setSessions(res.data.sessions);
+    setProactiveItems(res.data.proactive_items);
+    setDaemonStatus(res.data.daemon_status);
+    setNoticeBanner(
+      `已将「${res.data.session.title}」设为【${CIRCLE_META[circle].label}】：${CIRCLE_META[circle].hint}`,
+    );
+  };
+
+  const handleRunProactivePatrol = async () => {
+    setBusyAction("patrol");
+    const res = await callBackendRpc<{
+      report: { new_proactive_items: number; cdc_synced_messages: number };
+      items: ProactiveItem[];
+      daemon_status: DaemonRuntimeStatus;
+    }>("run_proactive_tick", { refresh_sources: true, send_os_notification: false });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setProactiveItems(res.data.items);
+    setDaemonStatus(res.data.daemon_status);
+    setNoticeBanner(
+      `巡检完成：增量拉取 ${res.data.report.cdc_synced_messages} 条消息，新发现 ${res.data.report.new_proactive_items} 项待关注动态。`,
+    );
+  };
+
+  const handleActProactiveItem = async (
+    itemId: string,
+    action: "done" | "dismiss" | "snooze",
+    snoozePreset?: string,
+  ) => {
+    setBusyAction(`act-${itemId}`);
+    const res = await callBackendRpc<{
+      items: ProactiveItem[];
+      daemon_status: DaemonRuntimeStatus;
+    }>("act_proactive_item", {
+      item_id: itemId,
+      action,
+      snooze_preset: snoozePreset,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setProactiveItems(res.data.items);
+    setDaemonStatus(res.data.daemon_status);
+    if (action === "snooze") {
+      setNoticeBanner(
+        snoozePreset === "tomorrow_morning"
+          ? "已延后至明早 09:00 再次提醒。"
+          : "已延后 30 分钟再次提醒。",
+      );
+    }
+  };
+
+  const handleCreateManualReminder = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const trimmed = reminderInput.trim();
+    if (!trimmed) return;
+    setBusyAction("create-reminder");
+    const res = await callBackendRpc<{
+      item: ProactiveItem;
+      items: ProactiveItem[];
+      daemon_status: DaemonRuntimeStatus;
+    }>("create_manual_reminder", {
+      title: trimmed,
+      session_id: activeSessionId || undefined,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setReminderInput("");
+    setProactiveItems(res.data.items);
+    setDaemonStatus(res.data.daemon_status);
+    const dueLabel = res.data.item.remind_at_ts
+      ? formatDateTimeShort(res.data.item.remind_at_ts)
+      : "已入队";
+    setNoticeBanner(`已设定定时提醒：${res.data.item.title}（触发时刻 ${dueLabel}）。`);
+  };
+
+  const handleAddSubscription = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!subName.trim() || !subQuery.trim()) return;
+    setBusyAction("add-sub");
+    const res = await callBackendRpc<{
+      subscriptions: WatchSubscription[];
+      items: ProactiveItem[];
+    }>("upsert_subscription", {
+      name: subName.trim(),
+      intent_query: subQuery.trim(),
+      exclude_keywords: subExclude.trim(),
+      notify_level: "p1_important",
+      enabled: true,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setSubName("");
+    setSubQuery("");
+    setSubExclude("");
+    setSubscriptions(res.data.subscriptions);
+    setProactiveItems(res.data.items);
+    setNoticeBanner("已启用新的关注订阅雷达，并已完成白名单历史会话回扫。");
+  };
+
+  const handleToggleSubscription = async (sub: WatchSubscription) => {
+    const res = await callBackendRpc<{
+      subscriptions: WatchSubscription[];
+      items: ProactiveItem[];
+    }>("upsert_subscription", {
+      sub_id: sub.sub_id,
+      name: sub.name,
+      intent_query: sub.intent_query,
+      exclude_keywords: sub.exclude_keywords,
+      scope_circles: sub.scope_circles,
+      notify_level: sub.notify_level,
+      enabled: !sub.enabled,
+    });
+    if (res.ok) {
+      setSubscriptions(res.data.subscriptions);
+      setProactiveItems(res.data.items);
+    }
+  };
+
+  const handleDeleteSubscription = async (subId: string) => {
+    const res = await callBackendRpc<{ subscriptions: WatchSubscription[] }>(
+      "delete_subscription",
+      { sub_id: subId },
+    );
+    if (res.ok) {
+      setSubscriptions(res.data.subscriptions);
+    }
+  };
+
+  const handleSearchMaterials = async (query: string) => {
+    setMaterialQuery(query);
+    const res = await callBackendRpc<{ materials: MaterialAsset[] }>("list_materials", {
+      query: query.trim(),
+      limit: 60,
+    });
+    if (res.ok) {
+      setMaterials(res.data.materials);
+    }
+  };
+
+  const handleAddMaterial = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!newMatTitle.trim()) return;
+    setBusyAction("add-material");
+    const res = await callBackendRpc<{ materials: MaterialAsset[] }>("upsert_material", {
+      title: newMatTitle.trim(),
+      kind: newMatKind,
+      file_path: newMatFilePath.trim(),
+      content_or_url: newMatContent.trim(),
+      tags: newMatTags.trim(),
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setNewMatTitle("");
+    setNewMatFilePath("");
+    setNewMatContent("");
+    setNewMatTags("");
+    setMaterials(res.data.materials);
+    setNoticeBanner("随手资料已入库，后续对话提及相关需求时将自动匹配推荐。");
+  };
+
+  const handleScanMaterialDir = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!scanDirInput.trim()) return;
+    setBusyAction("scan-materials");
+    const res = await callBackendRpc<{ indexed: number; materials: MaterialAsset[] }>(
+      "scan_material_dir",
+      { dir_path: scanDirInput.trim() },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setMaterials(res.data.materials);
+    setNoticeBanner(`已从本地目录索引 ${res.data.indexed} 份可秒发资料。`);
+  };
+
+  const handleStageMaterialSend = async (
+    asset: MaterialAsset,
+    mode: "copy_text" | "clipboard_file" | "reveal_finder",
+  ) => {
+    setBusyAction(`stage-${asset.asset_id}`);
+    const res = await callBackendRpc<{
+      staged: MaterialStageResult;
+      materials: MaterialAsset[];
+    }>("stage_material_send", { asset_id: asset.asset_id, mode });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setMaterials(res.data.materials);
+    if (mode === "copy_text" && res.data.staged.staged_text) {
+      try {
+        await navigator.clipboard.writeText(res.data.staged.staged_text);
+      } catch (err) {
+        console.error("[WeSlack] copy material text failed:", err);
+      }
+    }
+    setNoticeBanner(res.data.staged.hint);
+  };
+
+  const handleDeleteMaterial = async (assetId: string) => {
+    const res = await callBackendRpc<{ materials: MaterialAsset[] }>("delete_material", {
+      asset_id: assetId,
+    });
+    if (res.ok) {
+      setMaterials(res.data.materials);
+    }
   };
 
   const handleAnalyzePaste = async (e: FormEvent<HTMLFormElement>) => {
@@ -925,6 +1303,15 @@ export function App(): ReactElement {
       ? messages.filter((m) => highlightedMessageIds.has(m.message_id))
       : messages;
 
+  const activeSession = sessions.find((s) => s.session_id === activeSessionId) ?? null;
+  const filteredProactiveItems = proactiveItems.filter((item) => {
+    if (pulseFilter === "all") return true;
+    if (pulseFilter === "reminders") {
+      return item.kind === "scheduled_reminder" || Boolean(item.remind_at_ts);
+    }
+    return item.circle === pulseFilter;
+  });
+
   return (
     <div className="sidecar-shell">
       <header className="topbar">
@@ -932,18 +1319,26 @@ export function App(): ReactElement {
           <div className="brand-group">
             <span className="brand-dot" aria-hidden="true" />
             <h1 className="brand-title">WeSlack</h1>
-            <span className="snap-pill">
-              {snap?.target_detected
-                ? "已贴靠 · 全渠道只读伴随"
-                : sessions.some((s) => s.session_id.startsWith("beeper:"))
-                  ? "全渠道只读伴随"
-                  : vaultStatus?.vault_ready
-                    ? "本地消息源已就绪"
-                    : "只读伴随待命"}
+            <span className="snap-pill" data-testid="daemon-status-pill">
+              {daemonStatus?.running
+                ? `常驻守护中 · 待关注 ${proactiveItems.length}`
+                : snap?.target_detected
+                  ? "已贴靠 · 全渠道主动副驾驶"
+                  : `主动副驾驶待命 · 待关注 ${proactiveItems.length}`}
             </span>
           </div>
 
           <div className="topbar-actions">
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={() => void handleRunProactivePatrol()}
+              disabled={busyAction === "patrol"}
+              title="立即增量巡检白名单会话、关注订阅与定时提醒"
+            >
+              <IconBell size={16} />
+              <span>{busyAction === "patrol" ? "巡检中" : "立即巡检"}</span>
+            </button>
             <button
               type="button"
               className="btn btn-compact"
@@ -999,7 +1394,7 @@ export function App(): ReactElement {
               value={activeSessionId}
               onChange={(e) => void handleSelectSession(e.target.value)}
             >
-              <option value="">选择需要降噪的工作群会话</option>
+              <option value="">选择需要降噪的会话</option>
               {sessions.map((s) => (
                 <option key={s.session_id} value={s.session_id}>
                   {s.session_id.startsWith("beeper:")
@@ -1007,12 +1402,39 @@ export function App(): ReactElement {
                     : s.session_id === "paste-archive"
                       ? "深析 · "
                       : "微信 · "}
-                  {s.title}（{s.whitelisted ? `${s.message_count} 条已索引` : "未加入白名单"}）
+                  {s.title}（{CIRCLE_META[s.circle ?? "customer_delivery"].badge} ·{" "}
+                  {s.whitelisted ? `${s.message_count} 条` : "未授权"}）
                 </option>
               ))}
             </select>
             <IconChevronDown size={16} className="select-chevron" />
           </div>
+          {activeSession && (
+            <div className="select-wrap circle-select-wrap">
+              <label htmlFor="circle-select" className="visually-hidden">
+                切换该会话关系圈层
+              </label>
+              <select
+                id="circle-select"
+                className="select-control"
+                value={activeSession.circle ?? "customer_delivery"}
+                disabled={busyAction === "set-circle"}
+                onChange={(e) =>
+                  void handleSetSessionCircle(
+                    activeSession.session_id,
+                    e.target.value as CircleTier,
+                  )
+                }
+              >
+                <option value="family_inner">圈层：家人与至亲（本机私密锁）</option>
+                <option value="customer_delivery">圈层：接单与客户服务</option>
+                <option value="prospect_followup">圈层：商机推进跟进</option>
+                <option value="network_nurture">圈层：好友与人脉维护</option>
+                <option value="community_radar">圈层：行业社群机会雷达</option>
+              </select>
+              <IconChevronDown size={16} className="select-chevron" />
+            </div>
+          )}
           {vaultStatus?.vault_ready && (
             <button
               type="button"
@@ -1045,6 +1467,32 @@ export function App(): ReactElement {
         </div>
 
         <nav className="segmented-nav" role="tablist" aria-label="侧边栏功能视图">
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === "pulse"}
+            onClick={() => {
+              setTab("pulse");
+              setContextExpanded(false);
+            }}
+          >
+            <span>主动简报</span>
+            <span className="count-pill">{proactiveItems.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={tab === "materials"}
+            onClick={() => {
+              setTab("materials");
+              setContextExpanded(false);
+            }}
+          >
+            <span>随手资料</span>
+            <span className="count-pill">{materials.length}</span>
+          </button>
           <button
             type="button"
             role="tab"
@@ -1178,7 +1626,11 @@ export function App(): ReactElement {
             </button>
           </div>
         </section>
-      ) : !activeSessionId && tab !== "search" && tab !== "deep" ? (
+      ) : !activeSessionId &&
+        tab !== "search" &&
+        tab !== "deep" &&
+        tab !== "pulse" &&
+        tab !== "materials" ? (
         <section className="surface-card" data-testid="state-empty">
           <h2 className="card-title">尚未选择监听中的工作群</h2>
           <p className="body-copy">
@@ -1210,6 +1662,553 @@ export function App(): ReactElement {
       ) : (
         <main className={showContextDrawer ? "workspace-split" : "workspace-single"}>
           <div className="primary-column">
+            {tab === "pulse" && (
+              <>
+                <section className="surface-card" data-testid="proactive-brief-panel">
+                  <div className="card-header">
+                    <h2 className="card-title">主动关注简报 · 分层关系与合作机会雷达</h2>
+                    <span className="muted-copy">
+                      按家人 / 客户接单 / 商机跟进 / 好友维护 / 社群订阅自动分诊，绝不自动替发消息
+                    </span>
+                  </div>
+
+                  <div className="pill-filter-bar" role="group" aria-label="按关系圈层筛选主动简报">
+                    {(
+                      [
+                        ["all", "全部"],
+                        ["family_inner", "家人至亲"],
+                        ["customer_delivery", "客户接单"],
+                        ["prospect_followup", "商机跟进"],
+                        ["network_nurture", "好友人脉"],
+                        ["community_radar", "机会雷达"],
+                        ["reminders", "定时提醒"],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className="pill-filter-btn"
+                        aria-pressed={pulseFilter === key}
+                        onClick={() => setPulseFilter(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <form
+                    className="search-bar"
+                    onSubmit={(e) => void handleCreateManualReminder(e)}
+                  >
+                    <div className="search-input-wrap">
+                      <label htmlFor="manual-reminder-input" className="visually-hidden">
+                        自然语言新建定时提醒
+                      </label>
+                      <input
+                        id="manual-reminder-input"
+                        type="text"
+                        className="text-input"
+                        placeholder="输入自然语言定时提醒，例如：明天下午3点跟进客户方案确认 / 半小时后提醒回电"
+                        value={reminderInput}
+                        onChange={(e) => setReminderInput(e.target.value)}
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={busyAction === "create-reminder"}
+                    >
+                      <IconBell size={16} />
+                      <span>{busyAction === "create-reminder" ? "设定中" : "设定定时提醒"}</span>
+                    </button>
+                  </form>
+                </section>
+
+                {filteredProactiveItems.length === 0 ? (
+                  <section className="surface-card">
+                    <h3 className="card-title">当前筛选圈层暂无待处理主动提醒</h3>
+                    <p className="body-copy">
+                      后台常驻守护会持续关注白名单会话中的未回提问、承诺截止、好友保温与订阅合作机会，也可在上方直接设定定时提醒。
+                    </p>
+                  </section>
+                ) : (
+                  filteredProactiveItems.map((item) => {
+                    const replyKey = `pulse-reply-${item.item_id}`;
+                    const cardTone =
+                      item.circle === "family_inner"
+                        ? "pulse-card-family"
+                        : item.priority === "p0_urgent"
+                          ? "pulse-card-urgent"
+                          : "";
+                    return (
+                      <article
+                        key={item.item_id}
+                        className={`surface-card ${cardTone}`}
+                        data-testid="proactive-card"
+                      >
+                        <div className="card-header">
+                          <h3 className="card-title">{item.title}</h3>
+                          <div className="meta-row">
+                            <span
+                              className={`tag-badge ${item.circle === "family_inner" ? "tag-accent" : item.priority === "p0_urgent" ? "tag-urgent" : ""}`}
+                            >
+                              {CIRCLE_META[item.circle].badge}
+                            </span>
+                            <span className="tag-badge">{proactiveKindLabel(item.kind)}</span>
+                            {item.remind_at_ts && (
+                              <span className="mono muted-copy">
+                                提醒 {formatDateTimeShort(item.remind_at_ts)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <p className="body-copy">{item.summary}</p>
+                        {item.evidence_excerpt && (
+                          <p className="muted-copy">原话线索：{item.evidence_excerpt}</p>
+                        )}
+
+                        {item.matched_materials.length > 0 && (
+                          <div className="section-block">
+                            <span className="section-heading">自动匹配随手资料（一键装填发送）</span>
+                            <div className="material-chip-list">
+                              {item.matched_materials.map((mat) => (
+                                <div key={`${item.item_id}-${mat.asset_id}`} className="material-chip">
+                                  <div className="material-chip-meta">
+                                    <span className="field-label">{mat.title}</span>
+                                    <span className="muted-copy">
+                                      {mat.kind === "file" ? mat.file_path : mat.content_or_url}
+                                    </span>
+                                  </div>
+                                  <div className="topbar-row">
+                                    {mat.kind === "file" && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary btn-compact"
+                                        onClick={() =>
+                                          void handleStageMaterialSend(mat, "clipboard_file")
+                                        }
+                                      >
+                                        装填文件粘贴
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="btn btn-compact"
+                                      onClick={() => void handleStageMaterialSend(mat, "copy_text")}
+                                    >
+                                      <IconCopy size={16} />
+                                      <span>复制资料话术</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {item.suggested_reply && (
+                          <div className="draft-box">
+                            <div className="draft-copy">
+                              <span className="field-label">
+                                圈层匹配建议回复（仅复制，绝不自动发送）
+                              </span>
+                              <p className="body-copy">{item.suggested_reply}</p>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              onClick={() => void handleCopyDraft(replyKey, item.suggested_reply)}
+                            >
+                              {copiedDraftKey === replyKey ? "已复制" : "复制回复"}
+                            </button>
+                          </div>
+                        )}
+
+                        <div className="card-footer">
+                          <span className="muted-copy">来源：{item.session_title}</span>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-compact"
+                            disabled={busyAction === `act-${item.item_id}`}
+                            onClick={() => void handleActProactiveItem(item.item_id, "done")}
+                          >
+                            标记已处理
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busyAction === `act-${item.item_id}`}
+                            onClick={() =>
+                              void handleActProactiveItem(item.item_id, "snooze", "30m")
+                            }
+                          >
+                            延后 30 分钟
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busyAction === `act-${item.item_id}`}
+                            onClick={() =>
+                              void handleActProactiveItem(
+                                item.item_id,
+                                "snooze",
+                                "tomorrow_morning",
+                              )
+                            }
+                          >
+                            明早 9 点提醒
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busyAction === `act-${item.item_id}`}
+                            onClick={() => void handleActProactiveItem(item.item_id, "dismiss")}
+                          >
+                            忽略
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })
+                )}
+
+                <details className="surface-card entry-details" data-testid="subscriptions-panel">
+                  <summary className="entry-summary">
+                    <div className="card-header">
+                      <span className="card-title">我的关注订阅与合作机会雷达</span>
+                      <span className="mono muted-copy">{subscriptions.length} 条订阅规则</span>
+                    </div>
+                    <span className="entry-gist">
+                      展开管理群聊机会订阅关键词与屏蔽词，自动发现合作寻源与业务商机
+                    </span>
+                  </summary>
+                  <div className="entry-body">
+                    <form
+                      className="form-stack"
+                      onSubmit={(e) => void handleAddSubscription(e)}
+                    >
+                      <div className="inline-form-grid">
+                        <div className="field-group">
+                          <label htmlFor="sub-name-input" className="field-label">
+                            订阅主题名称
+                          </label>
+                          <input
+                            id="sub-name-input"
+                            type="text"
+                            required
+                            className="text-input"
+                            placeholder="例如：独立站与海外获客合作机会"
+                            value={subName}
+                            onChange={(e) => setSubName(e.target.value)}
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="sub-query-input" className="field-label">
+                            关注意图与关键词
+                          </label>
+                          <input
+                            id="sub-query-input"
+                            type="text"
+                            required
+                            className="text-input"
+                            placeholder="例如：求推荐 找团队 合作 询价 出海 供应商 预算"
+                            value={subQuery}
+                            onChange={(e) => setSubQuery(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <div className="search-bar">
+                        <div className="search-input-wrap">
+                          <label htmlFor="sub-excl-input" className="visually-hidden">
+                            排除噪声词（可选）
+                          </label>
+                          <input
+                            id="sub-excl-input"
+                            type="text"
+                            className="text-input"
+                            placeholder="可选屏蔽词：拼团 砍价 闲聊广告"
+                            value={subExclude}
+                            onChange={(e) => setSubExclude(e.target.value)}
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          className="btn btn-primary"
+                          disabled={busyAction === "add-sub"}
+                        >
+                          {busyAction === "add-sub" ? "保存回扫中" : "添加订阅并立即回扫"}
+                        </button>
+                      </div>
+                    </form>
+
+                    {subscriptions.map((sub) => (
+                      <div key={sub.sub_id} className="msg-item">
+                        <div className="card-header">
+                          <span className="field-label">{sub.name}</span>
+                          <div className="topbar-row">
+                            <span className="mono tag-badge">命中 {sub.hit_count} 次</span>
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              onClick={() => void handleToggleSubscription(sub)}
+                            >
+                              {sub.enabled ? "已开启" : "已暂停"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-compact danger-text"
+                              onClick={() => void handleDeleteSubscription(sub.sub_id)}
+                            >
+                              删除
+                            </button>
+                          </div>
+                        </div>
+                        <p className="muted-copy">意图词：{sub.intent_query}</p>
+                        {sub.exclude_keywords && (
+                          <p className="muted-copy">排除词：{sub.exclude_keywords}</p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              </>
+            )}
+
+            {tab === "materials" && (
+              <>
+                <section className="surface-card" data-testid="materials-vault-panel">
+                  <div className="card-header">
+                    <h2 className="card-title">随手资料弹药库（秒找秒发）</h2>
+                    <span className="mono muted-copy">已索引 {materials.length} 份资料</span>
+                  </div>
+                  <p className="muted-copy">
+                    需要发公司介绍、案例 PDF、报价说明或标准话术时，输入关键词秒找，支持一键装填系统剪贴板直接粘贴发送。
+                  </p>
+                  <search>
+                    <form
+                      className="search-bar"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleSearchMaterials(materialQuery);
+                      }}
+                    >
+                      <div className="search-input-wrap">
+                        <label htmlFor="material-search-input" className="visually-hidden">
+                          秒搜随手资料
+                        </label>
+                        <input
+                          id="material-search-input"
+                          type="search"
+                          className="text-input"
+                          placeholder="按资料名、产品规格、案例或发送场景秒搜"
+                          value={materialQuery}
+                          onChange={(e) => void handleSearchMaterials(e.target.value)}
+                        />
+                      </div>
+                      <button type="submit" className="btn">
+                        <IconSearch size={16} />
+                        <span>快速查找</span>
+                      </button>
+                    </form>
+                  </search>
+                </section>
+
+                <details className="surface-card entry-details">
+                  <summary className="entry-summary">
+                    <div className="card-header">
+                      <span className="card-title">登记新资料或扫描本地资料夹</span>
+                      <span className="muted-copy">支持 PDF / 文档 / 图片 / 常用话术与链接</span>
+                    </div>
+                  </summary>
+                  <div className="entry-body">
+                    <form className="search-bar" onSubmit={(e) => void handleScanMaterialDir(e)}>
+                      <div className="search-input-wrap">
+                        <label htmlFor="scan-dir-input" className="visually-hidden">
+                          本地资料夹路径
+                        </label>
+                        <input
+                          id="scan-dir-input"
+                          type="text"
+                          className="text-input mono"
+                          placeholder="输入本地资料夹路径一键建索引，例如：~/Documents/对外资料"
+                          value={scanDirInput}
+                          onChange={(e) => setScanDirInput(e.target.value)}
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="btn"
+                        disabled={busyAction === "scan-materials"}
+                      >
+                        <IconFolder size={16} />
+                        <span>{busyAction === "scan-materials" ? "扫描中" : "扫描本地目录"}</span>
+                      </button>
+                    </form>
+
+                    <form className="form-stack" onSubmit={(e) => void handleAddMaterial(e)}>
+                      <div className="inline-form-grid">
+                        <div className="field-group">
+                          <label htmlFor="mat-title-input" className="field-label">
+                            资料标题
+                          </label>
+                          <input
+                            id="mat-title-input"
+                            type="text"
+                            required
+                            className="text-input"
+                            placeholder="例如：2026 公司简介与核心案例集"
+                            value={newMatTitle}
+                            onChange={(e) => setNewMatTitle(e.target.value)}
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="mat-kind-select" className="field-label">
+                            资料形态
+                          </label>
+                          <div className="select-wrap">
+                            <select
+                              id="mat-kind-select"
+                              className="select-control"
+                              value={newMatKind}
+                              onChange={(e) => setNewMatKind(e.target.value as MaterialKind)}
+                            >
+                              <option value="snippet">常用介绍与回复话术</option>
+                              <option value="file">本地文件（PDF / PPT / 图片）</option>
+                              <option value="link">在线演示或预约链接</option>
+                            </select>
+                            <IconChevronDown size={16} className="select-chevron" />
+                          </div>
+                        </div>
+                      </div>
+                      {newMatKind === "file" && (
+                        <div className="field-group">
+                          <label htmlFor="mat-path-input" className="field-label">
+                            本机文件完整路径
+                          </label>
+                          <input
+                            id="mat-path-input"
+                            type="text"
+                            className="text-input mono"
+                            placeholder="/Users/yourname/Documents/company-profile.pdf"
+                            value={newMatFilePath}
+                            onChange={(e) => setNewMatFilePath(e.target.value)}
+                          />
+                        </div>
+                      )}
+                      <div className="field-group">
+                        <label htmlFor="mat-content-input" className="field-label">
+                          配套发送话术或链接内容
+                        </label>
+                        <textarea
+                          id="mat-content-input"
+                          className="textarea-input"
+                          placeholder="写好随文件一起发送的礼貌开场白，或粘贴常用链接与介绍文案"
+                          value={newMatContent}
+                          onChange={(e) => setNewMatContent(e.target.value)}
+                        />
+                      </div>
+                      <div className="search-bar">
+                        <div className="search-input-wrap">
+                          <label htmlFor="mat-tags-input" className="visually-hidden">
+                            适用场景标签
+                          </label>
+                          <input
+                            id="mat-tags-input"
+                            type="text"
+                            className="text-input"
+                            placeholder="场景关键词（用于对话自动匹配）：案例 报价 介绍 破冰"
+                            value={newMatTags}
+                            onChange={(e) => setNewMatTags(e.target.value)}
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          className="btn btn-primary"
+                          disabled={busyAction === "add-material"}
+                        >
+                          {busyAction === "add-material" ? "保存中" : "保存到随手资料库"}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </details>
+
+                {materials.length === 0 ? (
+                  <section className="surface-card">
+                    <h3 className="card-title">没有匹配的随手资料</h3>
+                    <p className="body-copy">
+                      在上方登记常用文档或扫描本地资料夹后，可在此秒搜并自动匹配到主动简报卡片中。
+                    </p>
+                  </section>
+                ) : (
+                  materials.map((asset) => (
+                    <article
+                      key={asset.asset_id}
+                      className="surface-card"
+                      data-testid="material-card"
+                    >
+                      <div className="card-header">
+                        <h3 className="card-title">{asset.title}</h3>
+                        <div className="meta-row">
+                          <span className="tag-badge">
+                            {asset.kind === "file"
+                              ? "本地文件"
+                              : asset.kind === "link"
+                                ? "在线链接"
+                                : "常用话术"}
+                          </span>
+                          <span className="mono muted-copy">已使用 {asset.use_count} 次</span>
+                        </div>
+                      </div>
+                      {asset.file_path && <p className="mono muted-copy">{asset.file_path}</p>}
+                      {asset.content_or_url && <p className="body-copy">{asset.content_or_url}</p>}
+                      {asset.tags && <p className="muted-copy">匹配场景：{asset.tags}</p>}
+                      <div className="card-footer">
+                        {asset.kind === "file" && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-compact"
+                              disabled={busyAction === `stage-${asset.asset_id}`}
+                              onClick={() => void handleStageMaterialSend(asset, "clipboard_file")}
+                            >
+                              装填文件（直接粘贴发送）
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              disabled={busyAction === `stage-${asset.asset_id}`}
+                              onClick={() => void handleStageMaterialSend(asset, "reveal_finder")}
+                            >
+                              <IconFolder size={16} />
+                              <span>访达定位</span>
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          className={`btn btn-compact ${asset.kind !== "file" ? "btn-primary" : ""}`}
+                          disabled={busyAction === `stage-${asset.asset_id}`}
+                          onClick={() => void handleStageMaterialSend(asset, "copy_text")}
+                        >
+                          <IconCopy size={16} />
+                          <span>复制内容与话术</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-compact danger-text"
+                          onClick={() => void handleDeleteMaterial(asset.asset_id)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </article>
+                  ))
+                )}
+              </>
+            )}
+
             {tab === "clusters" && (
               <>
                 <div className="card-header">
@@ -2427,6 +3426,165 @@ export function App(): ReactElement {
                 <span>请输入合法的 https:// Notion 连接器地址，或留空使用预览模式。</span>
               </div>
             </div>
+
+            {proactiveSettings && (
+              <fieldset className="provider-fieldset">
+                <legend className="field-label">常驻守护、定时提醒与免打扰护栏</legend>
+                <span className="field-hint">
+                  关闭主窗口后自动驻留菜单栏/系统托盘持续巡检，合盖休眠唤醒时自动合并补发到期提醒。
+                </span>
+                <div className="provider-card">
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      className="checkbox-input"
+                      checked={proactiveSettings.daemon_enabled}
+                      onChange={(e) =>
+                        setProactiveSettings({
+                          ...proactiveSettings,
+                          daemon_enabled: e.target.checked,
+                        })
+                      }
+                    />
+                    <span>开启后台常驻增量巡检与双向防漏单守护</span>
+                  </label>
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      className="checkbox-input"
+                      checked={proactiveSettings.desktop_notifications}
+                      onChange={(e) =>
+                        setProactiveSettings({
+                          ...proactiveSettings,
+                          desktop_notifications: e.target.checked,
+                        })
+                      }
+                    />
+                    <span>到点弹出操作系统原生提醒通知</span>
+                  </label>
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      className="checkbox-input"
+                      checked={proactiveSettings.autostart_enabled}
+                      onChange={(e) =>
+                        setProactiveSettings({
+                          ...proactiveSettings,
+                          autostart_enabled: e.target.checked,
+                        })
+                      }
+                    />
+                    <span>登录系统时自动后台常驻守护（LaunchAgent）</span>
+                  </label>
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      className="checkbox-input"
+                      checked={proactiveSettings.family_bypass_quiet_hours}
+                      onChange={(e) =>
+                        setProactiveSettings({
+                          ...proactiveSettings,
+                          family_bypass_quiet_hours: e.target.checked,
+                        })
+                      }
+                    />
+                    <span>「家人与至亲」紧急消息允许穿透夜间免打扰</span>
+                  </label>
+                  <div className="inline-form-grid">
+                    <div className="field-group">
+                      <label htmlFor="quiet-start-input" className="field-label">
+                        免打扰开始时刻
+                      </label>
+                      <input
+                        id="quiet-start-input"
+                        type="text"
+                        className="text-input mono"
+                        value={proactiveSettings.quiet_hours_start}
+                        onChange={(e) =>
+                          setProactiveSettings({
+                            ...proactiveSettings,
+                            quiet_hours_start: e.target.value,
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label htmlFor="quiet-end-input" className="field-label">
+                        免打扰结束时刻
+                      </label>
+                      <input
+                        id="quiet-end-input"
+                        type="text"
+                        className="text-input mono"
+                        value={proactiveSettings.quiet_hours_end}
+                        onChange={(e) =>
+                          setProactiveSettings({
+                            ...proactiveSettings,
+                            quiet_hours_end: e.target.value,
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div className="inline-form-grid">
+                    <div className="field-group">
+                      <label htmlFor="morning-brief-input" className="field-label">
+                        每日晨报时刻
+                      </label>
+                      <input
+                        id="morning-brief-input"
+                        type="text"
+                        className="text-input mono"
+                        value={proactiveSettings.morning_brief_time}
+                        onChange={(e) =>
+                          setProactiveSettings({
+                            ...proactiveSettings,
+                            morning_brief_time: e.target.value,
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label htmlFor="customer-sla-input" className="field-label">
+                        客户未回预警（分钟）
+                      </label>
+                      <input
+                        id="customer-sla-input"
+                        type="number"
+                        min={5}
+                        max={480}
+                        className="text-input mono"
+                        value={proactiveSettings.customer_sla_minutes}
+                        onChange={(e) =>
+                          setProactiveSettings({
+                            ...proactiveSettings,
+                            customer_sla_minutes: Number(e.target.value) || 30,
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div className="field-group">
+                    <label htmlFor="mobile-alert-hook" className="field-label">
+                      离席手机紧急提醒 Webhook（可选：飞书 / 企微机器人）
+                    </label>
+                    <input
+                      id="mobile-alert-hook"
+                      type="url"
+                      className="text-input"
+                      placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                      value={proactiveSettings.mobile_alert_webhook_url}
+                      onChange={(e) =>
+                        setProactiveSettings({
+                          ...proactiveSettings,
+                          mobile_alert_webhook_url: e.target.value,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              </fieldset>
+            )}
 
             <div className="field-group">
               <span className="field-label">会话只读监听白名单</span>
