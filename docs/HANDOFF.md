@@ -9,6 +9,12 @@
 3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
 
+## 2026-12-07 · 联系人角色标记 RPC（`upsert_contact` / `list_contacts`）与渠道合作伙伴建档（checkpoint，本地全绿）
+
+- 产出：`crates/weslack-core/src/rpc.rs` 新增 `list_contacts` 与 `upsert_contact` RPC（并在 `bootstrap` 返回 `contacts`），支持标记联系人角色并在传入 `ensure_partner_session` 时自动将「合作伙伴/渠道」会话纳入白名单与 `network_nurture` 圈层；完成销售渠道合作伙伴潘立锋（`wxid_m99msmhjh5p311`）本机入库建档与竞品报价台账归档。
+- 验证：`cargo test --workspace --offline`（19/19）、`cargo build --release -p weslack-cli --offline`、`cargo check --manifest-path src-tauri/Cargo.toml --offline` 0 警告、`npm test && npm run build` PASS、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings、`factory-guard.py audit` PASS。
+- 阻碍与下一步：潘立锋今日 14:06 合并转发《Grace Qian和潘立锋18971207773的聊天记录》含 6 张未落盘报价原图，待用户允许短暂切微信前台或直接供图后补抽细目。
+
 ## 2026-12-07 · 常驻守护、事件驱动主动简报、关注订阅雷达、随手资料库与五档关系圈（checkpoint，本地全绿）
 
 - 同步引擎判定（`sync-engine.md` §1）：已判定采用单用户本地权威 **LWW + 单调递增 `proactive_rev` 实时 Delta 广播**（SQLite WAL 为唯一权威源，Tauri `weslack://proactive-delta` 与本地预览 `/api/events` SSE 驱动界面自动刷新，无需重型多端 CRDT）。

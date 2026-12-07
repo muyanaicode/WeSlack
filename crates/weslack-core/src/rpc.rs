@@ -13,8 +13,8 @@ use crate::degrade::VisualOcrDeduplicator;
 use crate::demo_seed::seed_demo_workspace;
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    ActionTodo, AnalysisEntry, AppSettings, CircleTier, CrmQuoteSummary, MaterialAsset,
-    MaterialKind, ProactiveSettings, ProactiveStatus, RawChatMessage, TodoCategory,
+    ActionTodo, AnalysisEntry, AppSettings, CircleTier, ContactEntry, CrmQuoteSummary,
+    MaterialAsset, MaterialKind, ProactiveSettings, ProactiveStatus, RawChatMessage, TodoCategory,
     WatchSubscription,
 };
 use crate::proactive::{
@@ -88,8 +88,10 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let proactive_settings = store.load_proactive_settings()?;
             let daemon_status = read_daemon_status(db_path, &store);
             let proactive_rev = store.current_proactive_rev()?;
+            let contacts = store.list_contacts()?;
             Ok(json!({
                 "sessions": sessions,
+                "contacts": contacts,
                 "active_session_id": active_sid,
                 "clusters": clusters,
                 "messages": messages,
@@ -1032,6 +1034,83 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             Ok(json!({
                 "staged": staged,
                 "materials": store.list_materials("", 60)?
+            }))
+        }
+        "list_contacts" => Ok(json!({
+            "contacts": store.list_contacts()?
+        })),
+        "upsert_contact" => {
+            let contact_id = req_str(params, "contact_id")?;
+            let display_name = req_str(params, "display_name")?;
+            let organization_hint = params
+                .get("organization_hint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let role_hint = params
+                .get("role_hint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let entry = ContactEntry {
+                contact_id: contact_id.clone(),
+                display_name: display_name.clone(),
+                organization_hint,
+                role_hint: role_hint.clone(),
+            };
+            store.upsert_contact(&entry)?;
+
+            let ensure_partner_session = params
+                .get("ensure_partner_session")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let session_title_param = params
+                .get("session_title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let circle_param = params
+                .get("circle")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_partner_role = role_hint
+                .as_deref()
+                .map(|r| r.contains("合作伙伴") || r.contains("渠道"))
+                .unwrap_or(false);
+
+            if ensure_partner_session || session_title_param.is_some() || circle_param.is_some() {
+                let existing = store.get_session(&contact_id)?;
+                let whitelisted = params
+                    .get("whitelisted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| existing.as_ref().map(|s| s.whitelisted).unwrap_or(true));
+                let title = session_title_param
+                    .map(str::to_string)
+                    .or_else(|| existing.as_ref().map(|s| s.title.clone()))
+                    .unwrap_or_else(|| match role_hint.as_deref() {
+                        Some(role) => format!("{}（{}）", display_name, role),
+                        None => display_name.clone(),
+                    });
+                store.upsert_session(&contact_id, &title, false, 2, whitelisted, false)?;
+                let target_circle = if let Some(c) = circle_param {
+                    Some(CircleTier::from_str_lossy(c))
+                } else if is_partner_role {
+                    Some(CircleTier::NetworkNurture)
+                } else {
+                    None
+                };
+                if let Some(circle) = target_circle {
+                    let _ = store.set_session_circle(&contact_id, circle, None)?;
+                }
+            }
+
+            Ok(json!({
+                "contact": entry,
+                "contacts": store.list_contacts()?,
+                "sessions": store.list_sessions()?
             }))
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),
