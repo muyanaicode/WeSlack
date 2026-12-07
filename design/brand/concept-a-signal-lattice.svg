@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Concept A: Signal Lattice — Precision 15-deg italic # channel architecture with stepped signal bars -->
+  <path fill="#000000" d="M84 36h26a8 8 0 0 1 7.8 9.8l-34 164A8 8 0 0 1 76 216H50a8 8 0 0 1-7.8-9.8l34-164A8 8 0 0 1 84 36Z"/>
+  <path fill="#000000" d="M168 36h26a8 8 0 0 1 7.8 9.8l-34 164A8 8 0 0 1 160 216h-26a8 8 0 0 1-7.8-9.8l34-164A8 8 0 0 1 168 36Z"/>
+  <rect x="34" y="80" width="188" height="28" rx="14" fill="#000000"/>
+  <rect x="34" y="148" width="188" height="28" rx="14" fill="#000000"/>
+</svg>

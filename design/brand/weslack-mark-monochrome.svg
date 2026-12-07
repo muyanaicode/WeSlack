@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>WeSlack Signal Lattice Mark</title>
+  <!-- Exact 75-degree (15-deg slant: dx=48, dy=179 -> 75.0 deg) channel conduits + horizontal signal bars -->
+  <path fill="#000000" d="M84 38h28l-48 180H36L84 38Z"/>
+  <path fill="#000000" d="M168 38h28l-48 180h-28L168 38Z"/>
+  <rect x="28" y="82" width="200" height="26" rx="13" fill="#000000"/>
+  <rect x="28" y="148" width="200" height="26" rx="13" fill="#000000"/>
+</svg>
