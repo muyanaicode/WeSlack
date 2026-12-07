@@ -1,0 +1,16 @@
+{
+  "flow": "sidecar-copilot",
+  "op": "design/screens/sidecar-copilot.op",
+  "op_sha256": "5bc9f88d009a38b8bd3c6564413bebfad63ad839559a378a724fd7f0919322d1",
+  "openpencil": "0.8.5",
+  "format": "png",
+  "exported_at": "2026-12-07T13:53:21+00:00",
+  "files": [
+    "01-Desktop Companion 1440 · Success（跨微信 #频道 工作台与双泳道检视）.png",
+    "02-Sidecar Expanded 1024 · Success（紧凑双栏频道与检视器）.png",
+    "03-Sidecar 390 · Success（窄栏贴边频道切换与话轮流）.png",
+    "04-Sidecar 390 · Empty（未选白名单会话与引导空态）.png",
+    "05-Sidecar 390 · Loading（结构化骨架屏加载态）.png",
+    "06-Sidecar 390 · Error（结构化错误码与一键自愈引导态）.png"
+  ]
+}

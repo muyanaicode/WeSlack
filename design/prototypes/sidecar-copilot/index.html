@@ -3,27 +3,92 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>WeSlack Sidecar Prototype</title>
+  <title>WeSlack Desktop &amp; Sidecar Prototype (OpenDesign Validation)</title>
   <link rel="stylesheet" href="../../tokens.css" />
   <style>
-    body { margin: 0; font-family: var(--font-sans); background: var(--color-bg); color: var(--color-text); padding: var(--space-3); }
-    .shell { max-width: 390px; margin: 0 auto; display: grid; gap: var(--space-3); }
-    .card { background: var(--color-surface); border: var(--border-hairline) solid var(--color-border); border-radius: var(--radius-lg); padding: var(--space-3); }
-    h1 { font-size: var(--font-size-lg); margin: 0; }
-    h2 { font-size: var(--font-size-md); margin: 0 0 var(--space-1); }
-    p { font-size: var(--font-size-sm); margin: 0; color: var(--color-text-secondary); line-height: var(--line-height-body); }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: var(--font-sans); background: var(--color-bg); color: var(--color-text); }
+    .app-frame { max-width: var(--layout-workspace-max); margin: 0 auto; min-height: 100dvh; display: flex; flex-direction: column; }
+    .topbar { background: var(--color-surface); border-bottom: var(--border-hairline) solid var(--color-border); padding: var(--space-2) var(--space-4); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+    .brand { display: inline-flex; align-items: center; gap: var(--space-2); font-weight: var(--font-weight-semibold); font-size: var(--font-size-md); letter-spacing: var(--letter-spacing-display); }
+    .pill { display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); font-size: var(--font-size-xs); background: var(--color-accent-soft); color: var(--color-accent); font-weight: var(--font-weight-medium); }
+    .trust-pill { background: var(--color-surface-subtle); color: var(--color-text-secondary); border: var(--border-hairline) solid var(--color-border); }
+    .tab-strip { background: var(--color-surface); border-bottom: var(--border-hairline) solid var(--color-border); padding: 0 var(--space-4); display: flex; gap: var(--space-1); overflow-x: auto; }
+    .tab { padding: var(--space-2) var(--space-2-5); font-size: var(--font-size-sm); color: var(--color-text-secondary); border-bottom: 2px solid transparent; white-space: nowrap; font-weight: var(--font-weight-medium); }
+    .tab.active { color: var(--color-accent); border-bottom-color: var(--color-accent); }
+    .workspace { display: grid; grid-template-columns: 1fr; flex: 1; }
+    @media (min-width: 1024px) { .workspace { grid-template-columns: var(--channel-rail-width) 1fr; } }
+    .sidebar { background: var(--color-surface-subtle); border-right: var(--border-hairline) solid var(--color-border); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); }
+    .rail-head { font-size: var(--font-size-xs); font-weight: var(--font-weight-semibold); color: var(--color-text-secondary); text-transform: uppercase; letter-spacing: var(--letter-spacing-caps); margin-top: var(--space-2); }
+    .chan { display: flex; justify-content: space-between; padding: var(--space-1-5) var(--space-2); border-radius: var(--radius-sm); font-size: var(--font-size-sm); color: var(--color-text); }
+    .chan.active { background: var(--color-accent-soft); color: var(--color-accent); font-weight: var(--font-weight-semibold); }
+    .main { padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
+    .card { background: var(--color-surface); border: var(--border-hairline) solid var(--color-border); border-radius: var(--radius-lg); padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-2); box-shadow: var(--shadow-sm); }
+    .card-lane-backchannel { border-inline-start: var(--space-1) solid var(--color-warning); }
+    .card-proposal { border: var(--border-thin) solid var(--color-accent); background: var(--color-accent-soft); }
+    .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+    .title { font-size: var(--font-size-md); font-weight: var(--font-weight-semibold); margin: 0; }
+    .muted { font-size: var(--font-size-xs); color: var(--color-text-secondary); margin: 0; }
+    .btn-primary { border: none; background: var(--color-accent); color: var(--color-accent-contrast); padding: var(--space-1-5) var(--space-3); border-radius: var(--radius-sm); font-size: var(--font-size-sm); font-weight: var(--font-weight-medium); }
   </style>
 </head>
 <body>
-  <main class="shell">
-    <header class="card">
-      <h1>WeSlack 认知侧边栏原型</h1>
-      <p>用于验证 390px 贴边窄栏下「话题聚类 → 原话定位 → 一键推送飞书」三步交互动线。</p>
+  <div class="app-frame">
+    <header class="topbar">
+      <div class="row">
+        <span class="brand">WeSlack</span>
+        <span class="pill">常驻守护中 · 待关注 11</span>
+        <span class="pill trust-pill">本机离线处理 · 原始记录不离机 · local-rule-v2</span>
+      </div>
+      <div class="row">
+        <span class="pill trust-pill">检索 ⌘K</span>
+        <span class="pill trust-pill">立即巡检</span>
+      </div>
     </header>
-    <article class="card">
-      <h2>宁波港 FOB 报价与柜期确认</h2>
-      <p>核心结论：40HQ 单价锁定 USD 1,850，待周三前确认船期截关时间。</p>
-    </article>
-  </main>
+    <nav class="tab-strip" aria-label="功能视图">
+      <span class="tab active">#频道 14</span>
+      <span class="tab">主动简报 11 ⌘2</span>
+      <span class="tab">随手资料 0 ⌘3</span>
+      <span class="tab">话题聚类 2 ⌘4</span>
+      <span class="tab">粘贴深析 3 ⌘5</span>
+      <span class="tab">行动待办 2 ⌘6</span>
+      <span class="tab">混合检索 144 ⌘7</span>
+    </nav>
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="rail-head">新线索分诊</div>
+        <div class="chan"><span># 待归属收件箱</span><span>14</span></div>
+        <div class="rail-head">客户与商机</div>
+        <div class="chan active"><span># 枣阳军创</span><span>2</span></div>
+        <div class="chan"><span># 湖北新德晟</span><span>2</span></div>
+        <div class="chan"><span># 媒体汇CLUB发起人老陈</span><span>6</span></div>
+        <div class="rail-head">伙伴与协同</div>
+        <div class="chan"><span># 潘立锋 · 渠道协同</span><span>5</span></div>
+      </aside>
+      <main class="main">
+        <section class="card">
+          <div class="row">
+            <h1 class="title"># 枣阳军创</h1>
+            <span class="pill">zyjcxs.com</span>
+          </div>
+          <p class="muted">识别锚点：企业域名 zyjcxs.com · 企业简称 枣阳军创 · 外部联系人 Grace Qian · + 添加锚点</p>
+        </section>
+        <section class="card card-proposal">
+          <div class="row">
+            <h2 class="title">发现未建档企业线索 · 确认后一键建档并拉回同主题片段</h2>
+            <button class="btn-primary" type="button">一键建档并归位</button>
+          </div>
+          <p class="muted">同时绑定联系人 Grace Qian，绝不静默误并陌生客户。</p>
+        </section>
+        <article class="card card-lane-backchannel">
+          <div class="row">
+            <h2 class="title">潘立锋：[合并转发摘要] Grace Qian和潘立锋的聊天记录</h2>
+            <span class="muted">幕后底牌 · 12/07 14:06 · 2 条</span>
+          </div>
+          <p class="muted">归属依据：命中客户联系人 Grace Qian · 支持展开原话与单句拆出话轮。</p>
+        </article>
+      </main>
+    </div>
+  </div>
 </body>
 </html>

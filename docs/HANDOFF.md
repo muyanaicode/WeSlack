@@ -6,8 +6,16 @@
 
 1. `cargo test --workspace && cargo check --manifest-path src-tauri/Cargo.toml`：验证 `~/.local/bin/wechat-vault` 只读适配与默认 `whitelisted=false` 隔离、四类降级占位、SQLite `jieba-rs` FTS5 + 向量 RRF 检索（2000 条 `7.87ms` / 实测 `0.68ms`）、`0700/0600` 权限、窗口几何贴边与飞书/Notion 回环推送。
 2. `npm test && npm run build`：验证 TypeScript 严格模式、`src/catalog/plans.json` 唯一事实源渲染、Vite 生产构建与本地 RPC 端到端桥接测试。
-3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
+3. `./.design-workflow/bin/design doctor --strict`：核验 167 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
+
+## 2026-12-07 · 硅谷级 App Icon、三工具 UI/UX 设计与原生客户端视觉体验升级（checkpoint，本地全绿）
+
+- AI Native 公司组织补齐：在 `~/.agents/company/` 与 `~/Dev/ai-native-core/` 正式设立并激活第 5 支自主团队 `design_studio`（设计与品牌中心，新增 `product-designer` UI/UX、`industrial-designer` 工业设计、`design-reviewer` 体验评审 3 个平台无关角色并激活 `brand-designer`，26/26 角色与 52/52 运行时清单通过校验，`company_daemon.py --tick` 实跑 5 团队与 `design_craft` 探针 `1.0`，`task-wall.html` 与 `staff-weekly.md` 同步刷新 `5/5`）。
+- 品牌与三工具设计：安装 `kaankiziltug/logo-design-skill`（`skill-lint` 0 错 0 警），产出 3 套几何方案对比图、`weslack-mark-monochrome.svg`（100/100）及 Apple macOS HIG 1024×1024 平涂四向交织 `#` 图标 `weslack-app-icon.svg`（91/100，含暗色 Dock 细描边），替换 `src-tauri/icons/icon.png` 并生成 136 KB Retina `AppIcon.icns`；协同 Google Stitch（`design/prototypes/stitch/`）、OpenDesign（`design/prototypes/sidecar-copilot/`、`design/DESIGN.md`）与 OpenPencil（`design/screens/sidecar-copilot.op` + 6 张导出评审板）完成高保真演进。
+- 生产 UI 升级与独立硅谷评审打磨：重构 `design/tokens.css`（167 Token、WCAG AA 亮色主绿 `#04783b` 与暗色品牌瓦片 `#0f1714`）、`src/components/Icons.tsx`（1:1 复刻 App Icon 编织方向的 `BrandLogoMark`）、`src/styles/app.css` 与 `src/App.tsx`（单行紧凑顶栏 + 可点击数据流向锁胶囊 + `⌘K` / `⌘1..⌘7` 快捷键 + 桌面青绿底边标签栏 + 内凹左侧频道栏 + 快速筛选 + 可折叠添加锚点 + 卡片底栏单行 30px 下拉框 + 骨架屏）；经独立硅谷设计评审并完成全部 3 项高杠杆打磨后重编安装 `/Applications/WeSlack.app` 并静默重启常驻（PID `87127`），实机截屏核验 3 张话轮卡首屏完整呈现。
+- 门禁：`cargo test --workspace --offline`（21/21）、`cargo build --release --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol --offline` 0 警告、`npm test`（3/3 E2E + `lint-invariants` 0 违规 + `--selftest` 13/13）& `npm run build` PASS、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings。
+- 下一步：如需在团队评审中复用 `design/exports/sidecar-copilot/` 静态导出板，可补充 OpenPencil 节点字体绑定并重导；日常直接使用 `/Applications/WeSlack.app` 常驻工作台。
 
 ## 2026-12-07 · 原生 macOS 桌面客户端 `WeSlack.app` 打包安装与单核常驻上线（checkpoint，本地全绿）
 

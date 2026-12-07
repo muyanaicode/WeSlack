@@ -1,70 +1,241 @@
 {
   "version": "0.8.5",
-  "name": "WeSlack Sidecar Copilot",
+  "name": "WeSlack Cross-Channel Cognitive Desktop",
+  "variables": {
+    "color-bg": { "type": "color", "value": "#f6f7f8" },
+    "color-surface": { "type": "color", "value": "#ffffff" },
+    "color-surface-subtle": { "type": "color", "value": "#eef1f3" },
+    "color-text": { "type": "color", "value": "#14171a" },
+    "color-text-secondary": { "type": "color", "value": "#525960" },
+    "color-accent": { "type": "color", "value": "#058843" },
+    "color-brand-mark": { "type": "color", "value": "#07c160" },
+    "color-warning": { "type": "color", "value": "#b35c00" },
+    "color-danger": { "type": "color", "value": "#c92a2a" }
+  },
   "pages": [
     {
       "id": "page-sidecar-main",
-      "name": "Sidecar Copilot Flows",
+      "name": "WeSlack Desktop & Sidecar Flows",
       "children": [
         {
-          "id": "frame-390-success",
+          "id": "frame-1440-success",
           "type": "frame",
-          "name": "Sidecar 390 · Success（话题聚类与待办正常态）",
+          "name": "Desktop Companion 1440 · Success（跨微信 #频道 工作台与双泳道检视）",
           "x": 0,
           "y": 0,
-          "width": 390,
-          "height": 844,
-          "children": []
-        },
-        {
-          "id": "frame-390-empty",
-          "type": "frame",
-          "name": "Sidecar 390 · Empty（未选白名单会话空态）",
-          "x": 440,
-          "y": 0,
-          "width": 390,
-          "height": 844,
-          "children": []
-        },
-        {
-          "id": "frame-390-loading",
-          "type": "frame",
-          "name": "Sidecar 390 · Loading（混合索引与聚类加载态）",
-          "x": 880,
-          "y": 0,
-          "width": 390,
-          "height": 844,
-          "children": []
-        },
-        {
-          "id": "frame-390-error",
-          "type": "frame",
-          "name": "Sidecar 390 · Error（结构化错误码与自愈引导态）",
-          "x": 1320,
-          "y": 0,
-          "width": 390,
-          "height": 844,
-          "children": []
+          "width": 1440,
+          "height": 900,
+          "fill": [{ "type": "solid", "color": "#f6f7f8" }],
+          "children": [
+            {
+              "id": "d1440-topbar",
+              "type": "frame",
+              "name": "Unified Command Bar",
+              "x": 0,
+              "y": 0,
+              "width": 1440,
+              "height": 52,
+              "fill": [{ "type": "solid", "color": "#ffffff" }],
+              "children": [
+                { "id": "d1440-logo", "type": "rectangle", "name": "WeSlack Signal Lattice Emblem", "x": 20, "y": 14, "width": 24, "height": 24, "cornerRadius": 6, "fill": [{ "type": "solid", "color": "#0f1714" }] },
+                { "id": "d1440-title", "type": "text", "name": "Brand Wordmark", "x": 52, "y": 15, "content": "WeSlack", "fontSize": 16, "fontWeight": 600, "fill": [{ "type": "solid", "color": "#14171a" }] },
+                { "id": "d1440-status", "type": "text", "name": "Daemon Status Pill", "x": 132, "y": 17, "content": "常驻守护中 · 待关注 11", "fontSize": 12, "fontWeight": 500, "fill": [{ "type": "solid", "color": "#058843" }] },
+                { "id": "d1440-trust", "type": "text", "name": "Inline Local Privacy Trust Pill", "x": 296, "y": 17, "content": "本机离线处理 · 原始记录不离机 · local-rule-v2", "fontSize": 12, "fontWeight": 400, "fill": [{ "type": "solid", "color": "#525960" }] },
+                { "id": "d1440-cmdk", "type": "text", "name": "Quick Command Search", "x": 1160, "y": 17, "content": "检索 ⌘K   巡检   设置   帮助", "fontSize": 12, "fontWeight": 500, "fill": [{ "type": "solid", "color": "#525960" }] }
+              ]
+            },
+            {
+              "id": "d1440-tabstrip",
+              "type": "frame",
+              "name": "Segmented View Strip",
+              "x": 0,
+              "y": 52,
+              "width": 1440,
+              "height": 40,
+              "fill": [{ "type": "solid", "color": "#ffffff" }],
+              "children": [
+                { "id": "d1440-tabs-text", "type": "text", "name": "7 Workspace Tabs", "x": 20, "y": 11, "content": "#频道 14    主动简报 11 ⌘2    随手资料 0 ⌘3    话题聚类 2 ⌘4    粘贴深析 3 ⌘5    行动待办 2 ⌘6    混合检索 144 ⌘7", "fontSize": 13, "fontWeight": 500, "fill": [{ "type": "solid", "color": "#14171a" }] }
+              ]
+            },
+            {
+              "id": "d1440-sidebar",
+              "type": "frame",
+              "name": "Recessed Channel Sidebar",
+              "x": 0,
+              "y": 92,
+              "width": 256,
+              "height": 808,
+              "fill": [{ "type": "solid", "color": "#eef1f3" }],
+              "children": [
+                { "id": "d1440-rail-head", "type": "text", "name": "Rail Title", "x": 16, "y": 16, "content": "跨会话话题频道   + 新建", "fontSize": 12, "fontWeight": 600, "fill": [{ "type": "solid", "color": "#525960" }] },
+                { "id": "d1440-filter", "type": "rectangle", "name": "Channel Filter Input", "x": 16, "y": 42, "width": 224, "height": 32, "cornerRadius": 6, "fill": [{ "type": "solid", "color": "#ffffff" }] },
+                { "id": "d1440-triage", "type": "text", "name": "Triage Inbox Nav", "x": 20, "y": 92, "content": "# 待归属收件箱   14", "fontSize": 13, "fontWeight": 600, "fill": [{ "type": "solid", "color": "#b35c00" }] },
+                { "id": "d1440-active-ch", "type": "rectangle", "name": "Active Channel Highlight", "x": 12, "y": 136, "width": 232, "height": 34, "cornerRadius": 6, "fill": [{ "type": "solid", "color": "#dff3e7" }] },
+                { "id": "d1440-active-lbl", "type": "text", "name": "Active Channel Label", "x": 22, "y": 145, "content": "# 枣阳军创   2", "fontSize": 13, "fontWeight": 600, "fill": [{ "type": "solid", "color": "#058843" }] },
+                { "id": "d1440-ch-2", "type": "text", "name": "Channel 2", "x": 22, "y": 182, "content": "# 湖北新德晟   2", "fontSize": 13, "fontWeight": 500, "fill": [{ "type": "solid", "color": "#14171a" }] },
+                { "id": "d1440-ch-3", "type": "text", "name": "Channel 3", "x": 22, "y": 216, "content": "# 潘立锋 · 渠道协同   5", "fontSize": 13, "fontWeight": 500, "fill": [{ "type": "solid", "color": "#14171a" }] }
+              ]
+            },
+            {
+              "id": "d1440-main",
+              "type": "frame",
+              "name": "Elevated Channel Inspector",
+              "x": 280,
+              "y": 112,
+              "width": 1136,
+              "height": 768,
+              "fill": [{ "type": "solid", "color": "#f6f7f8" }],
+              "children": [
+                {
+                  "id": "d1440-header-card",
+                  "type": "frame",
+                  "name": "Channel Header & Inline Anchors",
+                  "x": 0,
+                  "y": 0,
+                  "width": 1136,
+                  "height": 112,
+                  "cornerRadius": 14,
+                  "fill": [{ "type": "solid", "color": "#ffffff" }],
+                  "children": [
+                    { "id": "d1440-ch-h1", "type": "text", "name": "Channel Title", "x": 20, "y": 18, "content": "# 枣阳军创   客户与商机 · zyjcxs.com", "fontSize": 16, "fontWeight": 600, "fill": [{ "type": "solid", "color": "#14171a" }] },
+                    { "id": "d1440-anchors", "type": "text", "name": "Inline Anchor Chips", "x": 20, "y": 58, "content": "企业域名：zyjcxs.com   企业简称：枣阳军创   外部联系人：Grace Qian   + 添加锚点", "fontSize": 12, "fontWeight": 400, "fill": [{ "type": "solid", "color": "#525960" }] }
+                  ]
+                },
+                {
+                  "id": "d1440-proposal-card",
+                  "type": "frame",
+                  "name": "Decision 2.B Triage Proposal Card",
+                  "x": 0,
+                  "y": 128,
+                  "width": 1136,
+                  "height": 126,
+                  "cornerRadius": 14,
+                  "fill": [{ "type": "solid", "color": "#eaf8f0" }],
+                  "children": [
+                    { "id": "d1440-prop-h", "type": "text", "name": "Proposal Headline", "x": 20, "y": 18, "content": "发现未建档企业线索 · 确认后一键建档并拉回同主题片段   zyjcxs.com", "fontSize": 13, "fontWeight": 600, "fill": [{ "type": "solid", "color": "#058843" }] },
+                    { "id": "d1440-prop-cta", "type": "rectangle", "name": "Primary Confirm CTA", "x": 960, "y": 54, "width": 156, "height": 34, "cornerRadius": 4, "fill": [{ "type": "solid", "color": "#058843" }] },
+                    { "id": "d1440-prop-cta-t", "type": "text", "name": "Primary CTA Label", "x": 988, "y": 63, "content": "一键建档并归位", "fontSize": 13, "fontWeight": 600, "fill": [{ "type": "solid", "color": "#ffffff" }] }
+                  ]
+                },
+                {
+                  "id": "d1440-span-card",
+                  "type": "frame",
+                  "name": "Backchannel Deal Span Card",
+                  "x": 0,
+                  "y": 270,
+                  "width": 1136,
+                  "height": 180,
+                  "cornerRadius": 14,
+                  "fill": [{ "type": "solid", "color": "#ffffff" }],
+                  "children": [
+                    { "id": "d1440-lane-rail", "type": "rectangle", "name": "Amber Backchannel Accent", "x": 0, "y": 0, "width": 4, "height": 180, "fill": [{ "type": "solid", "color": "#b35c00" }] },
+                    { "id": "d1440-span-h", "type": "text", "name": "Span Headline", "x": 20, "y": 18, "content": "潘立锋：[合并转发摘要] Grace Qian和潘立锋的聊天记录   幕后底牌 · 12/07 14:06", "fontSize": 14, "fontWeight": 600, "fill": [{ "type": "solid", "color": "#14171a" }] },
+                    { "id": "d1440-span-meta", "type": "text", "name": "Binding Rationale", "x": 20, "y": 52, "content": "归属依据：命中客户联系人 Grace Qian · 支持展开全部原话与单句拆出话轮", "fontSize": 12, "fontWeight": 400, "fill": [{ "type": "solid", "color": "#525960" }] }
+                  ]
+                }
+              ]
+            }
+          ]
         },
         {
           "id": "frame-1024-success",
           "type": "frame",
-          "name": "Sidecar Expanded 1024 · Success（双栏聚类与上下文对照）",
+          "name": "Sidecar Expanded 1024 · Success（紧凑双栏频道与检视器）",
           "x": 0,
-          "y": 920,
+          "y": 960,
           "width": 1024,
           "height": 768,
-          "children": []
+          "fill": [{ "type": "solid", "color": "#f6f7f8" }],
+          "children": [
+            { "id": "d1024-top", "type": "rectangle", "name": "Compact Unified Header", "x": 0, "y": 0, "width": 1024, "height": 88, "fill": [{ "type": "solid", "color": "#ffffff" }] },
+            { "id": "d1024-rail", "type": "rectangle", "name": "236px Recessed Rail", "x": 0, "y": 88, "width": 236, "height": 680, "fill": [{ "type": "solid", "color": "#eef1f3" }] },
+            { "id": "d1024-main", "type": "rectangle", "name": "Channel Timeline Surface", "x": 252, "y": 104, "width": 756, "height": 648, "cornerRadius": 14, "fill": [{ "type": "solid", "color": "#ffffff" }] }
+          ]
         },
         {
-          "id": "frame-1440-success",
+          "id": "frame-390-success",
           "type": "frame",
-          "name": "Desktop Companion 1440 · Success（贴靠桌面窗口全景检视）",
+          "name": "Sidecar 390 · Success（窄栏贴边频道切换与话轮流）",
           "x": 0,
-          "y": 1760,
-          "width": 1440,
-          "height": 900,
-          "children": []
+          "y": 1780,
+          "width": 390,
+          "height": 844,
+          "fill": [{ "type": "solid", "color": "#f6f7f8" }],
+          "children": [
+            { "id": "m390-top", "type": "rectangle", "name": "Mobile Header", "x": 12, "y": 12, "width": 366, "height": 84, "cornerRadius": 14, "fill": [{ "type": "solid", "color": "#ffffff" }] },
+            { "id": "m390-switcher", "type": "rectangle", "name": "Mobile Channel Switcher", "x": 12, "y": 108, "width": 366, "height": 72, "cornerRadius": 14, "fill": [{ "type": "solid", "color": "#ffffff" }] },
+            { "id": "m390-card", "type": "rectangle", "name": "Deal Span Card", "x": 12, "y": 192, "width": 366, "height": 220, "cornerRadius": 14, "fill": [{ "type": "solid", "color": "#ffffff" }] }
+          ]
+        },
+        {
+          "id": "frame-390-empty",
+          "type": "frame",
+          "name": "Sidecar 390 · Empty（未选白名单会话与引导空态）",
+          "x": 440,
+          "y": 1780,
+          "width": 390,
+          "height": 844,
+          "fill": [{ "type": "solid", "color": "#f6f7f8" }],
+          "children": [
+            {
+              "id": "e390-card",
+              "type": "frame",
+              "name": "Empty State Card",
+              "x": 16,
+              "y": 140,
+              "width": 358,
+              "height": 200,
+              "cornerRadius": 14,
+              "fill": [{ "type": "solid", "color": "#ffffff" }],
+              "children": [
+                { "id": "e390-h", "type": "text", "name": "Empty Headline", "x": 20, "y": 24, "content": "尚未选择监听中的工作群", "fontSize": 15, "fontWeight": 600, "fill": [{ "type": "solid", "color": "#14171a" }] },
+                { "id": "e390-p", "type": "text", "name": "Empty Description", "x": 20, "y": 58, "content": "请在上方或抽屉中授权至少一个白名单会话，自动按 #频道 聚合跨群话轮。", "fontSize": 13, "fontWeight": 400, "fill": [{ "type": "solid", "color": "#525960" }] }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "frame-390-loading",
+          "type": "frame",
+          "name": "Sidecar 390 · Loading（结构化骨架屏加载态）",
+          "x": 880,
+          "y": 1780,
+          "width": 390,
+          "height": 844,
+          "fill": [{ "type": "solid", "color": "#f6f7f8" }],
+          "children": [
+            { "id": "l390-card", "type": "rectangle", "name": "Skeleton Card Shell", "x": 16, "y": 140, "width": 358, "height": 180, "cornerRadius": 14, "fill": [{ "type": "solid", "color": "#ffffff" }] },
+            { "id": "l390-bar-1", "type": "rectangle", "name": "Skeleton Headline Bar", "x": 36, "y": 168, "width": 180, "height": 16, "cornerRadius": 4, "fill": [{ "type": "solid", "color": "#eef1f3" }] },
+            { "id": "l390-bar-2", "type": "rectangle", "name": "Skeleton Body Bar 1", "x": 36, "y": 200, "width": 318, "height": 12, "cornerRadius": 4, "fill": [{ "type": "solid", "color": "#eef1f3" }] },
+            { "id": "l390-bar-3", "type": "rectangle", "name": "Skeleton Body Bar 2", "x": 36, "y": 224, "width": 240, "height": 12, "cornerRadius": 4, "fill": [{ "type": "solid", "color": "#eef1f3" }] }
+          ]
+        },
+        {
+          "id": "frame-390-error",
+          "type": "frame",
+          "name": "Sidecar 390 · Error（结构化错误码与一键自愈引导态）",
+          "x": 1320,
+          "y": 1780,
+          "width": 390,
+          "height": 844,
+          "fill": [{ "type": "solid", "color": "#f6f7f8" }],
+          "children": [
+            {
+              "id": "err390-banner",
+              "type": "frame",
+              "name": "Self-Healing Error Banner",
+              "x": 16,
+              "y": 140,
+              "width": 358,
+              "height": 180,
+              "cornerRadius": 14,
+              "fill": [{ "type": "solid", "color": "#fff5f5" }],
+              "children": [
+                { "id": "err390-code", "type": "text", "name": "Error Code", "x": 20, "y": 22, "content": "异常自愈提示（ERR_SESSION_NOT_WHITELISTED）", "fontSize": 13, "fontWeight": 600, "fill": [{ "type": "solid", "color": "#c92a2a" }] },
+                { "id": "err390-cta", "type": "rectangle", "name": "Authorize CTA", "x": 20, "y": 118, "width": 168, "height": 34, "cornerRadius": 4, "fill": [{ "type": "solid", "color": "#058843" }] }
+              ]
+            }
+          ]
         }
       ]
     }

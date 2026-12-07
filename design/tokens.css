@@ -31,7 +31,13 @@
   --color-brand-mark-light: #07c160;
   --color-brand-mark-dark: #22d376;
 
-  --color-accent-light: #058843;
+  --color-brand-tile-light: #0f1714;
+  --color-brand-tile-dark: #0f1714;
+
+  --color-brand-conduit-light: #f8fafc;
+  --color-brand-conduit-dark: #f1f3f5;
+
+  --color-accent-light: #04783b;
   --color-accent-dark: #22d376;
 
   --color-accent-hover-light: #046e36;
@@ -71,6 +77,8 @@
   --color-border: var(--color-border-light);
   --color-border-strong: var(--color-border-strong-light);
   --color-brand-mark: var(--color-brand-mark-light);
+  --color-brand-tile: var(--color-brand-tile-light);
+  --color-brand-conduit: var(--color-brand-conduit-light);
   --color-accent: var(--color-accent-light);
   --color-accent-hover: var(--color-accent-hover-light);
   --color-accent-contrast: var(--color-accent-contrast-light);
@@ -116,7 +124,13 @@
 
   --size-px: 1px;
   --size-dot: 6px;
+  --size-tab-indicator: 2px;
   --size-icon-sm: 16px;
+  --size-brand-mark: 22px;
+  --size-skeleton-h: 14px;
+  --size-skeleton-h-lg: 20px;
+  --size-skeleton-w-md: 64%;
+  --size-skeleton-w-sm: 42%;
   --control-height-xs: 30px;
   --control-height-sm: 32px;
   --control-height-md: 34px;
@@ -124,7 +138,7 @@
 
   --layout-max-width: 960px;
   --layout-workspace-max: 1180px;
-  --channel-rail-width: 236px;
+  --channel-rail-width: 248px;
   --layout-single-max: 640px;
   --layout-scroll-max: 440px;
   --dialog-max-width: 500px;
@@ -164,6 +178,8 @@
     --color-border: var(--color-border-dark);
     --color-border-strong: var(--color-border-strong-dark);
     --color-brand-mark: var(--color-brand-mark-dark);
+    --color-brand-tile: var(--color-brand-tile-dark);
+    --color-brand-conduit: var(--color-brand-conduit-dark);
     --color-accent: var(--color-accent-dark);
     --color-accent-hover: var(--color-accent-hover-dark);
     --color-accent-contrast: var(--color-accent-contrast-dark);
@@ -190,6 +206,8 @@
     --color-border: light-dark(var(--color-border-light), var(--color-border-dark));
     --color-border-strong: light-dark(var(--color-border-strong-light), var(--color-border-strong-dark));
     --color-brand-mark: light-dark(var(--color-brand-mark-light), var(--color-brand-mark-dark));
+    --color-brand-tile: light-dark(var(--color-brand-tile-light), var(--color-brand-tile-dark));
+    --color-brand-conduit: light-dark(var(--color-brand-conduit-light), var(--color-brand-conduit-dark));
     --color-accent: light-dark(var(--color-accent-light), var(--color-accent-dark));
     --color-accent-hover: light-dark(var(--color-accent-hover-light), var(--color-accent-hover-dark));
     --color-accent-contrast: light-dark(var(--color-accent-contrast-light), var(--color-accent-contrast-dark));
@@ -210,6 +228,8 @@ html[data-theme="light"] {
 
 html[data-theme="dark"] {
   color-scheme: dark;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 16px 36px rgba(0, 0, 0, 0.52);
 }
 
 @media (prefers-reduced-motion: reduce) {

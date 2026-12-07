@@ -8,6 +8,7 @@ import {
   type ReactElement,
 } from "react";
 import {
+  BrandLogoMark,
   IconAlert,
   IconBell,
   IconChevronDown,
@@ -17,6 +18,7 @@ import {
   IconHash,
   IconHelp,
   IconLock,
+  IconPlus,
   IconRefresh,
   IconSearch,
   IconSendExternal,
@@ -210,6 +212,7 @@ function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState {
 }
 
 function describeDataDestination(ps: PublicProviderSettings | null): {
+  shortText: string;
   text: string;
   remote: boolean;
 } {
@@ -217,6 +220,9 @@ function describeDataDestination(ps: PublicProviderSettings | null): {
     const hasLoopback = Boolean(ps?.providers.local.base_url.trim());
     const modelName = ps?.active_model || "local-rule-v2";
     return {
+      shortText: hasLoopback
+        ? `本机回环 · ${ps?.destination_host ?? "127.0.0.1"}`
+        : `本机离线 · ${modelName}`,
       text: hasLoopback
         ? `数据流向：仅在本机回环接口处理（${ps?.destination_host ?? "127.0.0.1"} / ${modelName}），原始文本与微信记录不出本机。`
         : `数据流向：仅在本机离线处理（内置规则引擎 ${modelName}），任何文本与微信记录均不离开本机。`,
@@ -227,6 +233,7 @@ function describeDataDestination(ps: PublicProviderSettings | null): {
   const host = ps.destination_host ?? "尚未填写接口地址";
   const modelSuffix = ps.active_model ? `（${ps.active_model}）` : "";
   return {
+    shortText: `远程脱敏 · ${host}`,
     text: `数据流向：分析文本经本地脱敏后发送至${slotLabel} ${host}${modelSuffix} 推理，微信原始库仍留存本机。`,
     remote: true,
   };
@@ -339,6 +346,8 @@ export function App(): ReactElement {
   const [proposalNames, setProposalNames] = useState<Record<string, string>>({});
   const [proposalBindPeople, setProposalBindPeople] = useState<Record<string, boolean>>({});
   const [showCreateChannel, setShowCreateChannel] = useState<boolean>(false);
+  const [showAddAnchor, setShowAddAnchor] = useState<boolean>(false);
+  const [channelFilter, setChannelFilter] = useState<string>("");
   const [newChannelName, setNewChannelName] = useState<string>("");
   const [newChannelDomain, setNewChannelDomain] = useState<string>("");
   const [newAnchorType, setNewAnchorType] = useState<AnchorType>("domain");
@@ -415,6 +424,7 @@ export function App(): ReactElement {
   const pasteFormRef = useRef<HTMLFormElement | null>(null);
   const pasteTextRef = useRef<HTMLTextAreaElement | null>(null);
   const providerFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const archiveTimerRef = useRef<number | undefined>(undefined);
 
   const settingsTitleId = useId();
@@ -456,6 +466,58 @@ export function App(): ReactElement {
       root.dataset.theme = themePref;
     }
   }, [themePref]);
+
+  useEffect(() => {
+    const tabOrder: ActiveTab[] = [
+      "channels",
+      "pulse",
+      "materials",
+      "clusters",
+      "deep",
+      "todos",
+      "search",
+    ];
+    const onGlobalKeyDown = (ev: globalThis.KeyboardEvent) => {
+      if (ev.isComposing || (!ev.metaKey && !ev.ctrlKey) || ev.altKey) return;
+      if (
+        settingsDialogRef.current?.open ||
+        helpDialogRef.current?.open ||
+        cloudDialogRef.current?.open
+      ) {
+        return;
+      }
+      const key = ev.key.toLowerCase();
+      if (key === "k") {
+        ev.preventDefault();
+        setTab("search");
+        setContextExpanded(false);
+        window.setTimeout(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }, 0);
+        return;
+      }
+      const target = ev.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (inEditable) return;
+      const num = Number(ev.key);
+      if (num >= 1 && num <= tabOrder.length) {
+        ev.preventDefault();
+        const nextTab = tabOrder[num - 1];
+        setTab(nextTab);
+        if (nextTab !== "clusters") {
+          setContextExpanded(false);
+        }
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, []);
 
   const loadBootstrap = async (autoSeed = true) => {
     const params = new URLSearchParams(window.location.search);
@@ -1674,10 +1736,27 @@ export function App(): ReactElement {
   const businessChannels = channels.filter(
     (c) => c.channel_id !== TRIAGE_INBOX_CHANNEL_ID && c.kind !== "family_private",
   );
-  const customerChannels = channels.filter((c) => c.kind === "customer_deal");
-  const partnerChannels = channels.filter((c) => c.kind === "partner_ops");
-  const radarChannels = channels.filter((c) => c.kind === "topic_radar");
-  const familyChannels = channels.filter((c) => c.kind === "family_private");
+  const normalizedChannelFilter = channelFilter.trim().toLowerCase();
+  const matchesChannelFilter = (ch: VirtualChannel): boolean => {
+    if (!normalizedChannelFilter) return true;
+    return (
+      ch.display_name.toLowerCase().includes(normalizedChannelFilter) ||
+      (ch.primary_domain?.toLowerCase().includes(normalizedChannelFilter) ?? false) ||
+      ch.anchors.some((a) => a.anchor_value.toLowerCase().includes(normalizedChannelFilter))
+    );
+  };
+  const customerChannels = channels.filter(
+    (c) => c.kind === "customer_deal" && matchesChannelFilter(c),
+  );
+  const partnerChannels = channels.filter(
+    (c) => c.kind === "partner_ops" && matchesChannelFilter(c),
+  );
+  const radarChannels = channels.filter(
+    (c) => c.kind === "topic_radar" && matchesChannelFilter(c),
+  );
+  const familyChannels = channels.filter(
+    (c) => c.kind === "family_private" && matchesChannelFilter(c),
+  );
   const channelsBadgeCount =
     triageChannel && triageChannel.span_count > 0
       ? triageChannel.span_count
@@ -1695,18 +1774,48 @@ export function App(): ReactElement {
       <header className="topbar">
         <div className="topbar-row">
           <div className="brand-group">
-            <span className="brand-dot" aria-hidden="true" />
+            <BrandLogoMark size={20} className="brand-logo-mark" />
             <h1 className="brand-title">WeSlack</h1>
             <span className="snap-pill" data-testid="daemon-status-pill">
-              {daemonStatus?.running
-                ? `常驻守护中 · 待关注 ${proactiveItems.length}`
-                : snap?.target_detected
-                  ? "已贴靠 · 全渠道主动副驾驶"
-                  : `主动副驾驶待命 · 待关注 ${proactiveItems.length}`}
+              <span className="snap-live-dot" aria-hidden="true" />
+              <span>
+                {daemonStatus?.running
+                  ? `常驻守护中 · 待关注 ${proactiveItems.length}`
+                  : snap?.target_detected
+                    ? "已贴靠 · 全渠道主动副驾驶"
+                    : `主动副驾驶待命 · 待关注 ${proactiveItems.length}`}
+              </span>
             </span>
+            <button
+              type="button"
+              className={`trust-pill ${destination.remote ? "trust-pill-remote" : ""}`}
+              data-testid="data-destination"
+              title={`${destination.text}（点击切换模型槽位）`}
+              aria-label={`${destination.text}，点击切换模型`}
+              onClick={() => openSettingsModal(true)}
+            >
+              <IconLock size={16} />
+              <span>{destination.shortText}</span>
+            </button>
           </div>
 
           <div className="topbar-actions">
+            <button
+              type="button"
+              className="btn btn-compact cmd-search-btn"
+              title="跨群与频道快速检索（⌘K）"
+              onClick={() => {
+                setTab("search");
+                setContextExpanded(false);
+                window.setTimeout(() => {
+                  searchInputRef.current?.focus();
+                }, 0);
+              }}
+            >
+              <IconSearch size={16} />
+              <span>检索</span>
+              <kbd className="kbd-badge">⌘K</kbd>
+            </button>
             <button
               type="button"
               className="btn btn-compact"
@@ -1717,15 +1826,17 @@ export function App(): ReactElement {
               <IconBell size={16} />
               <span>{busyAction === "patrol" ? "巡检中" : "立即巡检"}</span>
             </button>
-            <button
-              type="button"
-              className="btn btn-compact"
-              onClick={() => void handleRefreshClusters()}
-              disabled={!activeSessionId || Boolean(errorState) || busyAction === "refresh"}
-            >
-              <IconRefresh size={16} />
-              <span>{busyAction === "refresh" ? "折叠中" : "刷新聚类"}</span>
-            </button>
+            {tab !== "channels" && (
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={() => void handleRefreshClusters()}
+                disabled={!activeSessionId || Boolean(errorState) || busyAction === "refresh"}
+              >
+                <IconRefresh size={16} />
+                <span>{busyAction === "refresh" ? "折叠中" : "刷新聚类"}</span>
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-compact"
@@ -1745,20 +1856,6 @@ export function App(): ReactElement {
               <span>帮助</span>
             </button>
           </div>
-        </div>
-
-        <div
-          className={`destination-bar ${destination.remote ? "destination-bar-remote" : ""}`}
-          data-testid="data-destination"
-        >
-          <span className="destination-text">{destination.text}</span>
-          <button
-            type="button"
-            className="btn btn-compact"
-            onClick={() => openSettingsModal(true)}
-          >
-            切换模型
-          </button>
         </div>
 
         {tab !== "channels" && (
@@ -1860,6 +1957,7 @@ export function App(): ReactElement {
           >
             <span>#频道</span>
             <span className="count-pill">{channelsBadgeCount}</span>
+            <span className="tab-kbd" aria-hidden="true">⌘1</span>
           </button>
           <button
             type="button"
@@ -1873,6 +1971,7 @@ export function App(): ReactElement {
           >
             <span>主动简报</span>
             <span className="count-pill">{proactiveItems.length}</span>
+            <span className="tab-kbd" aria-hidden="true">⌘2</span>
           </button>
           <button
             type="button"
@@ -1886,6 +1985,7 @@ export function App(): ReactElement {
           >
             <span>随手资料</span>
             <span className="count-pill">{materials.length}</span>
+            <span className="tab-kbd" aria-hidden="true">⌘3</span>
           </button>
           <button
             type="button"
@@ -1896,6 +1996,7 @@ export function App(): ReactElement {
           >
             <span>话题聚类</span>
             <span className="count-pill">{clusters.length}</span>
+            <span className="tab-kbd" aria-hidden="true">⌘4</span>
           </button>
           <button
             type="button"
@@ -1909,6 +2010,7 @@ export function App(): ReactElement {
           >
             <span>粘贴深析</span>
             <span className="count-pill">{entries.length}</span>
+            <span className="tab-kbd" aria-hidden="true">⌘5</span>
           </button>
           <button
             type="button"
@@ -1922,6 +2024,7 @@ export function App(): ReactElement {
           >
             <span>行动待办</span>
             <span className="count-pill">{todos.filter((t) => !t.completed).length}</span>
+            <span className="tab-kbd" aria-hidden="true">⌘6</span>
           </button>
           <button
             type="button"
@@ -1938,6 +2041,7 @@ export function App(): ReactElement {
           >
             <span>混合检索</span>
             <span className="count-pill">{totalIndexed}</span>
+            <span className="tab-kbd" aria-hidden="true">⌘7</span>
           </button>
         </nav>
       </header>
@@ -1983,6 +2087,11 @@ export function App(): ReactElement {
           <p className="body-copy">
             正在加载已授权工作群过去 24 小时的话题聚类卡片与待跟进事项。
           </p>
+          <div className="skeleton-stack" aria-hidden="true">
+            <div className="skeleton-bar skeleton-bar-lg" />
+            <div className="skeleton-bar" />
+            <div className="skeleton-bar skeleton-bar-sm" />
+          </div>
         </section>
       ) : errorState ? (
         <section className="status-banner status-banner-error" role="alert" data-testid="state-error">
@@ -2169,8 +2278,29 @@ export function App(): ReactElement {
                       className="btn btn-compact"
                       onClick={() => setShowCreateChannel((prev) => !prev)}
                     >
-                      {showCreateChannel ? "收起" : "+ 新建"}
+                      {showCreateChannel ? (
+                        <span>收起</span>
+                      ) : (
+                        <>
+                          <IconPlus size={16} />
+                          <span>新建</span>
+                        </>
+                      )}
                     </button>
+                  </div>
+
+                  <div>
+                    <label htmlFor="channel-quick-filter" className="visually-hidden">
+                      筛选话题频道
+                    </label>
+                    <input
+                      id="channel-quick-filter"
+                      type="search"
+                      className="text-input channel-filter-input"
+                      placeholder="筛选 #频道、域名或联系人..."
+                      value={channelFilter}
+                      onChange={(e) => setChannelFilter(e.target.value)}
+                    />
                   </div>
 
                   {showCreateChannel && (
@@ -2496,69 +2626,80 @@ export function App(): ReactElement {
                             <span className="section-heading">
                               频道识别锚点（命中域名、简称或联系人即自动聚合）
                             </span>
-                            {activeChannel.anchors.length > 0 && (
-                              <div className="anchor-chip-list">
-                                {activeChannel.anchors.map((anc) => (
-                                  <span key={anc.anchor_id} className="anchor-chip">
-                                    <span>
-                                      {anchorTypeLabel(anc.anchor_type)}：{anc.anchor_value}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      className="anchor-chip-remove"
-                                      aria-label={`移除锚点 ${anc.anchor_value}`}
-                                      onClick={() => void handleDeleteAnchor(anc.anchor_id)}
-                                    >
-                                      <IconClose size={16} />
-                                    </button>
+                            <div className="anchor-chip-list">
+                              {activeChannel.anchors.map((anc) => (
+                                <span key={anc.anchor_id} className="anchor-chip">
+                                  <span>
+                                    {anchorTypeLabel(anc.anchor_type)}：{anc.anchor_value}
                                   </span>
-                                ))}
-                              </div>
-                            )}
-                            <form
-                              className="search-bar"
-                              onSubmit={(e) => void handleAddAnchor(e)}
-                            >
-                              <div className="select-wrap">
-                                <label htmlFor="anchor-type-select" className="visually-hidden">
-                                  锚点类型
-                                </label>
-                                <select
-                                  id="anchor-type-select"
-                                  className="select-control"
-                                  value={newAnchorType}
-                                  onChange={(e) =>
-                                    setNewAnchorType(e.target.value as AnchorType)
-                                  }
-                                >
-                                  <option value="domain">企业域名</option>
-                                  <option value="company_name">企业简称</option>
-                                  <option value="external_person">外部联系人</option>
-                                  <option value="file_prefix">文件前缀</option>
-                                </select>
-                                <IconChevronDown size={16} className="select-chevron" />
-                              </div>
-                              <div className="search-input-wrap">
-                                <label htmlFor="anchor-value-input" className="visually-hidden">
-                                  输入新锚点值
-                                </label>
-                                <input
-                                  id="anchor-value-input"
-                                  type="text"
-                                  className="text-input"
-                                  placeholder="例如：zyjcxs.com / Grace Qian / 军创"
-                                  value={newAnchorValue}
-                                  onChange={(e) => setNewAnchorValue(e.target.value)}
-                                />
-                              </div>
+                                  <button
+                                    type="button"
+                                    className="anchor-chip-remove"
+                                    aria-label={`移除锚点 ${anc.anchor_value}`}
+                                    onClick={() => void handleDeleteAnchor(anc.anchor_id)}
+                                  >
+                                    <IconClose size={16} />
+                                  </button>
+                                </span>
+                              ))}
                               <button
-                                type="submit"
-                                className="btn btn-compact"
-                                disabled={busyAction === "add-anchor"}
+                                type="button"
+                                className="anchor-add-toggle"
+                                onClick={() => setShowAddAnchor((prev) => !prev)}
                               >
-                                {busyAction === "add-anchor" ? "添加中" : "添加锚点"}
+                                <IconPlus size={16} />
+                                <span>{showAddAnchor ? "收起添加" : "添加锚点"}</span>
                               </button>
-                            </form>
+                            </div>
+                            {showAddAnchor && (
+                              <form
+                                className="search-bar"
+                                onSubmit={(e) => {
+                                  void handleAddAnchor(e);
+                                  setShowAddAnchor(false);
+                                }}
+                              >
+                                <div className="select-wrap">
+                                  <label htmlFor="anchor-type-select" className="visually-hidden">
+                                    锚点类型
+                                  </label>
+                                  <select
+                                    id="anchor-type-select"
+                                    className="select-control"
+                                    value={newAnchorType}
+                                    onChange={(e) =>
+                                      setNewAnchorType(e.target.value as AnchorType)
+                                    }
+                                  >
+                                    <option value="domain">企业域名</option>
+                                    <option value="company_name">企业简称</option>
+                                    <option value="external_person">外部联系人</option>
+                                    <option value="file_prefix">文件前缀</option>
+                                  </select>
+                                  <IconChevronDown size={16} className="select-chevron" />
+                                </div>
+                                <div className="search-input-wrap">
+                                  <label htmlFor="anchor-value-input" className="visually-hidden">
+                                    输入新锚点值
+                                  </label>
+                                  <input
+                                    id="anchor-value-input"
+                                    type="text"
+                                    className="text-input"
+                                    placeholder="例如：zyjcxs.com / Grace Qian / 军创"
+                                    value={newAnchorValue}
+                                    onChange={(e) => setNewAnchorValue(e.target.value)}
+                                  />
+                                </div>
+                                <button
+                                  type="submit"
+                                  className="btn btn-compact"
+                                  disabled={busyAction === "add-anchor"}
+                                >
+                                  {busyAction === "add-anchor" ? "添加中" : "确认添加"}
+                                </button>
+                              </form>
+                            )}
                           </div>
                         )}
 
@@ -4014,6 +4155,7 @@ export function App(): ReactElement {
                     </label>
                     <input
                       id="hybrid-search-input"
+                      ref={searchInputRef}
                       type="search"
                       className="text-input"
                       value={searchQuery}

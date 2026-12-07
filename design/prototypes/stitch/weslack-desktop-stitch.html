@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>WeSlack — 本地优先认知工作台</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-primary-container": "#dad7ff",
+            "tertiary": "#684000",
+            "on-primary-fixed-variant": "#3323cc",
+            "tertiary-container": "#885500",
+            "on-error": "#ffffff",
+            "secondary-fixed-dim": "#4edea3",
+            "on-tertiary-fixed": "#2a1700",
+            "surface-variant": "#dce2f7",
+            "surface-tint": "#4d44e3",
+            "on-surface-variant": "#464555",
+            "surface-container": "#e9edff",
+            "surface-container-lowest": "#ffffff",
+            "outline": "#777587",
+            "on-tertiary-container": "#ffd4a4",
+            "on-primary": "#ffffff",
+            "surface": "#f9f9ff",
+            "on-tertiary-fixed-variant": "#653e00",
+            "on-tertiary": "#ffffff",
+            "on-background": "#141b2b",
+            "surface-dim": "#d3daef",
+            "on-secondary-container": "#00714d",
+            "surface-bright": "#f9f9ff",
+            "primary-fixed-dim": "#c3c0ff",
+            "outline-variant": "#c7c4d8",
+            "surface-container-high": "#e1e8fd",
+            "background": "#f9f9ff",
+            "primary-container": "#4f46e5",
+            "on-surface": "#141b2b",
+            "on-primary-fixed": "#0f0069",
+            "inverse-primary": "#c3c0ff",
+            "secondary-fixed": "#6ffbbe",
+            "primary": "#3525cd",
+            "secondary": "#006c49",
+            "surface-container-highest": "#dce2f7",
+            "inverse-surface": "#293040",
+            "primary-fixed": "#e2dfff",
+            "on-error-container": "#93000a",
+            "on-secondary-fixed-variant": "#005236",
+            "tertiary-fixed": "#ffddb8",
+            "on-secondary": "#ffffff",
+            "error": "#ba1a1a",
+            "tertiary-fixed-dim": "#ffb95f",
+            "on-secondary-fixed": "#002113",
+            "error-container": "#ffdad6",
+            "secondary-container": "#6cf8bb",
+            "surface-container-low": "#f1f3ff",
+            "inverse-on-surface": "#edf0ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "gutter": "1rem",
+            "space-lg": "1.5rem",
+            "space-sm": "0.5rem",
+            "space-md": "1rem",
+            "space-xl": "2rem",
+            "margin": "1.5rem"
+          },
+          "fontFamily": {
+            "mono-md": ["JetBrains Mono"],
+            "body-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "body-lg": ["Inter"],
+            "body-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-sm": ["Inter"]
+          },
+          "fontSize": {
+            "mono-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "body-sm": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-lg": ["15px", { "lineHeight": "22px", "fontWeight": "400" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+      vertical-align: middle;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: #c7c4d8 transparent;
+    }
+    @supports not (scrollbar-color: auto) {
+      ::-webkit-scrollbar {
+        width: 6px;
+        height: 6px;
+      }
+      ::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      ::-webkit-scrollbar-thumb {
+        background: #c7c4d8;
+        border-radius: 9999px;
+      }
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased selection:bg-primary-fixed selection:text-on-primary-fixed">
+<div class="min-h-screen h-screen flex flex-col bg-surface overflow-hidden">
+<!-- 1. Unified Compact Top Command Bar -->
+<header class="w-full bg-surface border-b border-outline-variant z-40 shrink-0">
+<!-- Top Row -->
+<div class="flex justify-between items-center w-full px-4 h-12">
+<!-- Left: Brand + Daemon Status + Local Privacy Pill -->
+<div class="flex items-center gap-3 min-w-0">
+<!-- Mobile Sidebar Toggle -->
+<button aria-label="Toggle channels" class="md:hidden p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" id="mobile-menu-btn" type="button">
+<span class="material-symbols-outlined" data-icon="menu">menu</span>
+</button>
+<!-- Geometric Square Brand Emblem + Wordmark -->
+<div class="flex items-center gap-2 shrink-0">
+<div class="w-6 h-6 rounded-lg bg-primary-container text-on-primary flex items-center justify-center font-mono-sm text-mono-sm font-semibold tracking-tighter">
+              W#
+            </div>
+<span class="font-headline-sm text-headline-sm font-semibold text-on-surface tracking-tight">WeSlack</span>
+</div>
+<!-- Resident Daemon Status Pill -->
+<div class="hidden sm:flex items-center gap-1.5 h-[22px] px-2 rounded-lg bg-surface-container-low border border-outline-variant/70 shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary shrink-0"></span>
+<span class="font-label-sm text-label-sm text-on-surface tabular-nums">常驻守护中 · 待关注 11</span>
+</div>
+<!-- Local-Privacy Trust Pill with Model Switch Trigger -->
+<div class="hidden lg:flex items-center gap-2 h-[22px] pl-2 pr-1 rounded-lg bg-surface-container-lowest border border-outline-variant/80 shrink-0">
+<span class="material-symbols-outlined text-secondary" data-icon="verified_user" style="font-size: 14px;">verified_user</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">本机离线处理 · 原始记录不离机</span>
+<button class="flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-container-low hover:bg-surface-container text-on-surface font-mono-sm text-mono-sm transition-colors" type="button">
+<span>Qwen2.5-14B</span>
+<span class="material-symbols-outlined" data-icon="expand_more" style="font-size: 13px;">expand_more</span>
+</button>
+</div>
+</div>
+<!-- Right: Keyboard-first Search + Patrol Refresh + Settings + Help -->
+<div class="flex items-center gap-1.5 shrink-0">
+<button class="flex items-center gap-2 h-8 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-low text-on-surface-variant hover:text-on-surface transition-all duration-150" id="cmd-k-trigger" type="button">
+<span class="material-symbols-outlined" data-icon="search" style="font-size: 16px;">search</span>
+<span class="font-label-md text-label-md hidden sm:inline">检索</span>
+<kbd class="font-mono-sm text-mono-sm text-outline bg-surface-container-low px-1.5 py-0.5 rounded border border-outline-variant/60">⌘K</kbd>
+</button>
+<button class="w-8 h-8 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="巡检刷新" type="button">
+<span class="material-symbols-outlined" data-icon="refresh">refresh</span>
+</button>
+<button class="w-8 h-8 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="设置" type="button">
+<span class="material-symbols-outlined" data-icon="settings">settings</span>
+</button>
+<button class="w-8 h-8 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="帮助" type="button">
+<span class="material-symbols-outlined" data-icon="help">help</span>
+</button>
+</div>
+</div>
+<!-- Segmented View Switcher Bar -->
+<nav aria-label="Primary views" class="flex items-center gap-1 px-4 h-10 bg-surface-container-low/60 border-t border-outline-variant/60 overflow-x-auto no-scrollbar">
+<button class="flex items-center gap-1.5 px-2.5 h-7 rounded-lg bg-surface-container-lowest text-primary border border-outline-variant font-label-md text-label-md font-semibold shrink-0 transition-all" type="button">
+<span>#频道</span>
+<span class="px-1.5 py-0.5 rounded bg-primary-fixed text-on-primary-fixed font-mono-sm text-mono-sm tabular-nums">14</span>
+</button>
+<button class="flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-on-surface-variant hover:bg-surface-container-lowest/70 hover:text-on-surface font-label-md text-label-md shrink-0 transition-all" type="button">
+<span>主动简报</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-mono-sm text-mono-sm tabular-nums">11</span>
+<span class="hidden xl:inline font-mono-sm text-mono-sm text-outline/70">⌘2</span>
+</button>
+<button class="flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-on-surface-variant hover:bg-surface-container-lowest/70 hover:text-on-surface font-label-md text-label-md shrink-0 transition-all" type="button">
+<span>随手资料</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-mono-sm text-mono-sm tabular-nums">0</span>
+<span class="hidden xl:inline font-mono-sm text-mono-sm text-outline/70">⌘3</span>
+</button>
+<button class="flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-on-surface-variant hover:bg-surface-container-lowest/70 hover:text-on-surface font-label-md text-label-md shrink-0 transition-all" type="button">
+<span>话题聚类</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-mono-sm text-mono-sm tabular-nums">2</span>
+<span class="hidden xl:inline font-mono-sm text-mono-sm text-outline/70">⌘4</span>
+</button>
+<button class="flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-on-surface-variant hover:bg-surface-container-lowest/70 hover:text-on-surface font-label-md text-label-md shrink-0 transition-all" type="button">
+<span>粘贴深析</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-mono-sm text-mono-sm tabular-nums">3</span>
+<span class="hidden xl:inline font-mono-sm text-mono-sm text-outline/70">⌘5</span>
+</button>
+<button class="flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-on-surface-variant hover:bg-surface-container-lowest/70 hover:text-on-surface font-label-md text-label-md shrink-0 transition-all" type="button">
+<span>行动待办</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-mono-sm text-mono-sm tabular-nums">2</span>
+<span class="hidden xl:inline font-mono-sm text-mono-sm text-outline/70">⌘6</span>
+</button>
+<button class="flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-on-surface-variant hover:bg-surface-container-lowest/70 hover:text-on-surface font-label-md text-label-md shrink-0 transition-all" type="button">
+<span>混合检索</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-mono-sm text-mono-sm tabular-nums">144</span>
+<span class="hidden xl:inline font-mono-sm text-mono-sm text-outline/70">⌘7</span>
+</button>
+</nav>
+</header>
+<!-- Main Split Workspace -->
+<div class="flex-1 flex min-h-0 overflow-hidden relative">
+<!-- 2. Left Recessed Navigation Sidebar (236px width, 1px right hairline border) -->
+<aside class="w-[236px] shrink-0 bg-surface-container-low border-r border-outline-variant flex flex-col justify-between h-full hidden md:flex z-30" id="left-sidebar">
+<div class="flex flex-col min-h-0 flex-1 px-3 py-3">
+<!-- Header row -->
+<div class="flex items-center justify-between mb-2.5 px-1">
+<span class="font-label-md text-label-md font-semibold text-on-surface">跨会话话题频道</span>
+<button class="px-2 py-0.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container text-on-surface font-label-sm text-label-sm transition-colors" type="button">
+              + 新建
+            </button>
+</div>
+<!-- Inline Quick-Filter Search Box -->
+<div class="relative mb-3">
+<span class="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-outline" data-icon="filter_list" style="font-size: 15px;">filter_list</span>
+<input class="w-full h-8 pl-8 pr-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-body-sm text-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary" placeholder="筛选 #频道..." type="text"/>
+</div>
+<!-- Scrollable Channel Tree -->
+<div class="flex-1 overflow-y-auto space-y-4 pr-0.5">
+<!-- Section: 新线索分诊 -->
+<div>
+<div class="px-1.5 mb-1 font-label-sm text-label-sm text-outline">新线索分诊</div>
+<a class="flex items-center justify-between px-2 py-1.5 rounded-lg bg-primary-fixed/40 text-primary hover:bg-primary-fixed/70 transition-colors" href="#">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="font-mono-sm text-mono-sm font-semibold">#</span>
+<span class="font-body-sm text-body-sm font-medium truncate">待归属收件箱</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-primary-container text-on-primary font-mono-sm text-mono-sm tabular-nums shrink-0">14</span>
+</a>
+</div>
+<!-- Section: 客户与商机 -->
+<div>
+<div class="px-1.5 mb-1 font-label-sm text-label-sm text-outline">客户与商机</div>
+<ul class="space-y-0.5">
+<li>
+<a class="flex items-center justify-between px-2 py-1.5 rounded-lg bg-surface-container text-on-surface font-semibold transition-colors" href="#">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="font-mono-sm text-mono-sm text-primary">#</span>
+<span class="font-body-sm text-body-sm truncate">枣阳军创</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums shrink-0">2</span>
+</a>
+</li>
+<li>
+<a class="flex items-center justify-between px-2 py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface transition-colors" href="#">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="font-mono-sm text-mono-sm text-outline">#</span>
+<span class="font-body-sm text-body-sm truncate">湖北新德晟</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline tabular-nums shrink-0">2</span>
+</a>
+</li>
+<li>
+<a class="flex items-center justify-between px-2 py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface transition-colors" href="#">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="font-mono-sm text-mono-sm text-outline">#</span>
+<span class="font-body-sm text-body-sm truncate">媒体汇CLUB发起人老陈</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline tabular-nums shrink-0">6</span>
+</a>
+</li>
+<li>
+<a class="flex items-center justify-between px-2 py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface transition-colors" href="#">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="font-mono-sm text-mono-sm text-outline">#</span>
+<span class="font-body-sm text-body-sm truncate">华东具身智能研发总监</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline tabular-nums shrink-0">1</span>
+</a>
+</li>
+<li>
+<a class="flex items-center justify-between px-2 py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface transition-colors" href="#">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="font-mono-sm text-mono-sm text-outline">#</span>
+<span class="font-body-sm text-body-sm truncate">北美商超五金</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline tabular-nums shrink-0">1</span>
+</a>
+</li>
+</ul>
+</div>
+<!-- Section: 伙伴与协同 -->
+<div>
+<div class="px-1.5 mb-1 font-label-sm text-label-sm text-outline">伙伴与协同</div>
+<ul class="space-y-0.5">
+<li>
+<a class="flex items-center justify-between px-2 py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface transition-colors" href="#">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="font-mono-sm text-mono-sm text-outline">#</span>
+<span class="font-body-sm text-body-sm truncate">潘立锋 · 渠道协同</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline tabular-nums shrink-0">5</span>
+</a>
+</li>
+</ul>
+</div>
+</div>
+</div>
+<!-- Bottom Collapsible Drawer Toggle -->
+<div class="border-t border-outline-variant px-3 py-2.5 bg-surface-container-low">
+<button class="w-full flex items-center justify-between text-left px-1.5 py-1 rounded-lg hover:bg-surface-container text-on-surface-variant hover:text-on-surface transition-colors" id="raw-sessions-toggle" type="button">
+<span class="font-label-sm text-label-sm font-medium tabular-nums">原始微信会话与路由 (112)</span>
+<span class="material-symbols-outlined transition-transform duration-150" data-icon="keyboard_arrow_up" id="raw-sessions-chevron" style="font-size: 16px;">keyboard_arrow_up</span>
+</button>
+<div class="hidden mt-2 px-1.5 py-2 rounded-lg bg-surface-container-lowest border border-outline-variant/80 font-body-sm text-body-sm text-on-surface-variant" id="raw-sessions-drawer">
+<div class="flex items-center justify-between py-0.5">
+<span>已路由至频道</span>
+<span class="font-mono-sm text-mono-sm tabular-nums text-on-surface">98</span>
+</div>
+<div class="flex items-center justify-between py-0.5">
+<span>待分诊队列</span>
+<span class="font-mono-sm text-mono-sm tabular-nums text-primary">14</span>
+</div>
+</div>
+</div>
+</aside>
+<!-- 3. Right Elevated Main Workspace Pane -->
+<main class="flex-1 bg-surface overflow-y-auto p-space-md md:p-space-lg">
+<div class="max-w-4xl mx-auto space-y-space-md">
+<!-- Slim Contextual Undo Bar -->
+<div class="flex items-center justify-between px-3.5 py-2 rounded-lg bg-surface-container-low border border-outline-variant/80" id="undo-bar">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-secondary shrink-0" data-icon="check_circle" style="font-size: 16px;">check_circle</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant truncate">最近操作：一键建档并归位</span>
+</div>
+<button class="font-label-md text-label-md text-primary hover:text-on-primary-fixed-variant font-medium shrink-0 ml-3 transition-colors" type="button">
+              撤销上次操作
+            </button>
+</div>
+<!-- Elevated Channel Header Card -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded-xl p-space-md">
+<div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+<div class="space-y-2.5 min-w-0">
+<!-- Headline + Category Badges -->
+<div class="flex flex-wrap items-center gap-2">
+<h1 class="font-headline-lg text-headline-lg text-on-surface tracking-tight"># 枣阳军创</h1>
+<span class="h-[22px] px-2 inline-flex items-center rounded-lg bg-surface-container-low border border-outline-variant/70 font-label-sm text-label-sm text-on-surface-variant">客户与商机</span>
+<span class="h-[22px] px-2 inline-flex items-center rounded-lg bg-primary-fixed/50 font-label-sm text-label-sm text-primary">商机跟进</span>
+<span class="h-[22px] px-2 inline-flex items-center rounded-lg bg-surface-container-low font-mono-sm text-mono-sm text-on-surface">zyjcxs.com</span>
+</div>
+<!-- Inline Recognition Anchor Chips -->
+<div class="flex flex-wrap items-center gap-1.5">
+<span class="h-[22px] px-2 inline-flex items-center gap-1 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant">
+                    企业域名：<span class="font-mono-sm text-mono-sm text-on-surface">zyjcxs.com</span>
+</span>
+<span class="h-[22px] px-2 inline-flex items-center gap-1 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant">
+                    企业简称：<span class="text-on-surface font-medium">枣阳军创</span>
+</span>
+<span class="h-[22px] px-2 inline-flex items-center gap-1 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant">
+                    外部联系人：<span class="text-on-surface font-medium">Grace Qian</span>
+</span>
+<button class="h-[22px] px-2 inline-flex items-center rounded-lg border border-dashed border-outline-variant hover:border-primary hover:text-primary font-label-sm text-label-sm text-on-surface-variant transition-colors" type="button">
+                    + 添加锚点
+                  </button>
+</div>
+</div>
+<!-- Right-aligned Action Buttons -->
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-low font-label-md text-label-md text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined" data-icon="search" style="font-size: 16px;">search</span>
+<span>频道内检索</span>
+</button>
+<button class="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-low font-label-md text-label-md text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined" data-icon="autorenew" style="font-size: 16px;">autorenew</span>
+<span>重算频道</span>
+</button>
+</div>
+</div>
+</section>
+<!-- Primary Deal Timeline Feed -->
+<div class="space-y-space-md">
+<!-- Card 1: Featured Triage Proposal Card -->
+<article class="bg-surface-container-lowest border border-primary/40 rounded-xl p-space-md">
+<div class="flex items-center justify-between gap-2 mb-3">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary-container"></span>
+<span class="font-label-md text-label-md font-semibold text-primary">新客户域名识别建议</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low font-mono-sm text-mono-sm text-on-surface">zyjcxs.com</span>
+</div>
+<span class="font-label-sm text-label-sm text-outline">自动匹配 · 置信度 98%</span>
+</div>
+<div class="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-1">
+<div class="flex-1 space-y-2.5">
+<div class="flex flex-col sm:flex-row sm:items-center gap-2">
+<label class="font-label-md text-label-md text-on-surface-variant shrink-0" for="channel-name-input">频道名称</label>
+<input class="h-9 px-3 rounded-lg bg-surface-container-lowest border border-outline-variant font-body-md text-body-md text-on-surface focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary sm:max-w-xs w-full" id="channel-name-input" type="text" value="枣阳军创"/>
+</div>
+<label class="inline-flex items-center gap-2 cursor-pointer select-none">
+<input checked="" class="w-4 h-4 rounded border-outline-variant text-primary-container focus:ring-primary/20" type="checkbox"/>
+<span class="font-body-sm text-body-sm text-on-surface">同时将联系人 Grace Qian 绑定到该频道</span>
+</label>
+</div>
+<button class="h-9 px-4 inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary-container hover:bg-primary text-on-primary font-label-md text-label-md font-medium shadow-sm active:scale-98 transition-all shrink-0" type="button">
+<span class="material-symbols-outlined" data-icon="bolt" style="font-size: 16px;">bolt</span>
+<span>一键建档并归位</span>
+</button>
+</div>
+</article>
+<!-- Card 2: Customer Deal Span Card (Partner Backchannel vs Customer-Facing) -->
+<article class="bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden flex">
+<!-- Left Vertical Accent Rail ("幕后底牌" Partner Backchannel) -->
+<div class="w-1 bg-tertiary-fixed-dim shrink-0" title="幕后底牌 · 渠道协同"></div>
+<div class="flex-1 p-space-md min-w-0">
+<!-- Header Row -->
+<div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+<div class="flex flex-wrap items-center gap-2">
+<span class="h-[22px] px-2 inline-flex items-center gap-1.5 rounded-lg bg-tertiary-fixed/60 font-label-sm text-label-sm text-tertiary font-medium">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                      幕后底牌
+                    </span>
+<span class="font-body-sm text-body-sm font-medium text-on-surface">来自：潘立锋（销售渠道合作伙伴）</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline tabular-nums">12/07 14:06 · 2 条</span>
+</div>
+<!-- Binding Rationale -->
+<div class="mb-3 inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant">
+<span class="material-symbols-outlined text-primary" data-icon="link" style="font-size: 14px;">link</span>
+<span>命中客户联系人 Grace Qian</span>
+</div>
+<!-- Bulleted Message Preview Lines -->
+<ul class="space-y-1.5 pl-1 border-l-2 border-outline-variant/60 ml-1 mb-3">
+<li class="pl-3 font-body-md text-body-md text-on-surface">
+<span class="font-medium">潘立锋：</span>[合并转发摘要] Grace Qian和潘立锋的聊天记录
+                  </li>
+</ul>
+<!-- Expandable Original Messages (Hidden by default) -->
+<div class="hidden mb-3 p-3 rounded-lg bg-surface-container-low border border-outline-variant/70 space-y-2 font-body-sm text-body-sm text-on-surface-variant" id="expanded-span-content">
+<div><span class="font-medium text-on-surface">Grace Qian (14:02)：</span>我们这边初步确认下周二可以安排技术团队对接，域名 zyjcxs.com 的测试环境已经备好。</div>
+<div><span class="font-medium text-on-surface">潘立锋 (14:05)：</span>收到，我同步给内部交付团队，把对接清单发您。</div>
+</div>
+<!-- Compact Footer Controls -->
+<div class="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-outline-variant/60">
+<button class="inline-flex items-center gap-1 font-label-md text-label-md text-primary hover:text-on-primary-fixed-variant transition-colors" id="toggle-span-btn" type="button">
+<span id="toggle-span-text">展开全部 2 条原话 / 拆话轮</span>
+<span class="material-symbols-outlined" data-icon="expand_more" id="toggle-span-icon" style="font-size: 16px;">expand_more</span>
+</button>
+<div class="flex items-center gap-2">
+<label class="font-label-sm text-label-sm text-outline" for="reassign-channel">归属频道</label>
+<select class="h-7 pl-2 pr-7 rounded-lg bg-surface-container-lowest border border-outline-variant font-label-sm text-label-sm text-on-surface focus:outline-none focus:ring-2 focus:ring-primary/20" id="reassign-channel">
+<option selected=""># 枣阳军创</option>
+<option># 潘立锋 · 渠道协同</option>
+<option># 待归属收件箱</option>
+</select>
+</div>
+</div>
+</div>
+</article>
+</div>
+</div>
+</main>
+</div>
+</div>
+<!-- Quick Command Palette Modal (⌘K) -->
+<div class="hidden fixed inset-0 z-50 bg-on-surface/20 backdrop-blur-[1px] flex items-start justify-center pt-20 px-4" id="cmd-k-modal">
+<div class="w-full max-w-lg bg-surface-container-lowest border border-outline-variant rounded-xl shadow-lg overflow-hidden">
+<div class="flex items-center gap-2.5 px-3.5 h-11 border-b border-outline-variant">
+<span class="material-symbols-outlined text-outline" data-icon="search">search</span>
+<input class="flex-1 bg-transparent border-0 font-body-md text-body-md text-on-surface placeholder:text-outline focus:ring-0 p-0" id="cmd-k-input" placeholder="检索频道、联系人、域名或微信原话..." type="text"/>
+<kbd class="font-mono-sm text-mono-sm text-outline bg-surface-container-low px-1.5 py-0.5 rounded border border-outline-variant">ESC</kbd>
+</div>
+<div class="p-2 space-y-1 max-h-64 overflow-y-auto">
+<div class="px-2 py-1 font-label-sm text-label-sm text-outline">快速跳转</div>
+<button class="w-full flex items-center justify-between px-2.5 py-2 rounded-lg hover:bg-surface-container-low text-left transition-colors" type="button">
+<span class="font-body-sm text-body-sm text-on-surface"># 枣阳军创</span>
+<span class="font-mono-sm text-mono-sm text-outline">zyjcxs.com</span>
+</button>
+<button class="w-full flex items-center justify-between px-2.5 py-2 rounded-lg hover:bg-surface-container-low text-left transition-colors" type="button">
+<span class="font-body-sm text-body-sm text-on-surface"># 待归属收件箱</span>
+<span class="font-mono-sm text-mono-sm text-primary">14 待处理</span>
+</button>
+</div>
+</div>
+</div>
+<script>
+    (function () {
+      // Mobile sidebar toggle
+      const mobileMenuBtn = document.getElementById('mobile-menu-btn');
+      const leftSidebar = document.getElementById('left-sidebar');
+      if (mobileMenuBtn && leftSidebar) {
+        mobileMenuBtn.addEventListener('click', () => {
+          leftSidebar.classList.toggle('hidden');
+          leftSidebar.classList.toggle('fixed');
+          leftSidebar.classList.toggle('inset-y-0');
+          leftSidebar.classList.toggle('left-0');
+          leftSidebar.classList.toggle('top-22');
+        });
+      }
+
+      // Raw sessions drawer toggle
+      const rawToggle = document.getElementById('raw-sessions-toggle');
+      const rawDrawer = document.getElementById('raw-sessions-drawer');
+      const rawChevron = document.getElementById('raw-sessions-chevron');
+      if (rawToggle && rawDrawer && rawChevron) {
+        rawToggle.addEventListener('click', () => {
+          rawDrawer.classList.toggle('hidden');
+          rawChevron.classList.toggle('rotate-180');
+        });
+      }
+
+      // Expand/collapse message span
+      const toggleSpanBtn = document.getElementById('toggle-span-btn');
+      const expandedSpanContent = document.getElementById('expanded-span-content');
+      const toggleSpanText = document.getElementById('toggle-span-text');
+      const toggleSpanIcon = document.getElementById('toggle-span-icon');
+      if (toggleSpanBtn && expandedSpanContent) {
+        toggleSpanBtn.addEventListener('click', () => {
+          const isHidden = expandedSpanContent.classList.contains('hidden');
+          expandedSpanContent.classList.toggle('hidden');
+          toggleSpanText.textContent = isHidden ? '收起原话' : '展开全部 2 条原话 / 拆话轮';
+          toggleSpanIcon.textContent = isHidden ? 'expand_less' : 'expand_more';
+        });
+      }
+
+      // Command-K modal
+      const cmdKTrigger = document.getElementById('cmd-k-trigger');
+      const cmdKModal = document.getElementById('cmd-k-modal');
+      const cmdKInput = document.getElementById('cmd-k-input');
+
+      function openCmdK() {
+        cmdKModal.classList.remove('hidden');
+        setTimeout(() => cmdKInput && cmdKInput.focus(), 50);
+      }
+
+      function closeCmdK() {
+        cmdKModal.classList.add('hidden');
+      }
+
+      if (cmdKTrigger && cmdKModal) {
+        cmdKTrigger.addEventListener('click', openCmdK);
+        cmdKModal.addEventListener('click', (e) => {
+          if (e.target === cmdKModal) closeCmdK();
+        });
+      }
+
+      document.addEventListener('keydown', (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          openCmdK();
+        } else if (e.key === 'Escape') {
+          closeCmdK();
+        }
+      });
+    })();
+  </script>
+</body></html>

@@ -270,6 +270,51 @@ export function IconLock({ size = 16, className }: IconProps): ReactElement {
   );
 }
 
+export function BrandLogoMark({ size = 20, className }: IconProps): ReactElement {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect x="1" y="1" width="22" height="22" rx="5.5" className="brand-mark-tile" />
+      <rect x="4.6" y="8.4" width="14.8" height="2.2" rx="1.1" className="brand-mark-rail" />
+      <rect x="4.6" y="13.4" width="14.8" height="2.2" rx="1.1" className="brand-mark-rail" />
+      <path d="M8.0 8.0h3.3l-0.8 3.0H7.2l0.8-3.0Z" className="brand-mark-trench" />
+      <path d="M12.7 13.0h3.3l-0.8 3.0H11.9l0.8-3.0Z" className="brand-mark-trench" />
+      <path d="M9.3 5.2h2.2l-3.4 13.6H5.9L9.3 5.2Z" className="brand-mark-conduit" />
+      <path d="M15.9 5.2h2.2l-3.4 13.6h-2.2l3.4-13.6Z" className="brand-mark-conduit" />
+      <rect x="13.5" y="7.9" width="3.8" height="3.2" className="brand-mark-trench" />
+      <rect x="6.5" y="12.9" width="3.8" height="3.2" className="brand-mark-trench" />
+      <rect x="12.6" y="8.4" width="5.8" height="2.2" className="brand-mark-rail" />
+      <rect x="5.6" y="13.4" width="5.8" height="2.2" className="brand-mark-rail" />
+    </svg>
+  );
+}
+
+export function IconPlus({ size = 16, className }: IconProps): ReactElement {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M12 5v14" />
+      <path d="M5 12h14" />
+    </svg>
+  );
+}
+
 export function IconUndo({ size = 16, className }: IconProps): ReactElement {
   return (
     <svg
