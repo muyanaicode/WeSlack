@@ -368,6 +368,13 @@ export function App(): ReactElement {
   const [materials, setMaterials] = useState<MaterialAsset[]>([]);
   const [proactiveSettings, setProactiveSettings] = useState<ProactiveSettings | null>(null);
   const [daemonStatus, setDaemonStatus] = useState<DaemonRuntimeStatus | null>(null);
+  const [onboarded, setOnboarded] = useState<boolean>(
+    () => window.localStorage.getItem("weslack_onboarded_v1") === "1",
+  );
+  const [onboardingStep, setOnboardingStep] = useState(0);
+  const [onboardingSelected, setOnboardingSelected] = useState<Set<string>>(new Set());
+  const [onboardingBusy, setOnboardingBusy] = useState(false);
+  const [onboardingResult, setOnboardingResult] = useState<{ channels: number; spans: number } | null>(null);
   const [pulseFilter, setPulseFilter] = useState<"all" | CircleTier | "reminders">("all");
   const [reminderInput, setReminderInput] = useState<string>("");
   const [subName, setSubName] = useState<string>("");
@@ -981,6 +988,80 @@ export function App(): ReactElement {
     }
     setSessions(wlRes.data.sessions);
     await handleSelectSession(activeSessionId);
+  };
+
+  const forcedOnboardingPreview =
+    new URLSearchParams(window.location.search).get("onboarding") === "1";
+
+  useEffect(() => {
+    if (forcedOnboardingPreview || onboarded) return;
+    if (sessions.some((s) => s.whitelisted)) {
+      window.localStorage.setItem("weslack_onboarded_v1", "1");
+      setOnboarded(true);
+    }
+  }, [sessions, onboarded, forcedOnboardingPreview]);
+
+  const onboardingCandidates = sessions
+    .filter((s) => !s.blacklisted && !s.whitelisted && s.circle !== "family_inner")
+    .sort((a, b) => b.message_count - a.message_count)
+    .slice(0, 8);
+
+  const completeOnboarding = () => {
+    window.localStorage.setItem("weslack_onboarded_v1", "1");
+    setOnboarded(true);
+    setOnboardingStep(0);
+  };
+
+  const beginOnboardingPick = () => {
+    setOnboardingSelected(new Set(onboardingCandidates.slice(0, 3).map((s) => s.session_id)));
+    setOnboardingStep(1);
+  };
+
+  const toggleOnboardingSession = (sessionId: string) => {
+    setOnboardingSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) {
+        next.delete(sessionId);
+      } else {
+        next.add(sessionId);
+      }
+      return next;
+    });
+  };
+
+  const handleOnboardingActivate = async () => {
+    const ids = [...onboardingSelected];
+    if (ids.length === 0) return;
+    setOnboardingBusy(true);
+    for (const id of ids) {
+      const res = await callBackendRpc<{ sessions: ChatSession[] }>("set_session_whitelist", {
+        session_id: id,
+        whitelisted: true,
+      });
+      if (res.ok) {
+        setSessions(res.data.sessions);
+      }
+    }
+    const rebuilt = await callBackendRpc<{
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+      active_channel_id?: string | null;
+    }>("rebuild_channels", {});
+    setOnboardingBusy(false);
+    if (!rebuilt.ok) {
+      setErrorState(rebuilt.error);
+      return;
+    }
+    setChannels(rebuilt.data.channels);
+    setChannelSpans(rebuilt.data.spans);
+    if (rebuilt.data.active_channel_id) {
+      setActiveChannelId(rebuilt.data.active_channel_id);
+    }
+    const customerChannels = rebuilt.data.channels.filter(
+      (c) => c.channel_id !== TRIAGE_INBOX_CHANNEL_ID && c.kind !== "family_private",
+    );
+    setOnboardingResult({ channels: customerChannels.length, spans: rebuilt.data.spans.length });
+    setOnboardingStep(2);
   };
 
   const handleRefreshClusters = async () => {
@@ -1723,6 +1804,7 @@ export function App(): ReactElement {
   };
 
   const helpBundle = HELP_BUNDLES[helpLang];
+  const showOnboarding = !onboarded && !loading && !errorState;
   const destination = describeDataDestination(providerSettings);
   const showContextDrawer = tab === "clusters" && contextExpanded;
   const scopedMessages =
@@ -1771,6 +1853,135 @@ export function App(): ReactElement {
 
   return (
     <div className={`sidecar-shell ${tab === "channels" ? "sidecar-shell-wide" : ""}`}>
+      {showOnboarding && (
+        <section className="onboarding-overlay" data-testid="onboarding" aria-label="首次使用引导">
+          <div className="onboarding-card">
+            <div className="onboarding-brand">
+              <BrandLogoMark size={20} className="brand-logo-mark onboarding-logo" />
+              <div>
+                <p className="onboarding-eyebrow">首次使用 · 约 30 秒</p>
+                <h2 className="onboarding-title">
+                  {onboardingStep === 0 && "先确认微信在身边"}
+                  {onboardingStep === 1 && "选择要替你聆听的会话"}
+                  {onboardingStep === 2 && "你的工作台已经准备好了"}
+                </h2>
+              </div>
+            </div>
+            <ol className="onboarding-progress" aria-hidden="true">
+              {[0, 1, 2].map((i) => (
+                <li key={i} className={i <= onboardingStep ? "is-active" : ""} />
+              ))}
+            </ol>
+
+            {onboardingStep === 0 && (
+              <>
+                <p className="onboarding-copy">
+                  {sessions.length > 0
+                    ? `已在这台电脑上发现 ${sessions.length} 个微信会话。所有原始聊天只留在本机，只有你勾选的会话才会被只读整理。`
+                    : "还没有检测到微信会话。请先打开并登录桌面微信，然后点击「重新检测」。"}
+                </p>
+                <div className="onboarding-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void loadBootstrap(true)}
+                  >
+                    重新检测
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={beginOnboardingPick}
+                    disabled={onboardingCandidates.length === 0}
+                  >
+                    发现我的工作群
+                  </button>
+                  <button type="button" className="btn btn-ghost" onClick={completeOnboarding}>
+                    跳过引导
+                  </button>
+                </div>
+              </>
+            )}
+
+            {onboardingStep === 1 && (
+              <>
+                <p className="onboarding-copy">
+                  勾选需要只读整理的客户群与私聊；家人私密会话不会出现在这里，也可以随时在设置里调整。
+                </p>
+                <ul className="onboarding-sessions">
+                  {onboardingCandidates.map((s) => (
+                    <li key={s.session_id}>
+                      <label className="onboarding-session checkbox-label">
+                        <input
+                          className="checkbox-input"
+                          type="checkbox"
+                          checked={onboardingSelected.has(s.session_id)}
+                          onChange={() => toggleOnboardingSession(s.session_id)}
+                        />
+                        <span className="onboarding-session-main">
+                          <span className="onboarding-session-title">{s.title}</span>
+                          <span className="onboarding-session-meta">
+                            {s.is_group ? `群 · ${s.participant_count} 人` : "私聊"} · {s.message_count} 条
+                          </span>
+                        </span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+                <div className="onboarding-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleOnboardingActivate()}
+                    disabled={onboardingBusy || onboardingSelected.size === 0}
+                  >
+                    {onboardingBusy
+                      ? "正在整理你的频道…"
+                      : `开始只读聆听（${onboardingSelected.size}）`}
+                  </button>
+                  <button type="button" className="btn btn-ghost" onClick={completeOnboarding}>
+                    稍后再说
+                  </button>
+                </div>
+              </>
+            )}
+
+            {onboardingStep === 2 && (
+              <>
+                <div className="onboarding-aha">
+                  <div className="onboarding-stat">
+                    <strong>{onboardingResult?.channels ?? 0}</strong>
+                    <span>客户频道</span>
+                  </div>
+                  <div className="onboarding-stat">
+                    <strong>{onboardingResult?.spans ?? 0}</strong>
+                    <span>段对话已归位</span>
+                  </div>
+                  <div className="onboarding-stat">
+                    <strong>{sessions.filter((s) => s.whitelisted).length}</strong>
+                    <span>会话在聆听</span>
+                  </div>
+                </div>
+                <p className="onboarding-copy">
+                  过去要翻十几个群的客户上下文，现在按客户排好了。新消息会自动归位，未建档企业会先进入待归属收件箱等你确认。
+                </p>
+                <div className="onboarding-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      completeOnboarding();
+                      setTab("channels");
+                    }}
+                  >
+                    进入工作台
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </section>
+      )}
       <header className="topbar">
         <div className="topbar-row">
           <div className="brand-group">

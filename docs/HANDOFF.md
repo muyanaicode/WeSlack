@@ -7,8 +7,9 @@
 - 发布：`v0.0.1` GitHub Release 已上线，资产 `WeSlack-0.0.1-macos-universal.zip`（17 MB，`lipo` 合并 `arm64 + x86_64`，`codesign --deep` 通过，SHA-256 `3d4f62e0…`），Windows/Intel 之外的架构未构建；版本号唯一事实源改为 `package.json`（`tauri.conf.json` 移除硬编码版本，`bundle-macos-app.mjs` 自动读取并 lipo）。
 - 工厂：新增 `scripts/issue-factory.mjs`（`npm run factory:issue`）——维护者给 issue 打 `ai-fix` 标签后，每 15 分钟在 `~/.weslack-factory/muyanaicode-WeSlack` 隔离克隆中由 Claude Code 修复，`npm test` + `npm run build` 通过才开 PR（`Closes #N`），失败/空改动转 `ai-needs-human`，永不自动合并；`--install` 写入 LaunchAgent `io.weslack.issue-factory`。
 - README 已按最新能力（虚拟频道、串线拆封、主动简报、随手资料、深析台账、原生客户端）、目标用户与场景重写并发布；实测 `--dry-run` 全链路通过（克隆/依赖/标签/issue 枚举）。
-- 门禁：`npm test` 3/3（沙箱内端口绑定受限，需非沙箱跑）、`npm run build` PASS、Release 资产校验 PASS；CI 对 `3b49e8e` 运行中。
-- 下一步：上一会话未完成的「硅谷级零摩擦 onboarding + AHA moment」尚未实现（需先检测本机微信运行态 → 一键发现候选工作群 → 首屏直接呈现已拆好的 `#频道` 与洞察）；工厂需在仓库创建 `ai-fix` 标签并端到端跑通一条真实 issue。
+- 门禁：`npm test` 3/3（沙箱内端口绑定受限，需非沙箱跑）、`npm run build` PASS、Release 资产校验 PASS；CI 对 `3b49e8e` 通过。
+- 零摩擦 onboarding 已实现（`?onboarding=1` 可强制预览）：三步「确认微信在侧 → 勾选候选工作群（默认前 3，家人私密不出现）→ 一键只读聆听并重建频道」，完成后数字呈现客户频道 / 归位对话 / 聆听会话数（AHA），老用户有白名单会话时自动跳过；`ego-browser` 1440/1280/768/375 实测 `overflowX = false`、卡片在视口内、`console error = 0`，截图 `docs/evidence/screenshots/onboarding-{1440,pick-1440,pick-375}.png`；`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings。
+- 下一步：onboarding 第三步（AHA 页）与真实首次安装路径尚未在本机实跑写入（避免改动当前白名单数据），需在干净 profile 或新机验证；工厂需端到端跑通一条真实 `ai-fix` issue。
 
 ## 验证方式（冒烟与回归清单）
 
