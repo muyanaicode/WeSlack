@@ -27,6 +27,7 @@ const BANNED_FONTS_RE = /\b(Inter|Roboto|Open Sans|Poppins|Instrument Serif|Spac
 const BUZZWORDS_RE = /\b(seamless|powerful|revolutionary|next-gen|cutting-edge|unlock|supercharge|streamline|empower)\b/ig;
 const EMOJI_RE = /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20E3]/gu;
 const STATUS_WORDS_RE = /(现行|归档|草稿)/g;
+const INTERNAL_LEAK_RE = /(?:onto_products|catalog_plans|先不打折|硬成本|赛马(?:测投|调仓|操盘|数据|结果|报告)?|三证验真|双周三证|一核三态|狗粮|BrandBrain|0600\s*(?:权限|本机)|Console\s+CRM|\bBearer\b|\bFDE\b|\bADR-\d+)/g;
 const RAW_COLOR_RE = /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab)\s*\(/g;
 
 function walkFiles(dir, exts, skipNames = new Set(["node_modules", "target", "dist", ".git", ".agos", ".design-workflow"])) {
@@ -214,6 +215,11 @@ export function checkTokensAndStyles(tokensCss, styleCssFiles, tsxFiles, enhance
     if (sw) {
       violations.push(`${rel}: [NO_STATUS_WORD] internal status word "${sw[0]}" leaked into UI copy`);
     }
+    INTERNAL_LEAK_RE.lastIndex = 0;
+    const il = INTERNAL_LEAK_RE.exec(clean);
+    if (il) {
+      violations.push(`${rel}: [NO_INTERNAL_LEAK] internal/engineering jargon "${il[0]}" leaked into UI copy`);
+    }
   }
 
   if (usesClosedBy && !enhancementsTs.includes('"closedBy" in HTMLDialogElement.prototype')) {
@@ -260,6 +266,9 @@ export function checkErrorCodeAndHelpParity(errorRs, helpContentTs, helpDocs) {
     STATUS_WORDS_RE.lastIndex = 0;
     const sw = STATUS_WORDS_RE.exec(content);
     if (sw) violations.push(`${rel}: [NO_STATUS_WORD] internal status word "${sw[0]}" in help docs`);
+    INTERNAL_LEAK_RE.lastIndex = 0;
+    const il = INTERNAL_LEAK_RE.exec(content);
+    if (il) violations.push(`${rel}: [NO_INTERNAL_LEAK] internal/engineering jargon "${il[0]}" in help docs`);
   }
   return violations;
 }
@@ -337,6 +346,7 @@ function runSelftest() {
     ["Help zh/en parity drift", () => checkErrorCodeAndHelpParity('"ERR_A"', 'zh: { code: "ERR_A" }\n  en: { code: "ERR_B" }', [])],
     ["Prod Rust unwrap()", () => checkErrorHandlingHygiene([{ rel: "crates/weslack-core/src/x.rs", content: "pub fn f(x: Option<i32>) -> i32 { x.unwrap() }" }])],
     ["Silent empty catch in UI", () => checkErrorHandlingHygiene([{ rel: "src/App.tsx", content: "try { foo(); } catch (e) { }" }])],
+    ["Internal/engineering jargon leak in UI", () => checkTokensAndStyles(validTokens, [{ rel: "src/styles/app.css", content: validCss }], [{ rel: "src/App.tsx", content: "<span>驱动 Console CRM 按 onto_products 核价，0600 权限</span>" }], validEnh)],
   ];
 
   for (const [name, fn] of cases) {

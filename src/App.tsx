@@ -2040,7 +2040,7 @@ export function App(): ReactElement {
               <fieldset ref={providerFieldsetRef} className="provider-fieldset">
                 <legend className="field-label">推理模型与数据流向（三选一）</legend>
                 <span className="field-hint">
-                  密钥仅以 0600 权限保存在仓库外 ~/.weslack/config.json，浏览器永远不会回读明文；密码框留空保存将保留原密钥。
+                  密钥仅以本机私密权限保存在个人目录，浏览器永远不会回读明文；密码框留空保存将保留原密钥。
                 </span>
                 {(["local", "byok", "cloud"] as ProviderSlotId[]).map((slotId) => {
                   const meta = PROVIDER_META[slotId];
@@ -2211,7 +2211,7 @@ export function App(): ReactElement {
               <fieldset className="provider-fieldset">
                 <legend className="field-label">CRM 自动报价连接器（事件驱动）</legend>
                 <span className="field-hint">
-                  仅发送本地脱敏后的结构化需求事实（不含原始聊天文本），驱动 Console CRM 自动核价立账；访问凭证以 0600 权限保存在仓库外 ~/.weslack/config.json。
+                  仅发送本地脱敏后的结构化需求事实（不含原始聊天文本），自动同步至企业客户管理系统生成正式报价单；访问密钥仅以本机私密权限保存，绝不随代码同步。
                 </span>
                 <div className="provider-card">
                   <div className="field-group">
@@ -2265,7 +2265,7 @@ export function App(): ReactElement {
                   <div className="field-group">
                     <div className="card-header">
                       <label htmlFor="crm-quote-auth" className="field-label">
-                        CRM 访问凭证（Bearer，0600 本机落盘）
+                        CRM 访问密钥（仅保存在本机）
                       </label>
                       {providerSettings.crm_connector?.has_saved_auth &&
                         !providerDraft.crm_connector.clear_auth && (

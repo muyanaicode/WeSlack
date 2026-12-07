@@ -9,6 +9,11 @@
 3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
 
+## 2026-12-07 · 前端客户可见文案纯度加固与不变量门禁第 13 条（checkpoint，本地全绿）
+
+- 产出：清理 `src/App.tsx` 中模型与 CRM 连接器卡片的工程/内部表述（移除 `Console CRM`、`0600 权限`、`~/.weslack/config.json`、`Bearer，0600 本机落盘`），改为清晰的本机安全存储说明；扩展 `scripts/lint-invariants.mjs` 新增 `[NO_INTERNAL_LEAK]` 客户可见文案纯度拦截（涵盖内部黑话、库表名与系统权限术语）及 `--selftest` 第 13 项突变验证。
+- 验证：`cargo test --workspace --offline`（14/14）、`cargo check --manifest-path src-tauri/Cargo.toml --offline` 0 警告、`lint-invariants.mjs` 0 违规（`--selftest` 13/13）、`npm test && npm run build` PASS、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings。
+
 ## 2026-12-06 · 事件驱动 CRM 自动报价入口（checkpoint，端到端闭环验证）
 
 - 产出：`models.rs` / `provider_config.rs` 新增 `crm_connector`（Bearer 凭证以 0600 原子落盘 `~/.weslack/config.json`，`PublicCrmConnectorSettings` 绝不含密钥字段名）；`connectors.rs` / `rpc.rs` / `storage.rs` 新增 `build_crm_quote_event_payload`（`weslack.quote_event/v1`，本地 `redact_sensitive_for_llm` 脱敏且结构级剔除 `raw` 等原始聊天字段）、`deliver_crm_quote_event`、`engine_get` 与 `trigger_crm_quote` RPC；`tests/invariants.rs` 新增 `invariant_crm_quote_event_omits_raw_chat_and_redacts_pii`；`src/types.ts` + `src/App.tsx` 在设置弹窗增加 CRM 连接器配置并在粘贴深析台账卡增加「生成 CRM 报价」按钮与报价单号/金额回显。
