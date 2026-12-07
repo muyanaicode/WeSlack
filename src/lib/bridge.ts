@@ -4,14 +4,27 @@ interface TauriInternals {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 }
 
+interface TauriGlobal {
+  core?: {
+    invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+  event?: {
+    listen: (event: string, handler: () => void) => Promise<() => void>;
+  };
+}
+
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: TauriInternals;
+    __TAURI__?: TauriGlobal;
   }
 }
 
 export function isTauriRuntime(): boolean {
-  return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__?.core)
+  );
 }
 
 export async function callBackendRpc<T>(
@@ -19,11 +32,9 @@ export async function callBackendRpc<T>(
   params: Record<string, unknown> = {},
 ): Promise<RpcEnvelope<T>> {
   try {
-    if (isTauriRuntime() && window.__TAURI_INTERNALS__) {
-      return await window.__TAURI_INTERNALS__.invoke<RpcEnvelope<T>>(
-        "weslack_rpc",
-        { method, params },
-      );
+    const tauriInvoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+    if (isTauriRuntime() && tauriInvoke) {
+      return await tauriInvoke<RpcEnvelope<T>>("weslack_rpc", { method, params });
     }
 
     const response = await fetch("/api/rpc", {
@@ -69,11 +80,35 @@ export function subscribeProactiveEvents(onDelta: () => void): () => void {
   }
 
   if (isTauriRuntime()) {
+    let unlistenFn: (() => void) | null = null;
+    let disposed = false;
+    const tauriListen = window.__TAURI__?.event?.listen;
+    if (tauriListen) {
+      void tauriListen("weslack://proactive-delta", () => {
+        if (!disposed) {
+          onDelta();
+        }
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenFn = fn;
+          }
+        })
+        .catch((err) => {
+          console.warn("[WeSlack Tauri] event listen fallback to interval:", err);
+        });
+    }
     const timer = window.setInterval(() => {
       onDelta();
     }, 15000);
     return () => {
+      disposed = true;
       window.clearInterval(timer);
+      if (unlistenFn) {
+        unlistenFn();
+      }
     };
   }
 

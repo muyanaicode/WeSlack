@@ -9,6 +9,13 @@
 3. `./.design-workflow/bin/design doctor --strict`：核验 147 个 Token 零裸色值、4 档断点与四态契约完整性。
 4. `ego-browser` 真实浏览器冒烟：启动 `PORT=4173 node scripts/preview-server.mjs`，在精确视口（`1440 / 1280 / 768 / 375`）下核验 `empty / loading / error / success` 及设置、双语帮助、开源与云托管方案 `<dialog>`（`/?modal=cloud`），确认 `pageOverflow = false`、`console error = 0`。
 
+## 2026-12-07 · 原生 macOS 桌面客户端 `WeSlack.app` 打包安装与单核常驻上线（checkpoint，本地全绿）
+
+- 产出：升级 `src-tauri/tauri.conf.json`（开启 `withGlobalTauri: true`，主窗默认 `1180×820` 适配 `#频道` 双栏桌面工作台，最小 `380×560` 仍可缩成贴边侧栏）、`src/lib/bridge.ts`（优先走 `window.__TAURI__.core.invoke` 并直连 `weslack://proactive-delta` 实时推送）、`src-tauri/src/lib.rs`（启动自动补齐 GUI 进程 `PATH` 保障 `wechat-vault` 可达，并统一复用 `$HOME/WeSlack/.weslack-data/weslack.db` 消除与 CLI/MCP 脑裂）；在 `daemon.rs` / `rpc.rs` / `weslack-cli` 新增 `io.weslack.app` LaunchAgent 管理，并新增确定性打包脚本 `scripts/bundle-macos-app.mjs`（`npm run bundle:macos`：`tauri/custom-protocol` 离线编译 + `AppIcon.icns` + `Info.plist` + `codesign` + `lsregister`）。
+- 上线与实机验证：已打包安装至 `/Applications/WeSlack.app` 并注册 Spotlight/LaunchServices；已下线临时 Node 浏览器服务（`io.weslack.ui`）与独立 CLI 守护（`io.weslack.daemon`），改由单一原生客户端 `io.weslack.app`（`launchctl` `state = running`, PID `10125`）承载主窗口 + 菜单栏托盘 + 内置后台守护；实测 `daemon-status` 返回 `running: true, pid: 10125, autostart_installed: true`，静默截屏实测原生 `1180×820` Cocoa 窗口完整渲染 `#频道`、`常驻守护中`、`#湖北新德晟`、`#枣阳军创`、`#潘立锋 · 渠道协同` 与 112 条本地微信会话。
+- 门禁：`cargo test --workspace --offline`（21/21）、`cargo build --release --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol --offline` 0 警告、`npm test`（3/3 E2E + `lint-invariants` 0 违规 + `--selftest` 13/13）& `npm run build` PASS、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings。
+- 下一步：用户直接通过 Spotlight / 应用程序 `/Applications/WeSlack.app` 或菜单栏图标即可随时唤起与关窗常驻；按需接通 HQ CRM 实时报价端点。
+
 ## 2026-12-07 · WeSlack 双常驻 LaunchAgent 上线（`io.weslack.daemon` + `io.weslack.ui`）与实库实测闭环（checkpoint，本地全绿）
 
 - 产出：修复 `crates/weslack-cli/src/main.rs` 在 `launchd` `/dev/null` EOF 下 `daemon` 立即退出的缺陷，新增 `install-ui-autostart` / `uninstall-ui-autostart`；加固 `crates/weslack-core/src/daemon.rs` 生成带绝对路径、`WorkingDirectory`、`PATH` 与日志的 `io.weslack.daemon.plist` 与 `io.weslack.ui.plist`；升级 `scripts/preview-server.mjs` 支持 `WESLACK_EXTERNAL_DAEMON=1` 零锁冲突监控 `daemon.status.json` 推送 SSE 及全量频道变更广播。

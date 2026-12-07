@@ -4,8 +4,9 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 use weslack_core::daemon::{
-    install_macos_launch_agent, install_macos_ui_launch_agent, read_daemon_status, run_daemon_tick,
-    spawn_background_daemon, uninstall_macos_launch_agent, uninstall_macos_ui_launch_agent,
+    install_macos_app_launch_agent, install_macos_launch_agent, install_macos_ui_launch_agent,
+    read_daemon_status, run_daemon_tick, spawn_background_daemon, uninstall_macos_app_launch_agent,
+    uninstall_macos_launch_agent, uninstall_macos_ui_launch_agent,
 };
 use weslack_core::demo_seed::seed_demo_workspace;
 use weslack_core::mcp_bridge::{handle_mcp_jsonrpc, mcp_tools_manifest};
@@ -269,6 +270,29 @@ fn main() {
             Ok(removed) => println!("{}", json!({ "removed": removed })),
             Err(e) => {
                 eprintln!("Uninstall UI autostart failed: {}", e);
+                std::process::exit(1);
+            }
+        },
+        "install-app-autostart" => {
+            let db = PathBuf::from(
+                flag_val(&args, "--db").unwrap_or_else(|| ".weslack-data/weslack.db".into()),
+            );
+            let app = PathBuf::from(
+                flag_val(&args, "--app")
+                    .unwrap_or_else(|| "/Applications/WeSlack.app/Contents/MacOS/weslack-desktop".into()),
+            );
+            match install_macos_app_launch_agent(&app, &db, None) {
+                Ok(p) => println!("{}", json!({ "installed": true, "plist": p })),
+                Err(e) => {
+                    eprintln!("Install app autostart failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "uninstall-app-autostart" => match uninstall_macos_app_launch_agent(None) {
+            Ok(removed) => println!("{}", json!({ "removed": removed })),
+            Err(e) => {
+                eprintln!("Uninstall app autostart failed: {}", e);
                 std::process::exit(1);
             }
         },

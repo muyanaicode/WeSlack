@@ -53,15 +53,64 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+fn enrich_gui_process_path() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return;
+    }
+    let current = std::env::var("PATH").unwrap_or_default();
+    let extras = [
+        format!("{}/.local/bin", home),
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+    ];
+    let mut parts: Vec<String> = Vec::new();
+    for p in extras {
+        if !current.split(':').any(|seg| seg == p) {
+            parts.push(p);
+        }
+    }
+    if !parts.is_empty() {
+        if !current.is_empty() {
+            parts.push(current);
+        }
+        std::env::set_var("PATH", parts.join(":"));
+    }
+}
+
+fn resolve_desktop_db_path(app: &tauri::App) -> PathBuf {
+    if let Ok(explicit) = std::env::var("WESLACK_DB_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let db_path = PathBuf::from(trimmed);
+            if let Some(parent) = db_path.parent() {
+                let _ = weslack_core::security::ensure_secure_data_dir(parent);
+            }
+            return db_path;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let workspace_db = PathBuf::from(&home).join("WeSlack/.weslack-data/weslack.db");
+        if workspace_db.exists() {
+            if let Some(parent) = workspace_db.parent() {
+                let _ = weslack_core::security::ensure_secure_data_dir(parent);
+            }
+            return workspace_db;
+        }
+    }
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from(".weslack-data"));
+    let _ = weslack_core::security::ensure_secure_data_dir(&app_data_dir);
+    app_data_dir.join("weslack.db")
+}
+
 pub fn run() {
+    enrich_gui_process_path();
     tauri::Builder::default()
         .setup(|app| {
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| PathBuf::from(".weslack-data"));
-            let _ = weslack_core::security::ensure_secure_data_dir(&app_data_dir);
-            let db_path = app_data_dir.join("weslack.db");
+            let db_path = resolve_desktop_db_path(app);
 
             // 启动后台常驻守护线程：文件指纹静默防抖感知 + 15 秒墙钟提醒调度 + 实时推送前端刷新
             let delta_handle = app.handle().clone();
@@ -86,7 +135,7 @@ pub fn run() {
             });
 
             // 构建系统托盘 / macOS 菜单栏常驻图标与快捷菜单
-            let show_item = MenuItemBuilder::with_id("tray_show", "打开 WeSlack 主动简报").build(app)?;
+            let show_item = MenuItemBuilder::with_id("tray_show", "打开 WeSlack 工作台").build(app)?;
             let patrol_item = MenuItemBuilder::with_id("tray_patrol", "立即巡检新消息与提醒").build(app)?;
             let quit_item = MenuItemBuilder::with_id("tray_quit", "彻底退出 WeSlack").build(app)?;
             let tray_menu = MenuBuilder::new(app)

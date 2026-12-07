@@ -10,7 +10,8 @@ use crate::connectors::{
     build_notion_todo_payload, deliver_crm_quote_event, deliver_webhook_json,
 };
 use crate::daemon::{
-    install_macos_launch_agent, read_daemon_status, run_daemon_tick, uninstall_macos_launch_agent,
+    install_macos_app_launch_agent, install_macos_launch_agent, read_daemon_status, run_daemon_tick,
+    uninstall_macos_app_launch_agent, uninstall_macos_launch_agent,
 };
 use crate::deep_analysis::analyze_pasted_text;
 use crate::degrade::VisualOcrDeduplicator;
@@ -911,9 +912,19 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             if !skip_la {
                 if next.autostart_enabled {
                     if let Ok(exe) = std::env::current_exe() {
-                        let _ = install_macos_launch_agent(&exe, db_path, None);
+                        let is_desktop = exe
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.contains("weslack-desktop"))
+                            .unwrap_or(false);
+                        if is_desktop {
+                            let _ = install_macos_app_launch_agent(&exe, db_path, None);
+                        } else {
+                            let _ = install_macos_launch_agent(&exe, db_path, None);
+                        }
                     }
                 } else {
+                    let _ = uninstall_macos_app_launch_agent(None);
                     let _ = uninstall_macos_launch_agent(None);
                 }
             }

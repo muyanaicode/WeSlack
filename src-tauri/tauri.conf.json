@@ -10,15 +10,16 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
         "title": "WeSlack",
-        "width": 390,
-        "height": 780,
-        "minWidth": 360,
-        "minHeight": 520,
-        "alwaysOnTop": true,
+        "width": 1180,
+        "height": 820,
+        "minWidth": 380,
+        "minHeight": 560,
+        "alwaysOnTop": false,
         "decorations": true,
         "resizable": true
       }

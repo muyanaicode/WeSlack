@@ -1,0 +1,163 @@
+import { execFileSync } from "node:child_process";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const DIST_INDEX = join(ROOT, "dist", "index.html");
+const TAURI_DIR = join(ROOT, "src-tauri");
+const TAURI_BIN = join(TAURI_DIR, "target", "release", "weslack-desktop");
+const ICON_SRC = join(TAURI_DIR, "icons", "icon.png");
+const BUNDLE_DIR = join(TAURI_DIR, "target", "release", "bundle", "macos");
+const APP_BUNDLE = join(BUNDLE_DIR, "WeSlack.app");
+
+const shouldInstall = process.argv.includes("--install");
+const skipBuild = process.argv.includes("--skip-build");
+
+if (!existsSync(DIST_INDEX)) {
+  console.error("[bundle-macos-app] dist/index.html missing; run `npm run build` first.");
+  process.exit(1);
+}
+
+if (!skipBuild) {
+  execFileSync(
+    "cargo",
+    [
+      "build",
+      "--release",
+      "--manifest-path",
+      join(TAURI_DIR, "Cargo.toml"),
+      "--features",
+      "tauri/custom-protocol",
+      "--offline",
+    ],
+    { cwd: ROOT, stdio: "inherit" },
+  );
+}
+
+if (!existsSync(TAURI_BIN)) {
+  console.error(`[bundle-macos-app] Release binary not found at ${TAURI_BIN}`);
+  process.exit(1);
+}
+
+rmSync(APP_BUNDLE, { recursive: true, force: true });
+const macosDir = join(APP_BUNDLE, "Contents", "MacOS");
+const resourcesDir = join(APP_BUNDLE, "Contents", "Resources");
+mkdirSync(macosDir, { recursive: true });
+mkdirSync(resourcesDir, { recursive: true });
+
+const destBin = join(macosDir, "weslack-desktop");
+copyFileSync(TAURI_BIN, destBin);
+chmodSync(destBin, 0o755);
+
+// Generate multi-resolution macOS AppIcon.icns via sips + iconutil
+if (existsSync(ICON_SRC)) {
+  const tmpBase = mkdtempSync(join(tmpdir(), "weslack-iconset-"));
+  const iconsetDir = join(tmpBase, "AppIcon.iconset");
+  mkdirSync(iconsetDir, { recursive: true });
+  const sizes = [
+    ["icon_16x16.png", 16],
+    ["icon_16x16@2x.png", 32],
+    ["icon_32x32.png", 32],
+    ["icon_32x32@2x.png", 64],
+    ["icon_128x128.png", 128],
+    ["icon_128x128@2x.png", 256],
+    ["icon_256x256.png", 256],
+    ["icon_256x256@2x.png", 512],
+    ["icon_512x512.png", 512],
+    ["icon_512x512@2x.png", 1024],
+  ];
+  try {
+    for (const [name, px] of sizes) {
+      execFileSync(
+        "/usr/bin/sips",
+        ["-s", "format", "png", "-z", String(px), String(px), ICON_SRC, "--out", join(iconsetDir, name)],
+        { stdio: "ignore" },
+      );
+    }
+    try {
+      execFileSync("/usr/bin/iconutil", ["-c", "icns", iconsetDir, "-o", join(resourcesDir, "AppIcon.icns")], {
+        stdio: "ignore",
+      });
+    } catch {
+      execFileSync("/usr/bin/sips", ["-s", "format", "icns", ICON_SRC, "--out", join(resourcesDir, "AppIcon.icns")], {
+        stdio: "ignore",
+      });
+    }
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+}
+
+const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>WeSlack</string>
+  <key>CFBundleExecutable</key>
+  <string>weslack-desktop</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.weslack.sidecar</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>WeSlack</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+`;
+writeFileSync(join(APP_BUNDLE, "Contents", "Info.plist"), infoPlist, "utf8");
+
+execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", APP_BUNDLE], {
+  stdio: "inherit",
+});
+
+let installedPath = null;
+if (shouldInstall) {
+  let targetDir = "/Applications";
+  try {
+    accessSync(targetDir, constants.W_OK);
+  } catch {
+    targetDir = join(homedir(), "Applications");
+    mkdirSync(targetDir, { recursive: true });
+  }
+  installedPath = join(targetDir, "WeSlack.app");
+  rmSync(installedPath, { recursive: true, force: true });
+  cpSync(APP_BUNDLE, installedPath, { recursive: true });
+  execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", installedPath], {
+    stdio: "inherit",
+  });
+  const lsregister =
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+  if (existsSync(lsregister)) {
+    execFileSync(lsregister, ["-f", installedPath], { stdio: "ignore" });
+  }
+}
+
+console.log(JSON.stringify({ ok: true, bundlePath: APP_BUNDLE, installedPath }, null, 2));
