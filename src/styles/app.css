@@ -1616,3 +1616,98 @@ dialog.modal-sheet::backdrop {
   border-radius: var(--radius-sm);
   background-color: var(--color-surface);
 }
+
+/* ---- 今日视图事件卡片 ---- */
+.event-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-block-size: 60vh;
+  overflow: auto;
+}
+
+.event-card {
+  padding: var(--space-2-5);
+  border-radius: var(--radius-md);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+}
+
+.event-card-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  flex-wrap: wrap;
+}
+
+.event-badge {
+  padding: var(--space-0-5) var(--space-1-5);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.4;
+}
+
+.event-badge-p0_urgent {
+  background-color: var(--color-danger-bg);
+  color: var(--color-danger);
+}
+
+.event-badge-p1_important {
+  background-color: var(--color-warning-bg);
+  color: var(--color-warning);
+}
+
+.event-session {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+}
+
+.event-time {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-tertiary);
+  margin-inline-start: auto;
+}
+
+.event-title {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text);
+  line-height: 1.4;
+}
+
+.event-summary {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.event-action {
+  padding: var(--space-1-5);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface-subtle);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+}
+
+.event-action-label {
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text);
+}
+
+.event-action-text {
+  margin-inline-start: var(--space-1);
+}
+
+.event-actions {
+  display: flex;
+  gap: var(--space-1-5);
+  flex-wrap: wrap;
+}

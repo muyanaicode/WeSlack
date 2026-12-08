@@ -2,6 +2,16 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-08 · Phase 1 事件内核骨架 + 时间解析扩展 + 测试修复（checkpoint，本地全绿）
+
+- 新增 `crates/weslack-core/src/events.rs`：业务事件扫描器（`scan_business_events`），按会话+类型聚类新消息，识别承诺/截止/待回复/报价/文档/风险六类事件，合并同类后写入 `proactive_items`；`get_today_events` 供前端「今日视图」调用。
+- `temporal.rs` 新增纯日号解析（`19号`/`20号` 等，默认当前月，已过则推下月），支持「19号腾房」类表达。
+- `rpc.rs` 新增 `scan_events` / `today_events` 两个 RPC；`lib.rs` 注册 `events` 模块。
+- `demo_seed.rs` 注释说明 `rescan_all=true` 的语义（绕过 24h 窗口，确保演示环境生成主动事件）。
+- 前端 `App.tsx` / `app.css` 新增「今日事件」面板骨架（UI 接线待下一步）。
+- **测试修复**：`npm test` 失败根因是 preview-server 按 mtimeMs 选了旧 release 二进制（编译于 seed 逻辑修复前），重新 `cargo build --release -p weslack-cli` 后 3/3 通过；`cargo test --workspace` 24/24、`npm run build` PASS、`cargo check`（Tauri）0 警告。
+- 下一步：前端今日事件面板 UI 接线；房东「19号腾房」事件端到端验证；`NEEDS_CONFIRMATION` 二次确认按钮。
+
 ## 2026-12-08 · 事件驱动本地智能体自主执行闭环（checkpoint，本地全绿）
 
 - 四步链路落地：守护进程扫描白名单新消息（通用动作线索，不固定任务/技能）→ `agent_tasks` 提案（幂等去重、14 天窗口）→ 用户点「批准执行」→ 本机 Claude Code 在 `agent-runs/<task_id>/` 独立工作目录自主执行，结果与 `NEEDS_CONFIRMATION` 回写任务。

@@ -115,6 +115,7 @@ pub fn parse_temporal_expression(text: &str, anchor_ts: i64) -> Option<TemporalS
     static REL_DAY_RE: OnceLock<Regex> = OnceLock::new();
     static EN_REL_RE: OnceLock<Regex> = OnceLock::new();
     static MONTH_DAY_RE: OnceLock<Regex> = OnceLock::new();
+    static DAY_ONLY_RE: OnceLock<Regex> = OnceLock::new();
     static WEEKDAY_RE: OnceLock<Regex> = OnceLock::new();
 
     let anchor_dt = local_dt_from_ts(anchor_ts);
@@ -216,6 +217,43 @@ pub fn parse_temporal_expression(text: &str, anchor_ts: i64) -> Option<TemporalS
                         d = next_y;
                     }
                 }
+                let (h, m) = parse_clock_hint(text).unwrap_or((10, 0));
+                let due = local_date_time_ts(d, h, m);
+                let remind = if text.contains('前') && due - 3600 > anchor_ts {
+                    due - 3600
+                } else {
+                    due
+                };
+                return Some(TemporalSpan {
+                    due_at_ts: due,
+                    remind_at_ts: remind,
+                    label: format!("{}月{}日 {:02}:{:02}", month, day, h, m),
+                });
+            }
+        }
+    }
+
+    // 2.5 纯日号（如 19号、20号），默认当前月份
+    let day_only = DAY_ONLY_RE.get_or_init(|| {
+        Regex::new(r"(\d{1,2})[日号]").unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    });
+    if let Some(cap) = day_only.captures(text) {
+        let day: u32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        if (1..=31).contains(&day) {
+            let mut year = anchor_date.year();
+            let mut month = anchor_date.month();
+            let mut d = NaiveDate::from_ymd_opt(year, month, day);
+            if d.map(|d| d < anchor_date).unwrap_or(false) {
+                // 如果当前月该日已过，推至下月
+                if month == 12 {
+                    year += 1;
+                    month = 1;
+                } else {
+                    month += 1;
+                }
+                d = NaiveDate::from_ymd_opt(year, month, day);
+            }
+            if let Some(d) = d {
                 let (h, m) = parse_clock_hint(text).unwrap_or((10, 0));
                 let due = local_date_time_ts(d, h, m);
                 let remind = if text.contains('前') && due - 3600 > anchor_ts {

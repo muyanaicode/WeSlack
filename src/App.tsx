@@ -70,7 +70,7 @@ import type {
 const CLOUD_CATALOG: CloudCatalog = cloudCatalogJson as CloudCatalog;
 const TRIAGE_INBOX_CHANNEL_ID = "ch-inbox-triage";
 
-type ActiveTab = "channels" | "pulse" | "materials" | "clusters" | "deep" | "todos" | "search";
+type ActiveTab = "today" | "channels" | "pulse" | "materials" | "clusters" | "deep" | "todos" | "search";
 
 const CIRCLE_META: Record<CircleTier, { label: string; badge: string; hint: string }> = {
   family_inner: {
@@ -366,6 +366,7 @@ export function App(): ReactElement {
   const [providerDraft, setProviderDraft] = useState<ProviderDraftState | null>(null);
   const [entries, setEntries] = useState<AnalysisEntry[]>([]);
   const [proactiveItems, setProactiveItems] = useState<ProactiveItem[]>([]);
+  const [todayEvents, setTodayEvents] = useState<ProactiveItem[]>([]);
   const [agentTasks, setAgentTasks] = useState<AgentTask[]>([]);
   const [agentExecutors, setAgentExecutors] = useState<AgentExecutor[]>([]);
   const [agentChoice, setAgentChoice] = useState("claude");
@@ -573,6 +574,16 @@ export function App(): ReactElement {
     if (d.proactive_settings) {
       setProactiveSettings(d.proactive_settings);
     }
+    // 今日事件：从 proactive_items 中筛选 P0/P1 且 24 小时内创建的
+    const nowTs = Date.now() / 1000;
+    const today = (d.proactive_items ?? [])
+      .filter((item) => {
+        const isRecent = nowTs - item.created_at_ts < 86400;
+        const isUrgent = item.priority === "p0_urgent" || item.priority === "p1_important";
+        return isRecent && isUrgent;
+      })
+      .slice(0, 10);
+    setTodayEvents(today);
     if (d.daemon_status) {
       setDaemonStatus(d.daemon_status);
     }
@@ -2307,6 +2318,19 @@ export function App(): ReactElement {
             type="button"
             role="tab"
             className="tab-btn"
+            aria-selected={tab === "today"}
+            onClick={() => {
+              setTab("today");
+              setContextExpanded(false);
+            }}
+          >
+            <span>今日</span>
+            <span className="count-pill">{todayEvents.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
             aria-selected={tab === "channels"}
             data-testid="tab-channels"
             onClick={() => {
@@ -2525,6 +2549,77 @@ export function App(): ReactElement {
       ) : (
         <main className={showContextDrawer ? "workspace-split" : "workspace-single"}>
           <div className="primary-column">
+            {tab === "today" && (
+              <section className="surface-card" data-testid="today-workspace">
+                <div className="card-header">
+                  <h2 className="card-title">今日需要关注</h2>
+                  <span className="muted-copy">
+                    过去 24 小时内生成的 P0/P1 事件，按优先级排序
+                  </span>
+                </div>
+                {todayEvents.length === 0 ? (
+                  <div className="empty-state">
+                    <p className="body-copy">暂无需要关注的事件。新消息会在后台自动扫描并生成提醒。</p>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => {
+                        void callBackendRpc("events_scan", {});
+                        void loadBootstrap(false);
+                      }}
+                    >
+                      立即扫描
+                    </button>
+                  </div>
+                ) : (
+                  <div className="event-list">
+                    {todayEvents.map((event) => (
+                      <article key={event.item_id} className={`event-card event-priority-${event.priority}`}>
+                        <div className="event-card-header">
+                          <span className={`event-badge event-badge-${event.priority}`}>
+                            {event.priority === "p0_urgent" ? "紧急" : "重要"}
+                          </span>
+                          <span className="event-session">{event.session_title}</span>
+                          <span className="event-time">
+                            {new Date(event.created_at_ts * 1000).toLocaleTimeString("zh-CN", {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </span>
+                        </div>
+                        <h3 className="event-title">{event.title}</h3>
+                        <p className="event-summary">{event.summary.slice(0, 200)}</p>
+                        {event.suggested_reply && (
+                          <div className="event-action">
+                            <span className="event-action-label">建议：</span>
+                            <span className="event-action-text">{event.suggested_reply}</span>
+                          </div>
+                        )}
+                        <div className="event-actions">
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            onClick={() => {
+                              setActiveSessionId(event.session_id);
+                              setTab("channels");
+                            }}
+                          >
+                            查看来源
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            onClick={() => void handleActProactiveItem(event.item_id, "done")}
+                          >
+                            已处理
+                          </button>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
             {tab === "channels" && (
               <section className="channel-workspace-grid" data-testid="channels-workspace">
                 <div className="channel-mobile-bar surface-card">
@@ -3435,7 +3530,7 @@ export function App(): ReactElement {
                     </label>
                     <select
                       id="agent-executor-choice"
-                      className="text-input"
+                      className="select-control"
                       value={agentChoice}
                       onChange={(e) => setAgentChoice(e.target.value)}
                     >

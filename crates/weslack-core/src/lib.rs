@@ -17,6 +17,7 @@ pub mod rpc;
 pub mod security;
 pub mod storage;
 pub mod temporal;
+pub mod events;
 pub mod vault_adapter;
 pub mod window_tracker;
 

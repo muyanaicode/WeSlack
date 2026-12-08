@@ -187,6 +187,41 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "tasks": store.list_agent_tasks(30)?
             }))
         }
+        "events_scan" => {
+            let now_ts = chrono::Utc::now().timestamp();
+            let events = crate::events::scan_business_events(&store, now_ts)?;
+            let created = crate::events::persist_events(&store, &events)?;
+            Ok(json!({
+                "created": created,
+                "events": events.iter().map(|e| {
+                    json!({
+                        "event_id": e.item.item_id,
+                        "type": e.event_type,
+                        "entity": e.entity,
+                        "lifecycle": e.lifecycle,
+                        "suggested_action": e.suggested_action,
+                        "title": e.item.title,
+                        "summary": e.item.summary,
+                    })
+                }).collect::<Vec<_>>()
+            }))
+        }
+        "events_today" => {
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let events = crate::events::get_today_events(&store, limit)?;
+            Ok(json!({
+                "events": events.iter().map(|e| json!({
+                    "item_id": e.item_id,
+                    "title": e.title,
+                    "kind": e.kind.as_str(),
+                    "priority": e.priority.as_str(),
+                    "session_title": e.session_title,
+                    "summary": e.summary,
+                    "suggested_reply": e.suggested_reply,
+                    "created_at_ts": e.created_at_ts,
+                })).collect::<Vec<_>>()
+            }))
+        }
         "agent_task_approve" => {
             let task_id = req_str(params, "task_id")?;
             let agent_id = params.get("agent").and_then(|v| v.as_str());

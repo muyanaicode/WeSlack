@@ -64,7 +64,8 @@ pub fn seed_demo_workspace(store: &mut HybridStore) -> Result<usize> {
         store.upsert_contact(c)?;
     }
 
-    let base_ts: i64 = 1_795_720_000;
+    // 使用当前时间作为演示数据基准，确保 24 小时窗口内的主动事件能被正确识别。
+    let base_ts: i64 = chrono::Utc::now().timestamp() - 3600;
     let raw_messages = vec![
         RawChatMessage {
             message_id: "m-101".into(),
@@ -296,7 +297,8 @@ pub fn seed_demo_workspace(store: &mut HybridStore) -> Result<usize> {
 
     let sessions = store.list_sessions()?;
     for session in sessions.iter().filter(|s| s.whitelisted && !s.blacklisted) {
-        let _ = evaluate_session_proactive_events(store, session, now_ts, false)?;
+        // 首次种子数据：rescan_all=true 绕过 24 小时窗口，确保演示环境能生成主动事件。
+        let _ = evaluate_session_proactive_events(store, session, now_ts, true)?;
     }
 
     let _ = crate::channels::rebuild_virtual_channels(store)?;
