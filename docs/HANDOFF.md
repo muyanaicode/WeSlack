@@ -12,7 +12,8 @@
 - 全量降噪：新增 `apply_denoise_all` RPC 与设置页「全量降噪（跳过家人私密）」按钮，真实库执行后 103 个会话开启只读清洗、跳过 2 个家人/黑名单；修复扫描水位线在单轮 3 条上限时会永久跳过同批后续消息的缺陷（改为 break 且不推进水位线）。注意：白名单扩大后主动简报 `pending_total_count` 涨到 224，后续需按圈层调阈值。
 - 真实事件跑通：`ZB-泓森沐言（北京）互联科技有限公司` 群「@… 我的9、10、11都没有申报」→ 扫描提案 → 批准 → 智能体自主产出《2026年9-11月未申报-处置清单.md》与《群内回复草稿.txt》，未申报未发送，状态 `needs_confirmation`，回问税种/主体与电子税务局授权；智能体报告本机未发现税务/记账类技能（用户提到开发过，需确认路径后接入）。
 - `/Applications/WeSlack.app` 已重打包为 Universal（arm64+x86_64，0.0.1）并 kickstart 重启，原生端新面板生效。
-- 多智能体接管：任务批准时可选择本机执行器（Claude Code / Kimi / Codex，`agent_executors` 探测可用性），任务记录 `agent_id`；Kimi 走 `kimi -p`（`-y` 与 `-p` 不兼容），产出统一落 `result.txt`，执行结果改为临时文件写完再落 `exit.code`，回收器不再读到半成品；同一任务可从 `needs_confirmation`/`done` 换智能体重跑。
+- 多智能体接管：任务批准时可选择本机执行器（Claude Code / Kimi / Codex，`agent_executors` 探测可用性），任务记录 `agent_id`；Kimi 走 `kimi -p`（`-y` 与 `-p` 不兼容），产出统一落 `result.txt`，执行结果改为临时文件写完再落 `exit.code`，回收器不再读到半成品；同一任务可从 `needs_confirmation`/`done` 换智能体重跑。实测：同一条「9、10、11 月未申报」任务由 Kimi 重跑 145s，正确回写 `needs_confirmation`（`result` 含 NEEDS_CONFIRMATION，已剥离 Kimi 版本横幅噪声）。
+- 企微边界：企业微信是独立客户端与加密库，`wechat-vault` 无法读取；真实库中不存在截图所示「11.26日29 沐连（杭州）」群及「赵芮/盛信宝津·额外收费」消息。接入路径：企微「会话内容存档」API 适配器（需管理员开通）、视觉 OCR 兜底、或手动创建智能体任务/粘贴深析（待做入口）。
 - 取消关注：主动简报卡片新增「取消关注此会话」（`set_session_circle` 静音并清掉该会话待处理项），频道工作台新增「不再关注此频道」（`mute_channel` 静音该频道涉及的全部会话并清空提醒）；临时库实测 `dismissed=3`。
 - 下一步：确认税务技能路径并接入；`NEEDS_CONFIRMATION` 增加二次确认按钮；主动简报阈值按全量会话重新调优。
 
