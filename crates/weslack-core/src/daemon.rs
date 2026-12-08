@@ -267,7 +267,7 @@ pub fn run_daemon_tick(
             );
             if vault.is_installed() {
                 let _ = vault.refresh_incremental_quiet();
-                if let Ok(remote_sessions) = vault.fetch_recent_sessions(60) {
+                if let Ok(remote_sessions) = vault.fetch_recent_sessions(5000) {
                     let local_sessions = store.list_sessions().unwrap_or_default();
                     for ls in local_sessions.iter().filter(|s| s.whitelisted && !s.blacklisted) {
                         if let Some(rs) = remote_sessions.iter().find(|r| r.session_id == ls.session_id) {
@@ -296,6 +296,47 @@ pub fn run_daemon_tick(
                         }
                     }
                 }
+            }
+        }
+
+        // 1.5 全量但不阻塞：每轮最多回填 10 个尚无游标的会话，每个 200 条，剩余留给后续 tick。
+        {
+            let vault = WechatVaultAdapter::new(
+                Some(app_settings.vault_cli_path.as_str()),
+                None,
+                Some(app_settings.windows_snapshot_dir.as_str()).filter(|s| !s.trim().is_empty()),
+            );
+            let local_sessions = store.list_sessions().unwrap_or_default();
+            let mut backfilled = 0usize;
+            let backfill_ready = vault.is_installed();
+            for ls in local_sessions
+                .iter()
+                .filter(|s| s.whitelisted && !s.blacklisted)
+                .filter(|_| backfill_ready)
+            {
+                if backfilled >= 10 {
+                    break;
+                }
+                let has_cursor = store
+                    .get_ingestion_cursor(&ls.session_id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let done_key = format!("backfill_done:{}", ls.session_id);
+                let done = store.engine_get(&done_key).ok().flatten().is_some();
+                if has_cursor || done {
+                    continue;
+                }
+                if let Ok(raws) = vault.fetch_chat_history(&ls.session_id, None, 200) {
+                    for raw in &raws {
+                        if store.ingest_raw_message(raw, None)?.is_some() {
+                            cdc_synced_messages += 1;
+                            last_cdc_ts = now_ts;
+                        }
+                    }
+                }
+                let _ = store.engine_set(&done_key, "1");
+                backfilled += 1;
             }
         }
 
@@ -329,11 +370,19 @@ pub fn run_daemon_tick(
         }
     }
 
-    // 3. 逐个白名单会话运行主动事件分诊（非白名单硬隔离，零感知）
+    // 3. 逐个白名单会话运行主动事件分诊（仅近 7 天活跃 + 全局积压封顶，避免全量会话洪泛）
     let mut new_proactive_items = 0usize;
     let sessions = store.list_sessions()?;
-    for session in sessions.iter().filter(|s| s.whitelisted && !s.blacklisted) {
-        new_proactive_items += evaluate_session_proactive_events(&store, session, now_ts, false)?;
+    let (_, open_total) = store.open_proactive_counts().unwrap_or((0, 0));
+    let recent_cutoff = now_ts - 7 * 24 * 3600;
+    if open_total < 300 {
+        for session in sessions
+            .iter()
+            .filter(|s| s.whitelisted && !s.blacklisted && s.last_active_ts >= recent_cutoff)
+        {
+            new_proactive_items +=
+                evaluate_session_proactive_events(&store, session, now_ts, false)?;
+        }
     }
 
     // 4. 运行双向 SLA、商机跟进与好友保温巡检

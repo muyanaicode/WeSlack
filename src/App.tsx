@@ -369,6 +369,7 @@ export function App(): ReactElement {
   const [agentTasks, setAgentTasks] = useState<AgentTask[]>([]);
   const [agentExecutors, setAgentExecutors] = useState<AgentExecutor[]>([]);
   const [agentChoice, setAgentChoice] = useState("claude");
+  const [settingsSessionQuery, setSettingsSessionQuery] = useState("");
   const [subscriptions, setSubscriptions] = useState<WatchSubscription[]>([]);
   const [materials, setMaterials] = useState<MaterialAsset[]>([]);
   const [proactiveSettings, setProactiveSettings] = useState<ProactiveSettings | null>(null);
@@ -1937,6 +1938,12 @@ export function App(): ReactElement {
   };
 
   const helpBundle = HELP_BUNDLES[helpLang];
+  const filteredSettingsSessions = sessions
+    .filter((s) => {
+      const q = settingsSessionQuery.trim().toLowerCase();
+      return !q || s.title.toLowerCase().includes(q);
+    })
+    .slice(0, 120);
   const showOnboarding = (!onboarded || forcedOnboardingPreview) && !loading && !errorState;
   const destination = describeDataDestination(providerSettings);
   const showContextDrawer = tab === "clusters" && contextExpanded;
@@ -2102,7 +2109,9 @@ export function App(): ReactElement {
                   </div>
                 </div>
                 <p className="onboarding-copy">
-                  过去要翻十几个群的客户上下文，现在按客户排好了。新消息会自动归位，未建档企业会先进入待归属收件箱等你确认。
+                  {onboardingResult && onboardingResult.channels === 0
+                    ? "后台正在全量回填会话（每轮 10 个，不阻塞操作）；进入工作台后频道和待办会边整理边出现，新消息自动归位。"
+                    : "过去要翻十几个群的客户上下文，现在按客户排好了。新消息会自动归位，未建档企业会先进入待归属收件箱等你确认。"}
                 </p>
                 <div className="onboarding-actions">
                   <button
@@ -5393,7 +5402,13 @@ export function App(): ReactElement {
 
             <div className="field-group">
               <span className="field-label">会话只读监听白名单</span>
-              <span className="field-hint">未勾选群聊绝不写入索引，也绝不参与摘要推理。</span>
+              <span className="field-hint">
+                未勾选群聊绝不写入索引，也绝不参与摘要推理。共 {sessions.length} 个会话
+                {sessions.length > filteredSettingsSessions.length
+                  ? `，当前显示 ${filteredSettingsSessions.length} 个（用搜索缩小范围）`
+                  : ""}
+                。
+              </span>
               <button
                 type="button"
                 className="btn btn-compact"
@@ -5414,7 +5429,15 @@ export function App(): ReactElement {
               >
                 重新播放新手引导
               </button>
-              {sessions.map((s) => (
+              <input
+                type="text"
+                className="text-input"
+                placeholder="搜索会话名称"
+                value={settingsSessionQuery}
+                onChange={(e) => setSettingsSessionQuery(e.target.value)}
+                aria-label="搜索会话名称"
+              />
+              {filteredSettingsSessions.map((s) => (
                 <label key={s.session_id} className="checkbox-label">
                   <input
                     type="checkbox"
