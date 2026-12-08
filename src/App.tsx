@@ -1111,6 +1111,23 @@ export function App(): ReactElement {
     setAgentTasks(res.data.tasks);
   };
 
+  const handleApplyDenoiseAll = async () => {
+    setBusyAction("denoise-all");
+    const res = await callBackendRpc<{ enabled: number; skipped: number; sessions: ChatSession[] }>(
+      "apply_denoise_all",
+      {},
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setSessions(res.data.sessions);
+    setNoticeBanner(
+      `已对 ${res.data.enabled} 个会话开启只读降噪清洗，跳过 ${res.data.skipped} 个家人私密或黑名单会话。`,
+    );
+  };
+
   const handleRefreshAgentTasks = async () => {
     const res = await callBackendRpc<{ tasks: AgentTask[] }>("agent_tasks", {});
     if (res.ok) {
@@ -5280,6 +5297,14 @@ export function App(): ReactElement {
             <div className="field-group">
               <span className="field-label">会话只读监听白名单</span>
               <span className="field-hint">未勾选群聊绝不写入索引，也绝不参与摘要推理。</span>
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={() => void handleApplyDenoiseAll()}
+                disabled={busyAction === "denoise-all"}
+              >
+                {busyAction === "denoise-all" ? "开启中" : "全量降噪（跳过家人私密）"}
+              </button>
               {sessions.map((s) => (
                 <label key={s.session_id} className="checkbox-label">
                   <input

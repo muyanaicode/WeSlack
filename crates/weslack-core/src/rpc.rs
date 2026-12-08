@@ -151,6 +151,30 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "total_indexed": store.total_whitelisted_messages()?
             }))
         }
+        "apply_denoise_all" => {
+            // 全量降噪：除黑名单与家人私密外，把所有本机会话纳入只读清洗。
+            let sessions = store.list_sessions()?;
+            let mut enabled = 0usize;
+            let mut skipped = 0usize;
+            for s in &sessions {
+                let family_title = ["一家", "家人", "家族", "爸妈", "老婆", "老公", "儿子", "女儿", "宝贝"]
+                    .iter()
+                    .any(|k| s.title.contains(k));
+                if s.blacklisted || s.circle == CircleTier::FamilyInner || family_title {
+                    skipped += 1;
+                    continue;
+                }
+                if !s.whitelisted {
+                    store.set_session_whitelist(&s.session_id, true)?;
+                    enabled += 1;
+                }
+            }
+            Ok(json!({
+                "enabled": enabled,
+                "skipped": skipped,
+                "sessions": store.list_sessions()?
+            }))
+        }
         "agent_tasks" => {
             let _ = refresh_agent_tasks(db_path);
             Ok(json!({ "tasks": store.list_agent_tasks(30)? }))

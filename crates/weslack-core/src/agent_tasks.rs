@@ -66,10 +66,10 @@ pub fn scan_actionable_events(store: &HybridStore) -> Result<Vec<AgentTask>> {
     let re = cue_regex();
 
     for (rowid, message_id, session_id, session_title, _sender, ts, text) in rows {
-        next_watermark = next_watermark.max(rowid);
         if created.len() >= MAX_NEW_TASKS_PER_TICK {
-            continue;
+            break;
         }
+        next_watermark = next_watermark.max(rowid);
         if now_ts - ts > TASK_MAX_AGE_SECS || text.trim().chars().count() < 8 {
             continue;
         }

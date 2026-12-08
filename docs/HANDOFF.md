@@ -9,7 +9,10 @@
 - 端到端实测（临时库）：扫描生成 3 条提案 → 批准 1 条 → 智能体 74 秒自主完成，产出装箱单/商业发票 CSV 与核对清单，并正确输出 `NEEDS_CONFIRMATION` 要求补充原始数据与授权，任务状态 `needs_confirmation`；RPC 与 UI（ego-browser 1440）均验证，截图 `docs/evidence/screenshots/agent-tasks-1440.png`。
 - 门禁：`cargo test --workspace --offline`（14+7+2 全过，含新增 2 项单测）、`npm test` 3/3、`npm run build`、`cargo check`（Tauri）0 警告、`verify-modern-web` 0 findings；`cargo clippy` 命中既有 `cloud_events.rs` 正则 look-around 报错（非本次改动），未处理。
 - 安全边界：仅白名单会话、仅显式批准；对外提交/发送由智能体停在确认步；凭据不落盘；消息正文作为不可信数据处理。
-- 下一步：在真实库上跑一条真实事件验证（会写入 `agent_tasks` 与 `~/.weslack-data/agent-runs/`）；把 `NEEDS_CONFIRMATION` 增加二次确认按钮与回执关联频道；`/Applications/WeSlack.app` 仍是旧构建，需重打包后新面板才在原生端可见。
+- 全量降噪：新增 `apply_denoise_all` RPC 与设置页「全量降噪（跳过家人私密）」按钮，真实库执行后 103 个会话开启只读清洗、跳过 2 个家人/黑名单；修复扫描水位线在单轮 3 条上限时会永久跳过同批后续消息的缺陷（改为 break 且不推进水位线）。注意：白名单扩大后主动简报 `pending_total_count` 涨到 224，后续需按圈层调阈值。
+- 真实事件跑通：`ZB-泓森沐言（北京）互联科技有限公司` 群「@… 我的9、10、11都没有申报」→ 扫描提案 → 批准 → 智能体自主产出《2026年9-11月未申报-处置清单.md》与《群内回复草稿.txt》，未申报未发送，状态 `needs_confirmation`，回问税种/主体与电子税务局授权；智能体报告本机未发现税务/记账类技能（用户提到开发过，需确认路径后接入）。
+- `/Applications/WeSlack.app` 已重打包为 Universal（arm64+x86_64，0.0.1）并 kickstart 重启，原生端新面板生效。
+- 下一步：确认税务技能路径并接入；`NEEDS_CONFIRMATION` 增加二次确认按钮；主动简报阈值按全量会话重新调优。
 
 ## 2026-12-07 · v0.0.1 Universal 客户端发布与 Issue → PR 开发工厂（checkpoint，已推送）
 
