@@ -217,7 +217,7 @@ impl WechatVaultAdapter {
 
     /// 读取最近会话元数据（仅返回群聊/会话列表供用户在白名单中显式勾选，不自动入库聊天正文）。
     pub fn fetch_recent_sessions(&self, limit: usize) -> Result<Vec<VaultSessionItem>> {
-        let lim_str = limit.clamp(1, 200).to_string();
+        let lim_str = limit.clamp(1, 5000).to_string();
         let sub = if self.windows_snapshot_dir.is_some() {
             vec!["chats", "--limit", lim_str.as_str(), "--format", "json"]
         } else {
@@ -365,7 +365,7 @@ impl WechatVaultAdapter {
     }
 
     pub fn fetch_contacts(&self, query: Option<&str>, limit: usize) -> Result<Vec<ContactEntry>> {
-        let lim_str = limit.clamp(1, 200).to_string();
+        let lim_str = limit.clamp(1, 5000).to_string();
         let mut args = vec!["contacts", "--limit", &lim_str, "--format", "json"];
         if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
             args.push("--query");

@@ -460,7 +460,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             Ok(serde_json::to_value(vault.status()).unwrap_or_default())
         }
         "sync_vault_sessions" => {
-            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
             let settings = store.load_settings()?;
             let vault = build_vault_adapter(&settings);
             let discovered = vault.fetch_recent_sessions(limit)?;
