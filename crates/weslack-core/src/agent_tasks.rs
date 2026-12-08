@@ -16,6 +16,36 @@ const STATUS_DONE: &str = "done";
 const STATUS_FAILED: &str = "failed";
 const STATUS_NEEDS_CONFIRMATION: &str = "needs_confirmation";
 const STATUS_DISMISSED: &str = "dismissed";
+pub const DEFAULT_AGENT: &str = "claude";
+
+/// 本机可接管的智能体执行器（id, 显示名, 可执行文件）。
+const EXECUTORS: &[(&str, &str, &str)] = &[
+    ("claude", "Claude Code", "claude"),
+    ("kimi", "Kimi", "kimi"),
+    ("codex", "Codex", "codex"),
+];
+
+pub fn agent_executors() -> Vec<(String, String, bool)> {
+    EXECUTORS
+        .iter()
+        .map(|(id, label, bin)| {
+            let available = Command::new("bash")
+                .arg("-lc")
+                .arg(format!("command -v {} >/dev/null 2>&1", bin))
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            ((*id).to_string(), (*label).to_string(), available)
+        })
+        .collect()
+}
+
+fn executor_available(id: &str) -> bool {
+    agent_executors()
+        .into_iter()
+        .any(|(eid, _, ok)| eid == id && ok)
+}
+
 
 fn cue_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -88,6 +118,7 @@ pub fn scan_actionable_events(store: &HybridStore) -> Result<Vec<AgentTask>> {
             status: STATUS_PROPOSED.to_string(),
             plan: String::new(),
             result: String::new(),
+            agent_id: DEFAULT_AGENT.to_string(),
             run_pid: None,
         };
         store.insert_agent_task(&task)?;
@@ -115,28 +146,53 @@ fn build_prompt(task: &AgentTask) -> String {
     )
 }
 
-/// 用户批准后，把任务交给本机 Claude Code 自主执行（后台进程，不阻塞 UI）。
-pub fn approve_agent_task(db_path: &Path, task_id: &str) -> Result<AgentTask> {
+fn runner_script(agent_id: &str) -> &'static str {
+    // 结果落盘后再写 exit.code，避免回收器读到半成品。
+    match agent_id {
+        "kimi" => "kimi -p \"$(cat prompt.txt)\" > result.tmp 2> stderr.tmp; code=$?; \
+            mv result.tmp result.txt; mv stderr.tmp stderr.log; echo $code > exit.code",
+        "codex" => "codex exec \"$(cat prompt.txt)\" > result.tmp 2> stderr.tmp; code=$?; \
+            mv result.tmp result.txt; mv stderr.tmp stderr.log; echo $code > exit.code",
+        _ => "claude -p \"$(cat prompt.txt)\" \
+        --permission-mode acceptEdits \
+        --allowedTools 'Read,Edit,Write,Glob,Grep,Bash,WebFetch' \
+        --output-format json > result.json.tmp 2> stderr.tmp; code=$?; \
+        mv result.json.tmp result.json; mv stderr.tmp stderr.log; echo $code > exit.code",
+    }
+}
+
+/// 用户批准后，把任务交给所选本机智能体自主执行（后台进程，不阻塞 UI）。
+pub fn approve_agent_task(db_path: &Path, task_id: &str, agent_id: Option<&str>) -> Result<AgentTask> {
     let store = HybridStore::open(db_path)?;
     let task = store
         .get_agent_task(task_id)?
         .ok_or_else(|| WeSlackError::InvalidInput(format!("任务 {task_id} 不存在")))?;
-    if task.status != STATUS_PROPOSED {
+    if matches!(task.status.as_str(), STATUS_RUNNING | STATUS_DISMISSED) {
         return Err(WeSlackError::InvalidInput(format!(
             "任务 {task_id} 当前状态为 {}，不能重复批准",
             task.status
         )));
     }
+    let agent_id = agent_id.filter(|a| !a.trim().is_empty()).unwrap_or(DEFAULT_AGENT);
+    if !EXECUTORS.iter().any(|(id, _, _)| *id == agent_id) {
+        return Err(WeSlackError::InvalidInput(format!("未知的智能体执行器：{agent_id}")));
+    }
+    if !executor_available(agent_id) {
+        return Err(WeSlackError::InvalidInput(format!(
+            "本机未安装 {agent_id}，无法接管任务"
+        )));
+    }
 
     let workspace = task_workspace(db_path, task_id);
     fs::create_dir_all(&workspace)?;
+    // 重新接管时清掉上一轮执行标记，避免状态被旧结果提前覆盖。
+    for stale in ["exit.code", "result.json", "result.txt", "stderr.log"] {
+        let _ = fs::remove_file(workspace.join(stale));
+    }
     let prompt = build_prompt(&task);
     fs::write(workspace.join("prompt.txt"), &prompt)?;
 
-    let script = "claude -p \"$(cat prompt.txt)\" \
-        --permission-mode acceptEdits \
-        --allowedTools 'Read,Edit,Write,Glob,Grep,Bash,WebFetch' \
-        --output-format json > result.json 2> stderr.log; echo $? > exit.code";
+    let script = runner_script(agent_id);
     let child = Command::new("bash")
         .arg("-lc")
         .arg(script)
@@ -147,10 +203,11 @@ pub fn approve_agent_task(db_path: &Path, task_id: &str) -> Result<AgentTask> {
         .spawn()?;
     let pid = child.id() as i32;
 
+    store.set_agent_task_agent(task_id, agent_id)?;
     store.update_agent_task_status(
         task_id,
         STATUS_RUNNING,
-        Some(&format!("工作目录：{}", workspace.display())),
+        Some(&format!("执行智能体：{agent_id}｜工作目录：{}", workspace.display())),
         Some(pid),
         now_secs(),
     )?;
@@ -161,10 +218,26 @@ pub fn approve_agent_task(db_path: &Path, task_id: &str) -> Result<AgentTask> {
 
 fn run_output(workspace: &Path) -> String {
     let result_raw = fs::read_to_string(workspace.join("result.json")).unwrap_or_default();
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&result_raw) {
-        if let Some(text) = value.get("result").and_then(|v| v.as_str()) {
-            return truncate_chars(text.trim(), 6000);
+    if !result_raw.trim().is_empty() {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&result_raw) {
+            if let Some(text) = value.get("result").and_then(|v| v.as_str()) {
+                return truncate_chars(text.trim(), 6000);
+            }
         }
+    }
+    let text = fs::read_to_string(workspace.join("result.txt")).unwrap_or_default();
+    if !text.trim().is_empty() {
+        let cleaned = text
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                !(t.starts_with("kimi version")
+                    || t.starts_with("Warning:")
+                    || t.starts_with("To resume this session:"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return truncate_chars(cleaned.trim(), 6000);
     }
     let stderr = fs::read_to_string(workspace.join("stderr.log")).unwrap_or_default();
     truncate_chars(stderr.trim(), 2000)

@@ -514,7 +514,14 @@ export interface AgentTask {
   status: "proposed" | "running" | "needs_confirmation" | "done" | "failed" | "dismissed";
   plan: string;
   result: string;
+  agent_id: string;
   run_pid?: number | null;
+}
+
+export interface AgentExecutor {
+  id: string;
+  label: string;
+  available: boolean;
 }
 
 export interface WebhookReceipt {

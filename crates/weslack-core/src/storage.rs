@@ -419,6 +419,7 @@ impl HybridStore {
                 status TEXT NOT NULL DEFAULT 'proposed',
                 plan TEXT NOT NULL DEFAULT '',
                 result TEXT NOT NULL DEFAULT '',
+                agent_id TEXT NOT NULL DEFAULT 'claude',
                 run_pid INTEGER
             );
 
@@ -427,6 +428,7 @@ impl HybridStore {
         )?;
 
         self.ensure_session_columns()?;
+        self.ensure_agent_task_columns()?;
         self.ensure_builtin_triage_channel()?;
 
         let existing_dim: Option<String> = self
@@ -542,6 +544,24 @@ impl HybridStore {
         settings.embedding_dim = new_dim;
         self.save_settings(&settings)?;
         Ok(rows.len())
+    }
+
+    fn ensure_agent_task_columns(&self) -> Result<()> {
+        let mut cols = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(agent_tasks)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                cols.insert(name);
+            }
+        }
+        if !cols.contains("agent_id") {
+            self.conn.execute(
+                "ALTER TABLE agent_tasks ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'claude'",
+                [],
+            )?;
+        }
+        Ok(())
     }
 
     fn ensure_session_columns(&self) -> Result<()> {
@@ -2915,8 +2935,8 @@ impl HybridStore {
         self.conn.execute(
             "INSERT OR IGNORE INTO agent_tasks
              (task_id, created_ts, updated_ts, source_session_id, source_session_title,
-              source_message_ids_json, title, trigger_text, status, plan, result, run_pid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+              source_message_ids_json, title, trigger_text, status, plan, result, agent_id, run_pid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 task.task_id,
                 task.created_ts,
@@ -2929,6 +2949,7 @@ impl HybridStore {
                 task.status,
                 task.plan,
                 task.result,
+                task.agent_id,
                 task.run_pid
             ],
         )?;
@@ -2938,7 +2959,7 @@ impl HybridStore {
     pub fn list_agent_tasks(&self, limit: usize) -> Result<Vec<AgentTask>> {
         let mut stmt = self.conn.prepare(
             "SELECT task_id, created_ts, updated_ts, source_session_id, source_session_title,
-                    source_message_ids_json, title, trigger_text, status, plan, result, run_pid
+                    source_message_ids_json, title, trigger_text, status, plan, result, agent_id, run_pid
              FROM agent_tasks
              WHERE status != 'dismissed'
              ORDER BY CASE status WHEN 'proposed' THEN 0 WHEN 'needs_confirmation' THEN 1
@@ -2959,7 +2980,7 @@ impl HybridStore {
             .conn
             .query_row(
                 "SELECT task_id, created_ts, updated_ts, source_session_id, source_session_title,
-                        source_message_ids_json, title, trigger_text, status, plan, result, run_pid
+                        source_message_ids_json, title, trigger_text, status, plan, result, agent_id, run_pid
                  FROM agent_tasks WHERE task_id = ?1",
                 params![task_id],
                 map_agent_task_row,
@@ -2984,6 +3005,27 @@ impl HybridStore {
                  updated_ts = ?5
              WHERE task_id = ?1",
             params![task_id, status, result, run_pid, updated_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn dismiss_proactive_items_for_session(&self, session_id: &str) -> Result<usize> {
+        let now_ts = chrono::Utc::now().timestamp();
+        let changed = self.conn.execute(
+            "UPDATE proactive_items SET status = 'dismissed', updated_at_ts = ?1
+             WHERE session_id = ?2 AND status IN ('pending', 'notified', 'snoozed')",
+            params![now_ts, session_id],
+        )?;
+        if changed > 0 {
+            let _ = self.bump_proactive_rev();
+        }
+        Ok(changed)
+    }
+
+    pub fn set_agent_task_agent(&self, task_id: &str, agent_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_tasks SET agent_id = ?2 WHERE task_id = ?1",
+            params![task_id, agent_id],
         )?;
         Ok(())
     }
@@ -3014,6 +3056,7 @@ fn map_agent_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTask> {
         status: r.get(8)?,
         plan: r.get(9)?,
         result: r.get(10)?,
-        run_pid: r.get(11)?,
+        agent_id: r.get(11)?,
+        run_pid: r.get(12)?,
     })
 }

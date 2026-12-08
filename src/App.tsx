@@ -31,6 +31,7 @@ import { callBackendRpc, subscribeProactiveEvents } from "./lib/bridge";
 import { attachDialogEnhancements, initFormValidationAriaSync } from "./lib/modernWebEnhancements";
 import type {
   ActionTodo,
+  AgentExecutor,
   AgentTask,
   AnalysisEntry,
   AnchorType,
@@ -366,6 +367,8 @@ export function App(): ReactElement {
   const [entries, setEntries] = useState<AnalysisEntry[]>([]);
   const [proactiveItems, setProactiveItems] = useState<ProactiveItem[]>([]);
   const [agentTasks, setAgentTasks] = useState<AgentTask[]>([]);
+  const [agentExecutors, setAgentExecutors] = useState<AgentExecutor[]>([]);
+  const [agentChoice, setAgentChoice] = useState("claude");
   const [subscriptions, setSubscriptions] = useState<WatchSubscription[]>([]);
   const [materials, setMaterials] = useState<MaterialAsset[]>([]);
   const [proactiveSettings, setProactiveSettings] = useState<ProactiveSettings | null>(null);
@@ -1087,7 +1090,7 @@ export function App(): ReactElement {
     setBusyAction(`agent-approve-${taskId}`);
     const res = await callBackendRpc<{ task: AgentTask; tasks: AgentTask[] }>(
       "agent_task_approve",
-      { task_id: taskId },
+      { task_id: taskId, agent: agentChoice },
     );
     setBusyAction(null);
     if (!res.ok) {
@@ -1134,6 +1137,20 @@ export function App(): ReactElement {
       setAgentTasks(res.data.tasks);
     }
   };
+
+  useEffect(() => {
+    void (async () => {
+      const res = await callBackendRpc<{ executors: AgentExecutor[] }>("agent_executors", {});
+      if (!res.ok) return;
+      setAgentExecutors(res.data.executors);
+      const current = res.data.executors.find((e) => e.id === agentChoice);
+      if (!current?.available) {
+        const fallback = res.data.executors.find((e) => e.available);
+        if (fallback) setAgentChoice(fallback.id);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (!agentTasks.some((t) => t.status === "running")) return;
@@ -1489,6 +1506,50 @@ export function App(): ReactElement {
           : "已延后 30 分钟再次提醒。",
       );
     }
+  };
+
+  const handleMuteProactiveSession = async (sessionId: string) => {
+    const target = sessions.find((s) => s.session_id === sessionId);
+    if (!target) return;
+    setBusyAction(`mute-${sessionId}`);
+    const res = await callBackendRpc<{
+      sessions: ChatSession[];
+      proactive_items: ProactiveItem[];
+      dismissed: number;
+    }>("set_session_circle", {
+      session_id: sessionId,
+      circle: target.circle,
+      proactive_muted: true,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setSessions(res.data.sessions);
+    setProactiveItems(res.data.proactive_items ?? []);
+    setNoticeBanner(
+      `已取消关注「${target.title}」，并清掉 ${res.data.dismissed ?? 0} 条待处理提醒。`,
+    );
+  };
+
+  const handleMuteChannel = async (channelId: string) => {
+    setBusyAction(`mute-channel-${channelId}`);
+    const res = await callBackendRpc<{
+      sessions: ChatSession[];
+      proactive_items: ProactiveItem[];
+      dismissed: number;
+    }>("mute_channel", { channel_id: channelId });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setSessions(res.data.sessions);
+    setProactiveItems(res.data.proactive_items ?? []);
+    setNoticeBanner(
+      `已取消关注该频道涉及的会话，并清掉 ${res.data.dismissed ?? 0} 条待处理提醒。`,
+    );
   };
 
   const handleCreateManualReminder = async (e: FormEvent<HTMLFormElement>) => {
@@ -2481,6 +2542,16 @@ export function App(): ReactElement {
                         <IconRefresh size={16} />
                         <span>{busyAction === "rebuild-channels" ? "重算中" : "重算"}</span>
                       </button>
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        disabled={
+                          !activeChannelId || busyAction === `mute-channel-${activeChannelId}`
+                        }
+                        onClick={() => void handleMuteChannel(activeChannelId)}
+                      >
+                        不再关注此频道
+                      </button>
                     </div>
                   </div>
                   <div className="select-wrap">
@@ -3351,6 +3422,22 @@ export function App(): ReactElement {
                     >
                       刷新执行状态
                     </button>
+                    <label className="field-label" htmlFor="agent-executor-choice">
+                      执行智能体
+                    </label>
+                    <select
+                      id="agent-executor-choice"
+                      className="text-input"
+                      value={agentChoice}
+                      onChange={(e) => setAgentChoice(e.target.value)}
+                    >
+                      {agentExecutors.map((executor) => (
+                        <option key={executor.id} value={executor.id} disabled={!executor.available}>
+                          {executor.label}
+                          {executor.available ? "" : "（未安装）"}
+                        </option>
+                      ))}
+                    </select>
                   </div>
 
                   {agentTasks.length === 0 ? (
@@ -3377,6 +3464,7 @@ export function App(): ReactElement {
                             </span>
                             <span className="muted-copy">
                               {task.source_session_title || "本地会话"}
+                              {task.agent_id ? ` · ${task.agent_id}` : ""}
                             </span>
                           </div>
                           <p className="agent-task-title">{task.title}</p>
@@ -3557,6 +3645,16 @@ export function App(): ReactElement {
                           >
                             忽略
                           </button>
+                          {item.session_id && (
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              disabled={busyAction === `mute-${item.session_id}`}
+                              onClick={() => void handleMuteProactiveSession(item.session_id)}
+                            >
+                              取消关注此会话
+                            </button>
+                          )}
                         </div>
                       </article>
                     );

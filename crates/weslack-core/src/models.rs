@@ -1061,5 +1061,6 @@ pub struct AgentTask {
     pub status: String,
     pub plan: String,
     pub result: String,
+    pub agent_id: String,
     pub run_pid: Option<i32>,
 }

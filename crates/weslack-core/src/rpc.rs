@@ -1,5 +1,6 @@
 use crate::agent_tasks::{
-    approve_agent_task, dismiss_agent_task, refresh_agent_tasks, scan_actionable_events,
+    agent_executors, approve_agent_task, dismiss_agent_task, refresh_agent_tasks,
+    scan_actionable_events,
 };
 use crate::beeper_adapter::BeeperAdapter;
 use crate::channels::{
@@ -188,12 +189,21 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
         }
         "agent_task_approve" => {
             let task_id = req_str(params, "task_id")?;
-            let task = approve_agent_task(db_path, &task_id)?;
+            let agent_id = params.get("agent").and_then(|v| v.as_str());
+            let task = approve_agent_task(db_path, &task_id, agent_id)?;
             Ok(json!({
                 "task": task,
                 "tasks": store.list_agent_tasks(30)?
             }))
         }
+        "agent_executors" => Ok(json!({
+            "executors": agent_executors()
+                .into_iter()
+                .map(|(id, label, available)| json!({
+                    "id": id, "label": label, "available": available
+                }))
+                .collect::<Vec<_>>()
+        })),
         "agent_task_dismiss" => {
             let task_id = req_str(params, "task_id")?;
             dismiss_agent_task(db_path, &task_id)?;
@@ -843,6 +853,11 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let circle = CircleTier::from_str_lossy(&circle_raw);
             let proactive_muted = params.get("proactive_muted").and_then(|v| v.as_bool());
             let updated = store.set_session_circle(&sid, circle, proactive_muted)?;
+            let dismissed = if proactive_muted == Some(true) {
+                store.dismiss_proactive_items_for_session(&sid).unwrap_or(0)
+            } else {
+                0
+            };
             if updated.whitelisted && !updated.blacklisted {
                 let now_ts = chrono::Utc::now().timestamp();
                 let _ = evaluate_session_proactive_events(&store, &updated, now_ts, true)?;
@@ -852,6 +867,37 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "session": updated,
                 "sessions": store.list_sessions()?,
                 "channels": channels,
+                "dismissed": dismissed,
+                "proactive_items": store.list_proactive_items(None, false, 60)?,
+                "daemon_status": read_daemon_status(db_path, &store),
+                "proactive_rev": store.current_proactive_rev()?
+            }))
+        }
+        "mute_channel" => {
+            let channel_id = req_str(params, "channel_id")?;
+            let spans = store.list_channel_spans(&channel_id, 500)?;
+            let sessions = store.list_sessions()?;
+            let mut muted_sessions = Vec::new();
+            let mut dismissed = 0usize;
+            let mut seen = std::collections::HashSet::new();
+            for span in &spans {
+                if !seen.insert(span.session_id.clone()) {
+                    continue;
+                }
+                if let Some(target) = sessions.iter().find(|s| s.session_id == span.session_id) {
+                    let updated =
+                        store.set_session_circle(&target.session_id, target.circle, Some(true))?;
+                    dismissed += store
+                        .dismiss_proactive_items_for_session(&target.session_id)
+                        .unwrap_or(0);
+                    muted_sessions.push(updated);
+                }
+            }
+            Ok(json!({
+                "channel_id": channel_id,
+                "muted_sessions": muted_sessions,
+                "dismissed": dismissed,
+                "sessions": store.list_sessions()?,
                 "proactive_items": store.list_proactive_items(None, false, 60)?,
                 "daemon_status": read_daemon_status(db_path, &store),
                 "proactive_rev": store.current_proactive_rev()?
