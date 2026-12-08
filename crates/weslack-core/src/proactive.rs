@@ -266,6 +266,10 @@ pub fn evaluate_session_proactive_events(
         if msg.degradation != DegradationKind::None {
             continue;
         }
+        // 历史回填只入索引，不为旧消息生成主动提醒（实时分诊只看 24 小时内）。
+        if !rescan_all && now_ts - msg.timestamp > 86400 {
+            continue;
+        }
         let text = msg.display_text.trim();
         if text.is_empty() {
             continue;

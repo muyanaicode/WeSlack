@@ -373,16 +373,17 @@ pub fn run_daemon_tick(
     // 3. 逐个白名单会话运行主动事件分诊（仅近 7 天活跃 + 全局积压封顶，避免全量会话洪泛）
     let mut new_proactive_items = 0usize;
     let sessions = store.list_sessions()?;
-    let (_, open_total) = store.open_proactive_counts().unwrap_or((0, 0));
+    // 旧积压自动归档，避免历史回填把待处理数量顶爆。
+    let _ = store.archive_stale_proactive_items(now_ts - 7 * 24 * 3600);
     let recent_cutoff = now_ts - 7 * 24 * 3600;
-    if open_total < 300 {
-        for session in sessions
-            .iter()
-            .filter(|s| s.whitelisted && !s.blacklisted && s.last_active_ts >= recent_cutoff)
-        {
-            new_proactive_items +=
-                evaluate_session_proactive_events(&store, session, now_ts, false)?;
+    for session in sessions
+        .iter()
+        .filter(|s| s.whitelisted && !s.blacklisted && s.last_active_ts >= recent_cutoff)
+    {
+        if new_proactive_items >= 50 {
+            break;
         }
+        new_proactive_items += evaluate_session_proactive_events(&store, session, now_ts, false)?;
     }
 
     // 4. 运行双向 SLA、商机跟进与好友保温巡检

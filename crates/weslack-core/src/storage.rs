@@ -3009,6 +3009,16 @@ impl HybridStore {
         Ok(())
     }
 
+    pub fn archive_stale_proactive_items(&self, cutoff_ts: i64) -> Result<usize> {
+        let now_ts = chrono::Utc::now().timestamp();
+        let changed = self.conn.execute(
+            "UPDATE proactive_items SET status = 'dismissed', updated_at_ts = ?1
+             WHERE created_at_ts < ?2 AND status IN ('pending', 'notified', 'snoozed')",
+            params![now_ts, cutoff_ts],
+        )?;
+        Ok(changed)
+    }
+
     pub fn list_running_agent_tasks(&self) -> Result<Vec<AgentTask>> {
         let mut stmt = self.conn.prepare(
             "SELECT task_id, created_ts, updated_ts, source_session_id, source_session_title,
