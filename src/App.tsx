@@ -999,13 +999,6 @@ export function App(): ReactElement {
   const forcedOnboardingPreview =
     new URLSearchParams(window.location.search).get("onboarding") === "1";
 
-  useEffect(() => {
-    if (forcedOnboardingPreview || onboarded) return;
-    if (sessions.some((s) => s.whitelisted)) {
-      window.localStorage.setItem("weslack_onboarded_v1", "1");
-      setOnboarded(true);
-    }
-  }, [sessions, onboarded, forcedOnboardingPreview]);
 
   const onboardingCandidates = sessions
     .filter((s) => !s.blacklisted && !s.whitelisted && s.circle !== "family_inner")
@@ -1019,7 +1012,7 @@ export function App(): ReactElement {
   };
 
   const beginOnboardingPick = () => {
-    setOnboardingSelected(new Set(onboardingCandidates.slice(0, 3).map((s) => s.session_id)));
+    setOnboardingSelected(new Set(onboardingCandidates.map((s) => s.session_id)));
     setOnboardingStep(1);
   };
 
@@ -1944,7 +1937,7 @@ export function App(): ReactElement {
   };
 
   const helpBundle = HELP_BUNDLES[helpLang];
-  const showOnboarding = !onboarded && !loading && !errorState;
+  const showOnboarding = (!onboarded || forcedOnboardingPreview) && !loading && !errorState;
   const destination = describeDataDestination(providerSettings);
   const showContextDrawer = tab === "clusters" && contextExpanded;
   const scopedMessages =
@@ -2018,15 +2011,21 @@ export function App(): ReactElement {
                 <p className="onboarding-copy">
                   {sessions.length > 0
                     ? `已在这台电脑上发现 ${sessions.length} 个微信会话。所有原始聊天只留在本机，只有你勾选的会话才会被只读整理。`
-                    : "还没有检测到微信会话。请先打开并登录桌面微信，然后点击「重新检测」。"}
+                    : "还没有检测到微信会话。请先打开并登录桌面微信，然后点击「扫描本机微信」。"}
                 </p>
                 <div className="onboarding-actions">
                   <button
                     type="button"
                     className="btn btn-primary"
-                    onClick={() => void loadBootstrap(true)}
+                    disabled={busyAction === "onboarding-sync"}
+                    onClick={async () => {
+                      setBusyAction("onboarding-sync");
+                      await callBackendRpc("sync_vault_sessions", { limit: 5000 });
+                      await loadBootstrap(true);
+                      setBusyAction(null);
+                    }}
                   >
-                    重新检测
+                    {busyAction === "onboarding-sync" ? "扫描中" : "扫描本机微信"}
                   </button>
                   <button
                     type="button"
@@ -2046,7 +2045,7 @@ export function App(): ReactElement {
             {onboardingStep === 1 && (
               <>
                 <p className="onboarding-copy">
-                  勾选需要只读整理的客户群与私聊；家人私密会话不会出现在这里，也可以随时在设置里调整。
+                  默认全选所有会话做只读降噪，家人私密不会出现在这里；也可以取消勾选，随时在设置里调整。
                 </p>
                 <ul className="onboarding-sessions">
                   {onboardingCandidates.map((s) => (
@@ -5402,6 +5401,18 @@ export function App(): ReactElement {
                 disabled={busyAction === "denoise-all"}
               >
                 {busyAction === "denoise-all" ? "开启中" : "全量降噪（跳过家人私密）"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={() => {
+                  window.localStorage.removeItem("weslack_onboarded_v1");
+                  setOnboarded(false);
+                  setOnboardingStep(0);
+                  setOnboardingSelected(new Set());
+                }}
+              >
+                重新播放新手引导
               </button>
               {sessions.map((s) => (
                 <label key={s.session_id} className="checkbox-label">

@@ -460,9 +460,16 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             Ok(serde_json::to_value(vault.status()).unwrap_or_default())
         }
         "sync_vault_sessions" => {
-            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(5000) as usize;
+            let refresh = params
+                .get("refresh_incremental")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let settings = store.load_settings()?;
             let vault = build_vault_adapter(&settings);
+            if refresh {
+                let _ = vault.refresh_incremental();
+            }
             let discovered = vault.fetch_recent_sessions(limit)?;
             let existing = store.list_sessions()?;
             let mut imported = 0usize;
@@ -489,7 +496,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
         "sync_vault_history" => {
             let sid = req_str(params, "session_id")?;
             store.ensure_session_whitelisted(&sid)?;
-            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(120) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
             let start_time = params.get("start_time").and_then(|v| v.as_str());
             let refresh = params.get("refresh_incremental").and_then(|v| v.as_bool()).unwrap_or(false);
             let settings = store.load_settings()?;
@@ -564,7 +571,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
         }
         "sync_beeper_history" => {
             let sid = req_str(params, "session_id")?;
-            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(120) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
             let settings = store.load_settings()?;
             let adapter = BeeperAdapter::from_settings(&settings)?;
             let raw_msgs = adapter.fetch_history(&sid, limit)?;

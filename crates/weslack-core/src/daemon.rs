@@ -271,16 +271,20 @@ pub fn run_daemon_tick(
                     let local_sessions = store.list_sessions().unwrap_or_default();
                     for ls in local_sessions.iter().filter(|s| s.whitelisted && !s.blacklisted) {
                         if let Some(rs) = remote_sessions.iter().find(|r| r.session_id == ls.session_id) {
-                            let cursor_ts = store
+                            // 没有摄入游标 = 首次纳入监听，回填历史而不是等新消息。
+                            let cursor = store
                                 .get_ingestion_cursor(&ls.session_id)
                                 .ok()
-                                .flatten()
-                                .map(|(ts, _)| ts)
-                                .unwrap_or(ls.last_active_ts);
-                            if rs.last_active_ts > cursor_ts {
-                                if let Ok(raws) = vault.fetch_chat_history(&ls.session_id, None, 60) {
+                                .flatten();
+                            let (cursor_ts, backfill) = match cursor {
+                                Some((ts, _)) => (ts, false),
+                                None => (0, true),
+                            };
+                            if backfill || rs.last_active_ts > cursor_ts {
+                                let limit = if backfill { 500 } else { 60 };
+                                if let Ok(raws) = vault.fetch_chat_history(&ls.session_id, None, limit) {
                                     for raw in &raws {
-                                        if raw.timestamp > cursor_ts {
+                                        if backfill || raw.timestamp > cursor_ts {
                                             if store.ingest_raw_message(raw, None)?.is_some() {
                                                 cdc_synced_messages += 1;
                                                 last_cdc_ts = now_ts;

@@ -281,7 +281,7 @@ impl WechatVaultAdapter {
         start_time: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RawChatMessage>> {
-        let lim_str = limit.clamp(1, 500).to_string();
+        let lim_str = limit.clamp(1, 5000).to_string();
         let mut args: Vec<&str> = vec!["history", chat_id_or_name, "--limit", &lim_str, "--format", "json"];
         if self.windows_snapshot_dir.is_none() {
             args.push("--media");

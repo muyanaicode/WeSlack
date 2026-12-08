@@ -7,8 +7,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-const SCAN_LIMIT: usize = 200;
-const MAX_NEW_TASKS_PER_TICK: usize = 3;
+const SCAN_LIMIT: usize = 2000;
+const MAX_NEW_TASKS_PER_TICK: usize = 20;
 const TASK_MAX_AGE_SECS: i64 = 14 * 24 * 3600;
 const STATUS_PROPOSED: &str = "proposed";
 const STATUS_RUNNING: &str = "running";
@@ -59,6 +59,24 @@ fn cue_regex() -> &'static Regex {
     })
 }
 
+/// 事件主题粗分类：同一会话同一主题 24 小时内只生成一条任务，避免一条对话拆成多条提案。
+fn cue_category(text: &str) -> &'static str {
+    let groups: &[(&str, &[&str])] = &[
+        ("tax", &["个税", "申报", "补报", "报税", "发票", "开票", "对账", "税"]),
+        ("payment", &["付款", "打款", "定金", "尾款", "退款", "结算", "服务费"]),
+        ("contract", &["合同", "续签", "到期", "截止"]),
+        ("logistics", &["发货", "截关", "装箱", "单证", "船期", "物流"]),
+        ("hiring", &["候选", "面试", "终面", "薪资", "到岗"]),
+        ("quote", &["报价", "定版", "优惠", "折扣"]),
+    ];
+    for (category, keywords) in groups {
+        if keywords.iter().any(|k| text.contains(k)) {
+            return category;
+        }
+    }
+    "general"
+}
+
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -104,6 +122,14 @@ pub fn scan_actionable_events(store: &HybridStore) -> Result<Vec<AgentTask>> {
             continue;
         }
         if !re.is_match(&text) || store.agent_task_exists_for_message(&message_id)? {
+            continue;
+        }
+        let category = cue_category(&text);
+        let duplicate = store
+            .list_open_agent_tasks_for_session(&session_id, now_ts - 24 * 3600)?
+            .iter()
+            .any(|t| cue_category(&t.trigger_text) == category);
+        if duplicate {
             continue;
         }
         let task = AgentTask {
@@ -289,6 +315,13 @@ mod tests {
         assert!(re.is_match("合同月底到期，需要续签确认"));
         assert!(!re.is_match("今天天气不错"));
         assert!(!re.is_match("哈哈哈"));
+    }
+
+    #[test]
+    fn cue_category_groups_related_events() {
+        assert_eq!(cue_category("麻烦补报一下这个主体10月的个税"), "tax");
+        assert_eq!(cue_category("合同月底到期，需要续签确认"), "contract");
+        assert_eq!(cue_category("尾款什么时候打款"), "payment");
     }
 
     #[test]

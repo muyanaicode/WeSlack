@@ -3009,6 +3009,26 @@ impl HybridStore {
         Ok(())
     }
 
+    pub fn list_open_agent_tasks_for_session(
+        &self,
+        session_id: &str,
+        since_ts: i64,
+    ) -> Result<Vec<AgentTask>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, created_ts, updated_ts, source_session_id, source_session_title,
+                    source_message_ids_json, title, trigger_text, status, plan, result, agent_id, run_pid
+             FROM agent_tasks
+             WHERE source_session_id = ?1 AND created_ts >= ?2
+               AND status IN ('proposed', 'running', 'needs_confirmation')",
+        )?;
+        let rows = stmt.query_map(params![session_id, since_ts], map_agent_task_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn dismiss_proactive_items_for_session(&self, session_id: &str) -> Result<usize> {
         let now_ts = chrono::Utc::now().timestamp();
         let changed = self.conn.execute(
