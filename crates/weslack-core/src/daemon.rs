@@ -299,47 +299,6 @@ pub fn run_daemon_tick(
             }
         }
 
-        // 1.5 全量但不阻塞：每轮最多回填 10 个尚无游标的会话，每个 200 条，剩余留给后续 tick。
-        {
-            let vault = WechatVaultAdapter::new(
-                Some(app_settings.vault_cli_path.as_str()),
-                None,
-                Some(app_settings.windows_snapshot_dir.as_str()).filter(|s| !s.trim().is_empty()),
-            );
-            let local_sessions = store.list_sessions().unwrap_or_default();
-            let mut backfilled = 0usize;
-            let backfill_ready = vault.is_installed();
-            for ls in local_sessions
-                .iter()
-                .filter(|s| s.whitelisted && !s.blacklisted)
-                .filter(|_| backfill_ready)
-            {
-                if backfilled >= 10 {
-                    break;
-                }
-                let has_cursor = store
-                    .get_ingestion_cursor(&ls.session_id)
-                    .ok()
-                    .flatten()
-                    .is_some();
-                let done_key = format!("backfill_done:{}", ls.session_id);
-                let done = store.engine_get(&done_key).ok().flatten().is_some();
-                if has_cursor || done {
-                    continue;
-                }
-                if let Ok(raws) = vault.fetch_chat_history(&ls.session_id, None, 200) {
-                    for raw in &raws {
-                        if store.ingest_raw_message(raw, None)?.is_some() {
-                            cdc_synced_messages += 1;
-                            last_cdc_ts = now_ts;
-                        }
-                    }
-                }
-                let _ = store.engine_set(&done_key, "1");
-                backfilled += 1;
-            }
-        }
-
         // 2. 若配置了 Beeper 本地回环，拉取白名单 Beeper 会话增量
         if let Ok(beeper) = BeeperAdapter::from_settings(&app_settings) {
             let local_sessions = store.list_sessions().unwrap_or_default();
@@ -367,6 +326,47 @@ pub fn run_daemon_tick(
         }
         if cdc_synced_messages > 0 {
             let _ = crate::channels::rebuild_virtual_channels(&mut store);
+        }
+    }
+
+    // 1.5 全量但不阻塞：每轮最多回填 10 个尚无游标的会话，每个 200 条，剩余留给后续 tick。
+    if p_cfg.daemon_enabled {
+        let vault = WechatVaultAdapter::new(
+            Some(app_settings.vault_cli_path.as_str()),
+            None,
+            Some(app_settings.windows_snapshot_dir.as_str()).filter(|s| !s.trim().is_empty()),
+        );
+        let local_sessions = store.list_sessions().unwrap_or_default();
+        let mut backfilled = 0usize;
+        let backfill_ready = vault.is_installed();
+        for ls in local_sessions
+            .iter()
+            .filter(|s| s.whitelisted && !s.blacklisted)
+            .filter(|_| backfill_ready)
+        {
+            if backfilled >= 10 {
+                break;
+            }
+            let has_cursor = store
+                .get_ingestion_cursor(&ls.session_id)
+                .ok()
+                .flatten()
+                .is_some();
+            let done_key = format!("backfill_done:{}", ls.session_id);
+            let done = store.engine_get(&done_key).ok().flatten().is_some();
+            if has_cursor || done {
+                continue;
+            }
+            if let Ok(raws) = vault.fetch_chat_history(&ls.session_id, None, 200) {
+                for raw in &raws {
+                    if store.ingest_raw_message(raw, None)?.is_some() {
+                        cdc_synced_messages += 1;
+                        last_cdc_ts = now_ts;
+                    }
+                }
+            }
+            let _ = store.engine_set(&done_key, "1");
+            backfilled += 1;
         }
     }
 
