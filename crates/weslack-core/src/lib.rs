@@ -1,4 +1,5 @@
 pub mod beeper_adapter;
+pub mod agent_tasks;
 pub mod channels;
 pub mod cloud_events;
 pub mod cognitive;

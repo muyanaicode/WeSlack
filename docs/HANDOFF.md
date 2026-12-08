@@ -2,6 +2,15 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-08 · 事件驱动本地智能体自主执行闭环（checkpoint，本地全绿）
+
+- 四步链路落地：守护进程扫描白名单新消息（通用动作线索，不固定任务/技能）→ `agent_tasks` 提案（幂等去重、14 天窗口）→ 用户点「批准执行」→ 本机 Claude Code 在 `agent-runs/<task_id>/` 独立工作目录自主执行，结果与 `NEEDS_CONFIRMATION` 回写任务。
+- 新代码：`crates/weslack-core/src/agent_tasks.rs`（扫描/批准/回收/忽略）、`agent_tasks` 表与 6 个存储方法、4 个 RPC（`agent_tasks`/`agent_task_scan`/`agent_task_approve`/`agent_task_dismiss`）、守护进程 15 秒 tick 接线；前端在「主动简报」新增智能体任务面板（状态徽标、批准/忽略、运行中 8 秒轮询）。
+- 端到端实测（临时库）：扫描生成 3 条提案 → 批准 1 条 → 智能体 74 秒自主完成，产出装箱单/商业发票 CSV 与核对清单，并正确输出 `NEEDS_CONFIRMATION` 要求补充原始数据与授权，任务状态 `needs_confirmation`；RPC 与 UI（ego-browser 1440）均验证，截图 `docs/evidence/screenshots/agent-tasks-1440.png`。
+- 门禁：`cargo test --workspace --offline`（14+7+2 全过，含新增 2 项单测）、`npm test` 3/3、`npm run build`、`cargo check`（Tauri）0 警告、`verify-modern-web` 0 findings；`cargo clippy` 命中既有 `cloud_events.rs` 正则 look-around 报错（非本次改动），未处理。
+- 安全边界：仅白名单会话、仅显式批准；对外提交/发送由智能体停在确认步；凭据不落盘；消息正文作为不可信数据处理。
+- 下一步：在真实库上跑一条真实事件验证（会写入 `agent_tasks` 与 `~/.weslack-data/agent-runs/`）；把 `NEEDS_CONFIRMATION` 增加二次确认按钮与回执关联频道；`/Applications/WeSlack.app` 仍是旧构建，需重打包后新面板才在原生端可见。
+
 ## 2026-12-07 · v0.0.1 Universal 客户端发布与 Issue → PR 开发工厂（checkpoint，已推送）
 
 - 发布：`v0.0.1` GitHub Release 已上线，资产 `WeSlack-0.0.1-macos-universal.zip`（17 MB，`lipo` 合并 `arm64 + x86_64`，`codesign --deep` 通过，SHA-256 `3d4f62e0…`），Windows/Intel 之外的架构未构建；版本号唯一事实源改为 `package.json`（`tauri.conf.json` 移除硬编码版本，`bundle-macos-app.mjs` 自动读取并 lipo）。

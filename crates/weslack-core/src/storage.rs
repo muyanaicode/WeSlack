@@ -2,7 +2,7 @@ use crate::deep_analysis::DraftAnalysisEntry;
 use crate::degrade::normalize_raw_message;
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    ActionTodo, AnalysisEntry, AnchorType, AppSettings, CandidateChannelHint, ChannelAnchor,
+    ActionTodo, AgentTask, AnalysisEntry, AnchorType, AppSettings, CandidateChannelHint, ChannelAnchor,
     ChannelBindOp, ChannelKind, ChatSession, CircleTier, ContactEntry, DeepBreakdown,
     DegradationKind, HybridSearchHit, HybridSearchResponse, MaterialAsset, MaterialKind,
     MessageSpan, NormalizedMessage, ProactiveItem, ProactiveKind, ProactivePriority,
@@ -405,7 +405,25 @@ impl HybridStore {
                 learned_anchor_ids_json TEXT NOT NULL DEFAULT '[]',
                 split_child_span_id TEXT,
                 created_at INTEGER NOT NULL
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_tasks (
+                task_id TEXT PRIMARY KEY,
+                created_ts INTEGER NOT NULL,
+                updated_ts INTEGER NOT NULL,
+                source_session_id TEXT NOT NULL DEFAULT '',
+                source_session_title TEXT NOT NULL DEFAULT '',
+                source_message_ids_json TEXT NOT NULL DEFAULT '[]',
+                title TEXT NOT NULL,
+                trigger_text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'proposed',
+                plan TEXT NOT NULL DEFAULT '',
+                result TEXT NOT NULL DEFAULT '',
+                run_pid INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_tasks_status
+                ON agent_tasks(status, created_ts DESC);",
         )?;
 
         self.ensure_session_columns()?;
@@ -2850,5 +2868,152 @@ fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedMessage>
         segmented_terms: r.get(8)?,
         degradation,
         source_channel: r.get(10)?,
+    })
+}
+
+impl HybridStore {
+    /// 白名单会话中按 rowid 游标增量读取消息，供事件扫描器使用。
+    #[allow(clippy::type_complexity)]
+    pub fn list_whitelisted_messages_after_rowid(
+        &self,
+        after_rowid: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String, String, String, i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.rowid, m.message_id, m.session_id, m.session_title,
+                    m.sender_name, m.timestamp, m.display_text
+             FROM messages m
+             JOIN sessions s ON s.session_id = m.session_id
+             WHERE s.whitelisted = 1 AND s.blacklisted = 0 AND m.rowid > ?
+             ORDER BY m.rowid ASC
+             LIMIT ?",
+        )?;
+        let rows = stmt.query_map(
+            params![after_rowid, limit.clamp(1, 500) as i64],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_agent_task(&self, task: &AgentTask) -> Result<()> {
+        let ids_json = serde_json::to_string(&task.source_message_ids)
+            .unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "INSERT OR IGNORE INTO agent_tasks
+             (task_id, created_ts, updated_ts, source_session_id, source_session_title,
+              source_message_ids_json, title, trigger_text, status, plan, result, run_pid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                task.task_id,
+                task.created_ts,
+                task.updated_ts,
+                task.source_session_id,
+                task.source_session_title,
+                ids_json,
+                task.title,
+                task.trigger_text,
+                task.status,
+                task.plan,
+                task.result,
+                task.run_pid
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agent_tasks(&self, limit: usize) -> Result<Vec<AgentTask>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, created_ts, updated_ts, source_session_id, source_session_title,
+                    source_message_ids_json, title, trigger_text, status, plan, result, run_pid
+             FROM agent_tasks
+             WHERE status != 'dismissed'
+             ORDER BY CASE status WHEN 'proposed' THEN 0 WHEN 'needs_confirmation' THEN 1
+                                 WHEN 'running' THEN 2 ELSE 3 END ASC,
+                      created_ts DESC
+             LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![limit.clamp(1, 100) as i64], map_agent_task_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_agent_task(&self, task_id: &str) -> Result<Option<AgentTask>> {
+        let task = self
+            .conn
+            .query_row(
+                "SELECT task_id, created_ts, updated_ts, source_session_id, source_session_title,
+                        source_message_ids_json, title, trigger_text, status, plan, result, run_pid
+                 FROM agent_tasks WHERE task_id = ?1",
+                params![task_id],
+                map_agent_task_row,
+            )
+            .optional()?;
+        Ok(task)
+    }
+
+    pub fn update_agent_task_status(
+        &self,
+        task_id: &str,
+        status: &str,
+        result: Option<&str>,
+        run_pid: Option<i32>,
+        updated_ts: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_tasks
+             SET status = ?2,
+                 result = COALESCE(?3, result),
+                 run_pid = COALESCE(?4, run_pid),
+                 updated_ts = ?5
+             WHERE task_id = ?1",
+            params![task_id, status, result, run_pid, updated_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn agent_task_exists_for_message(&self, message_id: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM agent_tasks WHERE source_message_ids_json LIKE ?1",
+            params![format!("%\"{}\"%", message_id.replace('%', "").replace('_', ""))],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn map_agent_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTask> {
+    let ids_raw: String = r.get(5)?;
+    let source_message_ids: Vec<String> = serde_json::from_str(&ids_raw).unwrap_or_default();
+    Ok(AgentTask {
+        task_id: r.get(0)?,
+        created_ts: r.get(1)?,
+        updated_ts: r.get(2)?,
+        source_session_id: r.get(3)?,
+        source_session_title: r.get(4)?,
+        source_message_ids,
+        title: r.get(6)?,
+        trigger_text: r.get(7)?,
+        status: r.get(8)?,
+        plan: r.get(9)?,
+        result: r.get(10)?,
+        run_pid: r.get(11)?,
     })
 }

@@ -1,3 +1,6 @@
+use crate::agent_tasks::{
+    approve_agent_task, dismiss_agent_task, refresh_agent_tasks, scan_actionable_events,
+};
 use crate::beeper_adapter::BeeperAdapter;
 use crate::channels::{
     assign_span_to_channel, confirm_proposed_channel, normalize_customer_domain,
@@ -142,10 +145,35 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "proactive_settings": proactive_settings,
                 "daemon_status": daemon_status,
                 "proactive_rev": proactive_rev,
+                "agent_tasks": store.list_agent_tasks(30).unwrap_or_default(),
                 "snap": snap,
                 "vault_status": vault_status,
                 "total_indexed": store.total_whitelisted_messages()?
             }))
+        }
+        "agent_tasks" => {
+            let _ = refresh_agent_tasks(db_path);
+            Ok(json!({ "tasks": store.list_agent_tasks(30)? }))
+        }
+        "agent_task_scan" => {
+            let created = scan_actionable_events(&store)?;
+            Ok(json!({
+                "created": created.len(),
+                "tasks": store.list_agent_tasks(30)?
+            }))
+        }
+        "agent_task_approve" => {
+            let task_id = req_str(params, "task_id")?;
+            let task = approve_agent_task(db_path, &task_id)?;
+            Ok(json!({
+                "task": task,
+                "tasks": store.list_agent_tasks(30)?
+            }))
+        }
+        "agent_task_dismiss" => {
+            let task_id = req_str(params, "task_id")?;
+            dismiss_agent_task(db_path, &task_id)?;
+            Ok(json!({ "tasks": store.list_agent_tasks(30)? }))
         }
         "seed_demo" => {
             let count = seed_demo_workspace(&mut store)?;

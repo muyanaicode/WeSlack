@@ -495,10 +495,26 @@ export interface BootstrapPayload {
   materials?: MaterialAsset[];
   proactive_settings?: ProactiveSettings;
   daemon_status?: DaemonRuntimeStatus;
+  agent_tasks?: AgentTask[];
   proactive_rev?: number;
   snap: SidecarSnapPlan;
   vault_status: VaultStatusReport;
   total_indexed: number;
+}
+
+export interface AgentTask {
+  task_id: string;
+  created_ts: number;
+  updated_ts: number;
+  source_session_id: string;
+  source_session_title: string;
+  source_message_ids: string[];
+  title: string;
+  trigger_text: string;
+  status: "proposed" | "running" | "needs_confirmation" | "done" | "failed" | "dismissed";
+  plan: string;
+  result: string;
+  run_pid?: number | null;
 }
 
 export interface WebhookReceipt {

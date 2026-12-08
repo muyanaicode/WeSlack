@@ -1047,3 +1047,19 @@ pub struct ChannelBindOp {
     pub split_child_span_id: Option<String>,
     pub created_at: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTask {
+    pub task_id: String,
+    pub created_ts: i64,
+    pub updated_ts: i64,
+    pub source_session_id: String,
+    pub source_session_title: String,
+    pub source_message_ids: Vec<String>,
+    pub title: String,
+    pub trigger_text: String,
+    pub status: String,
+    pub plan: String,
+    pub result: String,
+    pub run_pid: Option<i32>,
+}

@@ -1548,3 +1548,71 @@ dialog.modal-sheet::backdrop {
   font-size: var(--font-size-xs);
   color: var(--color-text-secondary);
 }
+
+/* ---- Agent tasks ---- */
+.agent-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.agent-task-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+}
+
+.agent-task-card.agent-task-proposed {
+  border-color: var(--color-accent);
+}
+
+.agent-task-card.agent-task-running {
+  border-color: var(--color-border-strong);
+}
+
+.agent-task-head {
+  display: flex;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--font-size-xs);
+}
+
+.agent-task-status {
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: var(--font-weight-medium);
+}
+
+.agent-task-title {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text);
+}
+
+.agent-task-trigger {
+  margin: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.agent-task-result {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-block-size: 40vh;
+  overflow: auto;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+}

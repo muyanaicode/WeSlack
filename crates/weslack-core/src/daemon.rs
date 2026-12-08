@@ -335,6 +335,12 @@ pub fn run_daemon_tick(
     // 4. 运行双向 SLA、商机跟进与好友保温巡检
     new_proactive_items += evaluate_ambient_watchdogs(&store, now_ts)?;
 
+    // 4.5 事件驱动本地智能体：新消息转待批准任务，并回收后台执行结果
+    if p_cfg.daemon_enabled {
+        let _ = crate::agent_tasks::scan_actionable_events(&store);
+        let _ = crate::agent_tasks::refresh_agent_tasks(db_path);
+    }
+
     // 5. 调度到期提醒、晨晚报与反打扰通知分发
     let notifications = dispatch_due_notifications(&store, now_ts)?;
     if send_os_notification && p_cfg.desktop_notifications {

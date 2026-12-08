@@ -31,6 +31,7 @@ import { callBackendRpc, subscribeProactiveEvents } from "./lib/bridge";
 import { attachDialogEnhancements, initFormValidationAriaSync } from "./lib/modernWebEnhancements";
 import type {
   ActionTodo,
+  AgentTask,
   AnalysisEntry,
   AnchorType,
   AppSettings,
@@ -364,6 +365,7 @@ export function App(): ReactElement {
   const [providerDraft, setProviderDraft] = useState<ProviderDraftState | null>(null);
   const [entries, setEntries] = useState<AnalysisEntry[]>([]);
   const [proactiveItems, setProactiveItems] = useState<ProactiveItem[]>([]);
+  const [agentTasks, setAgentTasks] = useState<AgentTask[]>([]);
   const [subscriptions, setSubscriptions] = useState<WatchSubscription[]>([]);
   const [materials, setMaterials] = useState<MaterialAsset[]>([]);
   const [proactiveSettings, setProactiveSettings] = useState<ProactiveSettings | null>(null);
@@ -561,6 +563,7 @@ export function App(): ReactElement {
       setExpandedEntryId(d.entries[0].id);
     }
     setProactiveItems(d.proactive_items ?? []);
+    setAgentTasks(d.agent_tasks ?? []);
     setSubscriptions(d.subscriptions ?? []);
     setMaterials(d.materials ?? []);
     if (d.proactive_settings) {
@@ -1063,6 +1066,65 @@ export function App(): ReactElement {
     setOnboardingResult({ channels: customerChannels.length, spans: rebuilt.data.spans.length });
     setOnboardingStep(2);
   };
+
+  const handleScanAgentTasks = async () => {
+    setBusyAction("agent-scan");
+    const res = await callBackendRpc<{ created: number; tasks: AgentTask[] }>("agent_task_scan", {});
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setAgentTasks(res.data.tasks);
+    setNoticeBanner(
+      res.data.created > 0
+        ? `发现 ${res.data.created} 条可交给本地智能体处理的业务事件。`
+        : "暂未发现新的可执行事件。",
+    );
+  };
+
+  const handleApproveAgentTask = async (taskId: string) => {
+    setBusyAction(`agent-approve-${taskId}`);
+    const res = await callBackendRpc<{ task: AgentTask; tasks: AgentTask[] }>(
+      "agent_task_approve",
+      { task_id: taskId },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setAgentTasks(res.data.tasks);
+    setNoticeBanner("本地智能体已开始自主执行，结果会在完成后回到这里。");
+  };
+
+  const handleDismissAgentTask = async (taskId: string) => {
+    setBusyAction(`agent-dismiss-${taskId}`);
+    const res = await callBackendRpc<{ tasks: AgentTask[] }>("agent_task_dismiss", {
+      task_id: taskId,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setAgentTasks(res.data.tasks);
+  };
+
+  const handleRefreshAgentTasks = async () => {
+    const res = await callBackendRpc<{ tasks: AgentTask[] }>("agent_tasks", {});
+    if (res.ok) {
+      setAgentTasks(res.data.tasks);
+    }
+  };
+
+  useEffect(() => {
+    if (!agentTasks.some((t) => t.status === "running")) return;
+    const timer = window.setInterval(() => {
+      void handleRefreshAgentTasks();
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [agentTasks]);
 
   const handleRefreshClusters = async () => {
     if (!activeSessionId) return;
@@ -3246,6 +3308,93 @@ export function App(): ReactElement {
                       <span>{busyAction === "create-reminder" ? "设定中" : "设定定时提醒"}</span>
                     </button>
                   </form>
+                </section>
+
+                <section className="surface-card" data-testid="agent-task-panel">
+                  <div className="card-header">
+                    <h2 className="card-title">交给本地智能体 · 事件驱动执行</h2>
+                    <span className="muted-copy">
+                      识别白名单会话中的业务事件，经你批准后由本机智能体自主执行，不自动对外提交
+                    </span>
+                  </div>
+                  <div className="topbar-row">
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={() => void handleScanAgentTasks()}
+                      disabled={busyAction === "agent-scan"}
+                    >
+                      <IconRefresh size={16} />
+                      <span>{busyAction === "agent-scan" ? "扫描中" : "扫描新事件"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={() => void handleRefreshAgentTasks()}
+                    >
+                      刷新执行状态
+                    </button>
+                  </div>
+
+                  {agentTasks.length === 0 ? (
+                    <p className="body-copy">
+                      暂无可执行事件。守护进程会持续扫描新消息，发现需要办理、申报、对账、跟进的事项时在这里生成提案。
+                    </p>
+                  ) : (
+                    <div className="agent-task-list">
+                      {agentTasks.map((task) => (
+                        <article
+                          key={task.task_id}
+                          className={`agent-task-card agent-task-${task.status}`}
+                        >
+                          <div className="agent-task-head">
+                            <span className="agent-task-status">
+                              {{
+                                proposed: "待批准",
+                                running: "执行中",
+                                needs_confirmation: "待你确认",
+                                done: "已完成",
+                                failed: "未完成",
+                                dismissed: "已忽略",
+                              }[task.status] ?? task.status}
+                            </span>
+                            <span className="muted-copy">
+                              {task.source_session_title || "本地会话"}
+                            </span>
+                          </div>
+                          <p className="agent-task-title">{task.title}</p>
+                          <p className="muted-copy agent-task-trigger">{task.trigger_text}</p>
+                          {task.result && (
+                            <p className="body-copy agent-task-result">{task.result}</p>
+                          )}
+                          <div className="topbar-row">
+                            {task.status === "proposed" && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-compact"
+                                onClick={() => void handleApproveAgentTask(task.task_id)}
+                                disabled={busyAction === `agent-approve-${task.task_id}`}
+                              >
+                                {busyAction === `agent-approve-${task.task_id}`
+                                  ? "启动中"
+                                  : "批准执行"}
+                              </button>
+                            )}
+                            {task.status !== "running" && (
+                              <button
+                                type="button"
+                                className="btn btn-compact"
+                                onClick={() => void handleDismissAgentTask(task.task_id)}
+                                disabled={busyAction === `agent-dismiss-${task.task_id}`}
+                              >
+                                忽略
+                              </button>
+                            )}
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  )}
                 </section>
 
                 {filteredProactiveItems.length === 0 ? (
