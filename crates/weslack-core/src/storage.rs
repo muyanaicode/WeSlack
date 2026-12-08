@@ -3009,6 +3009,20 @@ impl HybridStore {
         Ok(())
     }
 
+    pub fn list_running_agent_tasks(&self) -> Result<Vec<AgentTask>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, created_ts, updated_ts, source_session_id, source_session_title,
+                    source_message_ids_json, title, trigger_text, status, plan, result, agent_id, run_pid
+             FROM agent_tasks WHERE status = 'running'",
+        )?;
+        let rows = stmt.query_map([], map_agent_task_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn list_open_agent_tasks_for_session(
         &self,
         session_id: &str,

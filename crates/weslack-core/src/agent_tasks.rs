@@ -273,8 +273,8 @@ fn run_output(workspace: &Path) -> String {
 pub fn refresh_agent_tasks(db_path: &Path) -> Result<()> {
     let store = HybridStore::open(db_path)?;
     let now_ts = now_secs();
-    for task in store.list_agent_tasks(50)? {
-        if task.status != STATUS_RUNNING || task.run_pid.is_none() {
+    for task in store.list_running_agent_tasks()? {
+        if task.run_pid.is_none() {
             continue;
         }
         let workspace = task_workspace(db_path, &task.task_id);
