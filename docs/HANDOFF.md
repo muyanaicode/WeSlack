@@ -2,6 +2,19 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-09 · 一对一对话纳入智能体提案轨、旧提案降噪清理与任务卡执行器可见
+
+- **根因修复（1:1 从不进聚合轨）**：`agent_tasks.rs` 的 90 秒 burst 轨此前只覆盖 `customer_delivery` 圈层与已绑定工作区会话，伙伴/客户私聊里「明天出个方案给他们」「拉你连知识库给客户出方案」这类不带业务关键词的整段交办会被整段漏掉。现改为 `!session.is_group` 的一对一对话一律进聚合轨；未绑定工作区的群聊**退出**该轨（群默认圈层就是 `customer_delivery`，放进来会把广告群/课程群广播全部变成待办，实测占旧提案 209/264）。
+- **我方身份与已回复判定**：新增 `HybridStore::dominant_sender_identity` 识别「跨会话出现最广的发送者」即我方微信昵称（本机为 `沐言AI`/`fendou121`）。此前 `build_self_speaker_set` 只认 `@我/@Clark/@业务负责人`，把我方全部发言当成客户说的，导致「已回复」永不生效、任务噪音翻倍。现 `replied_after` 检查进站消息之后我方是否已回过话，回过即跳过并推进游标。
+- **动作性判据**：新增 `is_actionable_inbound` / `is_broadcast_blast` / `task_text_is_actionable`。客套支持叠加（「好的谢谢」「收到，辛苦了」）、微信表情标记（`[抱拳]`）与纯 emoji；但 `[通话]/[文件]/[图片]` 等真实事件标记不算客套；单向播报（车型库存、限时抢购、每日更新）在私聊里同样不建单。
+- **旧提案清理**：新增 `agent_task_prune` RPC + `prune_stale_agent_proposals`（只动 `proposed`，绝不动 `running`/`needs_confirmation`）：清 >24h 陈旧项、会话后续已有新消息的、未绑定工作区的群聊提案、以及整段只有播报/客套的聚合。真库实测 `proposed` 268 → 11 条，剩余全是正式待确认交付结果。
+- **通知与计数**：新提案写入 `P0Urgent`（已绑定工作区或客户群）或 `P1Important`，同一 tick 内的 `dispatch_due_notifications` 立即发系统通知；`open_proactive_counts` 排除 `p2_digest` 与 >7 天陈旧项，顶栏待关注 632 → 416（仍在按新口径收敛）。
+- **知识库上下文**：`build_prompt` 对未绑定工作区的任务改为强制先读 `~/.agents/company/shared-knowledge.md`、`knowledge/`、`sales-pricing-policy.yaml`、`clients/registry.json`、`~/.agents/skills`，再产出可直接交付的客户方案草稿 + `【建议群回复】` + `NEEDS_CONFIRMATION`。
+- **前端**：任务卡显示执行器中文名与「已绑定客户工作区 / 未绑定（带知识库只读核查）」；主按钮按当前选择渲染为「交给 Kimi 执行」等；新增「清理过期提案」按钮。
+- **实证**：真库副本上以 `kimi` 派发潘立锋「本周四周五待出方案」任务，Kimi 按新 prompt 读了知识库与客户台账、把如星宣传册 20 页 PDF 逐页转图核对、指出「武汉如星 / 平顶山市伟联」主体不一致与试用炉数计算口径风险、复核世界钢铁协会数据后改写市场表（运行 10 分钟仍在产出正式稿）。
+- **门禁**：`cargo test --workspace --offline` 49 项全绿（新增 `direct_chat_without_keywords_becomes_task_and_replied_ones_do_not` 与两条 `agent_tasks` 单测）、`npm test` 3/3 + `lint-invariants` 0 违规 + `--selftest` 13/13、`npm run build`、`design doctor --strict` 0 错误、`verify-modern-web` 0 findings；已重编重签并 `--install` 到 `/Applications/WeSlack.app`，新守护进程 pid 12003 接管并立即 tick。
+- **阻碍**：`mode_label` 仍为 `sync_degraded`（wechat-vault 报 `IP solitaire/solitaire.db unchanged`，属 vault 侧既有问题，非本次改动）；工作树含兄弟会话并发的 `agent_acp.rs`/`auto_dispatch.rs`/`frontend-rpc.test.mjs`/`docs/HANDOFF.md` 改动，未拆分提交以免破坏 HEAD 编译。
+
 ## 2026-12-09 · 打通微信最新消息识别与交付群无人值守自动派单闭环（checkpoint，本地全绿）
 
 - **解密真错透传与回填风暴根治**：修复 `crates/weslack-core/src/vault_adapter.rs` 仅凭 `Done:` 吞掉 `MISS message_0/session` 的假绿缺陷（新增 `is_fts_only_decrypt_warning`）；在 `models.rs` / `daemon.rs` / `src/App.tsx` 透传 `DaemonRuntimeStatus.last_sync_error` 并新增 45s 安全网补扫与 `message_0..3.db/-wal` 全监测；修复 `daemon.rs` Step 1 未检查 `backfill_done` 导致 150+ 空 `@openim` 会话反复阻塞 2–5 分钟的问题（单轮耗时降至 <5s）；`wechat_media.rs` 支持从 `wechat-local-vault.json` 读缓存 `uin`。

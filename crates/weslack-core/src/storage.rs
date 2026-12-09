@@ -1146,6 +1146,33 @@ impl HybridStore {
         })
     }
 
+    /// 找出跨会话出现最广的发送者（本机只有一个「我」：微信账号本人在所有会话里都出现）。
+    ///
+    /// 用于在用户没手动配置别名时判定「哪些消息是我方发的」。只读聚合，返回
+    /// `(sender_id, sender_name, 出现会话数)`，按会话覆盖数降序；样本太少时返回 `None`，
+    /// 宁可漏判也不误把客户当自己人。
+    pub fn dominant_sender_identity(
+        &self,
+        min_sessions: usize,
+    ) -> Result<Option<(String, String, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.sender_id, m.sender_name, COUNT(DISTINCT m.session_id) AS s
+             FROM messages m
+             INNER JOIN sessions s2 ON s2.session_id = m.session_id
+             WHERE s2.whitelisted = 1 AND s2.blacklisted = 0
+               AND TRIM(m.sender_id) != '' AND TRIM(m.sender_name) != ''
+             GROUP BY m.sender_id, m.sender_name
+             HAVING s >= ?1
+             ORDER BY s DESC, COUNT(*) DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![min_sessions.max(1) as i64])?;
+        if let Some(row) = rows.next()? {
+            return Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?)));
+        }
+        Ok(None)
+    }
+
     pub fn total_whitelisted_messages(&self) -> Result<usize> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM messages m
@@ -2015,15 +2042,27 @@ impl HybridStore {
         Ok(ts)
     }
 
+    /// 返回 `(P0 数, 真正待处理数)`。
+    ///
+    /// 总数字段是用户顶栏唯一的「还有多少事等我」信号，必须可行动：
+    /// - 排除 `p2_digest`（好友保温等摘要，不产生任何动作）；
+    /// - 排除超过 7 天未处理的陈旧项（已由 `archive_stale_proactive_items` 兜底归档）；
+    /// 否则历史积压会把数字顶到几百，用户直接忽略整个提醒系统。
     pub fn open_proactive_counts(&self) -> Result<(usize, usize)> {
+        let actionable_filter = "status IN ('pending', 'notified', 'snoozed')
+               AND priority != 'p2_digest'
+               AND created_at_ts >= ?1";
+        let cutoff = chrono::Utc::now().timestamp() - 7 * 24 * 3600;
         let total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM proactive_items WHERE status IN ('pending', 'notified', 'snoozed')",
-            [],
+            &format!("SELECT COUNT(*) FROM proactive_items WHERE {actionable_filter}"),
+            params![cutoff],
             |r| r.get(0),
         )?;
         let p0: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM proactive_items WHERE status IN ('pending', 'notified', 'snoozed') AND priority = 'p0_urgent'",
-            [],
+            &format!(
+                "SELECT COUNT(*) FROM proactive_items WHERE {actionable_filter} AND priority = 'p0_urgent'"
+            ),
+            params![cutoff],
             |r| r.get(0),
         )?;
         Ok((p0.max(0) as usize, total.max(0) as usize))
@@ -3063,6 +3102,90 @@ impl HybridStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// 批量忽略「已经不该被处理」的旧提案，返回清理条数。
+    ///
+    /// 只清理 `proposed`（从不动 running / needs_confirmation），三类：
+    /// 1. 超过 24 小时的陈旧提案——旧版本扫描器把我方发言、群广播也算成了待办；
+    /// 2. 该会话在那条消息之后又有新消息（说明已经有人回过了）；
+    /// 3. 未绑定客户工作区的群聊提案——现行规则不会再为这类群建单，
+    ///    留着只会让「广告群/课程群广播」继续占据待办位。
+    pub fn prune_stale_agent_proposals(&self, now_ts: i64, stale_after_secs: i64) -> Result<usize> {
+        let cutoff = now_ts - stale_after_secs.max(3600);
+        let stale = self.conn.execute(
+            "UPDATE agent_tasks SET status = 'dismissed', updated_ts = ?1
+             WHERE status = 'proposed' AND created_ts < ?2",
+            params![now_ts, cutoff],
+        )?;
+        let answered = self.conn.execute(
+            "UPDATE agent_tasks SET status = 'dismissed', updated_ts = ?1
+             WHERE status = 'proposed' AND EXISTS (
+                 SELECT 1 FROM messages m
+                 WHERE m.session_id = agent_tasks.source_session_id
+                   AND m.timestamp > agent_tasks.created_ts
+             )",
+            params![now_ts],
+        )?;
+        let unbound_group = self.dismiss_unbound_group_proposals(now_ts)?;
+        let broadcast = self.dismiss_broadcast_only_proposals(now_ts)?;
+        let cleared = stale + answered + unbound_group + broadcast;
+        if cleared > 0 {
+            let _ = self.bump_proactive_rev();
+        }
+        Ok(cleared)
+    }
+
+    /// 用与建单相同的内容判据回头清理旧提案：整段只有单向播报/客套的，一律忽略。
+    fn dismiss_broadcast_only_proposals(&self, now_ts: i64) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, trigger_text FROM agent_tasks
+             WHERE status = 'proposed' AND task_id LIKE 'agt-burst-%'",
+        )?;
+        let candidates: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut cleared = 0usize;
+        for (task_id, trigger_text) in candidates {
+            if crate::agent_tasks::task_text_is_actionable(&trigger_text) {
+                continue;
+            }
+            self.conn.execute(
+                "UPDATE agent_tasks SET status = 'dismissed', updated_ts = ?2 WHERE task_id = ?1",
+                params![task_id, now_ts],
+            )?;
+            cleared += 1;
+        }
+        Ok(cleared)
+    }
+
+    /// 未绑定客户工作区的群聊提案一律忽略（返回条数）。绑定信息来自仓库外的客户台账。
+    fn dismiss_unbound_group_proposals(&self, now_ts: i64) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.task_id, t.source_session_id, t.source_session_title
+             FROM agent_tasks t
+             JOIN sessions s ON s.session_id = t.source_session_id
+             WHERE t.status = 'proposed' AND s.is_group = 1",
+        )?;
+        let candidates: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut cleared = 0usize;
+        for (task_id, session_id, session_title) in candidates {
+            if crate::workspace_binding::find_binding_for_session(&session_id, &session_title)
+                .is_some()
+            {
+                continue;
+            }
+            self.conn.execute(
+                "UPDATE agent_tasks SET status = 'dismissed', updated_ts = ?2 WHERE task_id = ?1",
+                params![task_id, now_ts],
+            )?;
+            cleared += 1;
+        }
+        Ok(cleared)
     }
 
     pub fn list_agent_tasks(&self, limit: usize) -> Result<Vec<AgentTask>> {

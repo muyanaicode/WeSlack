@@ -1235,6 +1235,25 @@ export function App(): ReactElement {
     }
   };
 
+  const handlePruneAgentTasks = async () => {
+    setBusyAction("agent-prune");
+    const res = await callBackendRpc<{ cleared: number; tasks: AgentTask[] }>(
+      "agent_task_prune",
+      {},
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setAgentTasks(res.data.tasks);
+    setNoticeBanner(
+      res.data.cleared > 0
+        ? `已忽略 ${res.data.cleared} 条过期或已回复的旧提案。`
+        : "没有需要清理的旧提案。",
+    );
+  };
+
   const loadAgentTurns = async (chatId: string) => {
     if (!chatId) {
       setAgentTurns([]);
@@ -4105,6 +4124,14 @@ export function App(): ReactElement {
                     >
                       刷新执行状态
                     </button>
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={() => void handlePruneAgentTasks()}
+                      disabled={busyAction === "agent-prune"}
+                    >
+                      {busyAction === "agent-prune" ? "清理中" : "清理过期提案"}
+                    </button>
                     <label className="field-label" htmlFor="agent-executor-choice">
                       执行智能体
                     </label>
@@ -4147,7 +4174,15 @@ export function App(): ReactElement {
                             </span>
                             <span className="muted-copy">
                               {task.source_session_title || "本地会话"}
-                              {task.agent_id ? ` · ${task.agent_id}` : ""}
+                              {task.agent_id
+                                ? ` · ${
+                                    agentExecutors.find((e) => e.id === task.agent_id)?.label ??
+                                    task.agent_id
+                                  }`
+                                : ""}
+                              {task.plan.startsWith("已绑定工作区")
+                                ? " · 已绑定客户工作区"
+                                : " · 未绑定工作区（带知识库只读核查）"}
                             </span>
                           </div>
                           <p className="agent-task-title">{task.title}</p>
@@ -4157,16 +4192,26 @@ export function App(): ReactElement {
                           )}
                           <div className="topbar-row">
                             {task.status === "proposed" && (
-                              <button
-                                type="button"
-                                className="btn btn-primary btn-compact"
-                                onClick={() => void handleApproveAgentTask(task.task_id)}
-                                disabled={busyAction === `agent-approve-${task.task_id}`}
-                              >
-                                {busyAction === `agent-approve-${task.task_id}`
-                                  ? "启动中"
-                                  : "批准执行"}
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-compact"
+                                  onClick={() => void handleApproveAgentTask(task.task_id)}
+                                  disabled={busyAction === `agent-approve-${task.task_id}`}
+                                >
+                                  {busyAction === `agent-approve-${task.task_id}`
+                                    ? "启动中"
+                                    : `交给 ${agentExecutors.find((e) => e.id === agentChoice)?.label ?? agentChoice} 执行`}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-compact"
+                                  onClick={() => void handleDismissAgentTask(task.task_id)}
+                                  disabled={busyAction === `agent-dismiss-${task.task_id}`}
+                                >
+                                  忽略
+                                </button>
+                              </>
                             )}
                             {(task.status === "needs_confirmation" || task.status === "done") &&
                               task.result.trim().length > 0 && (

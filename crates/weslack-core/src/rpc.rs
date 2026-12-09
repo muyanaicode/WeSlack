@@ -251,6 +251,18 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             dismiss_agent_task(db_path, &task_id)?;
             Ok(json!({ "tasks": store.list_agent_tasks(30)? }))
         }
+        "agent_task_prune" => {
+            let secs = params
+                .get("stale_after_secs")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(24 * 3600);
+            let cleared =
+                store.prune_stale_agent_proposals(chrono::Utc::now().timestamp(), secs)?;
+            Ok(json!({
+                "cleared": cleared,
+                "tasks": store.list_agent_tasks(30)?
+            }))
+        }
         "agent_chats" => {
             let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
             Ok(json!({ "chats": store.list_agent_chats(limit)? }))

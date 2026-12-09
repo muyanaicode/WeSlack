@@ -298,3 +298,131 @@ fn workspace_bindings_rpc_and_resolve_session_media_enforce_whitelist() {
     std::env::remove_var("WESLACK_CLIENTS_REGISTRY");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// 一对一直接对话（非交付圈层、无工作区绑定）也必须成单：
+/// 伙伴在私聊里说「明天出个方案」没有业务关键词，旧逻辑整段漏掉。
+#[test]
+fn direct_chat_without_keywords_becomes_task_and_replied_ones_do_not() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = temp_dir("direct-chat");
+    let db_path = root.join("weslack.db");
+
+    std::env::set_var("WESLACK_WORKSPACES_FILE", root.join("none.json"));
+    std::env::set_var("WESLACK_TENANTS_DIR", root.join("none-tenants"));
+    std::env::set_var("WESLACK_CLIENTS_REGISTRY", root.join("none-reg.json"));
+
+    let mut store = HybridStore::open(&db_path).expect("open store");
+    let sid = "wxid_partner_1to1";
+    let title = "渠道伙伴";
+    store
+        .upsert_session(sid, title, false, 2, true, false)
+        .expect("upsert");
+    store
+        .set_session_circle(sid, CircleTier::NetworkNurture, Some(false))
+        .expect("circle");
+
+    let t0 = chrono::Utc::now().timestamp() - 600;
+    // 我方发言散落在多个会话里，用于让实现识别「我方本人身份」与「已回复」。
+    for (idx, other) in ["wxid_other_a", "wxid_other_b", "wxid_other_c"]
+        .iter()
+        .enumerate()
+    {
+        store
+            .upsert_session(other, "其他会话", false, 2, true, false)
+            .expect("other session");
+        store
+            .ingest_raw_message(
+                &msg(
+                    &format!("m-own-{idx}"),
+                    other,
+                    "其他会话",
+                    "fendou121",
+                    "沐言AI",
+                    t0 + idx as i64,
+                    "text",
+                    "收到，我处理一下",
+                ),
+                None,
+            )
+            .expect("own msg");
+    }
+
+    store
+        .ingest_raw_message(
+            &msg(
+                "m-p-1",
+                sid,
+                title,
+                "wxid_partner",
+                "潘立锋",
+                t0 + 100,
+                "text",
+                "明天出个方案给他们",
+            ),
+            None,
+        )
+        .expect("p1");
+    store
+        .ingest_raw_message(
+            &msg(
+                "m-p-2",
+                sid,
+                title,
+                "wxid_partner",
+                "潘立锋",
+                t0 + 110,
+                "text",
+                "中文站和英文站都要有",
+            ),
+            None,
+        )
+        .expect("p2");
+
+    // 最后一波后已静默 120 秒：应聚合成 1 条任务
+    let created = scan_actionable_events_at(&store, t0 + 230).expect("scan");
+    assert_eq!(created.len(), 1, "1:1 对话必须成单：{created:?}");
+    let task = &created[0];
+    assert_eq!(task.source_session_id, sid);
+    assert!(task.title.contains("会话待处理"), "title={}", task.title);
+    assert_eq!(task.source_message_ids.len(), 2);
+    assert!(task.trigger_text.contains("明天出个方案"));
+
+    // 我方随后回复 → 已处理事件不得再提案（即使又静默很久）
+    store
+        .ingest_raw_message(
+            &msg(
+                "m-own-reply",
+                sid,
+                title,
+                "fendou121",
+                "沐言AI",
+                t0 + 240,
+                "text",
+                "好的，我今晚出草图",
+            ),
+            None,
+        )
+        .expect("own reply");
+    store
+        .ingest_raw_message(
+            &msg(
+                "m-p-3",
+                sid,
+                title,
+                "wxid_partner",
+                "潘立锋",
+                t0 + 300,
+                "text",
+                "好的谢谢",
+            ),
+            None,
+        )
+        .expect("ack");
+    let after = scan_actionable_events_at(&store, t0 + 900).expect("rescan");
+    assert!(after.is_empty(), "我方已回复 + 纯致谢不应再成单：{after:?}");
+
+    std::env::remove_var("WESLACK_WORKSPACES_FILE");
+    std::env::remove_var("WESLACK_TENANTS_DIR");
+    std::env::remove_var("WESLACK_CLIENTS_REGISTRY");
+    let _ = fs::remove_dir_all(&root);
+}

@@ -27,6 +27,33 @@ echo '[]'
   const prevCfgPath = process.env.WESLACK_CONFIG;
   process.env.WESLACK_VAULT_BIN = mockVaultBin;
   process.env.WESLACK_CONFIG = providerCfgPath;
+    const fakeAcp = join(tempDir, "fake-acp-agent.sh");
+    await writeFile(
+      fakeAcp,
+      `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9][0-9]*' | head -1 | cut -d: -f2)
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id" ;;
+    *'"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-acp-session"}}\n' "$id" ;;
+    *'"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"已读取老陈的框架合同，列出结算与违约条款差异"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+`,
+      "utf8",
+    );
+    await chmod(fakeAcp, 0o755);
+    const acpConfig = join(tempDir, "acp-agents.json");
+    await writeFile(
+      acpConfig,
+      JSON.stringify({ agents: [{ id: "claude", label: "替身 ACP", command: [fakeAcp] }] }),
+      "utf8",
+    );
+    const prevAcpCfg = process.env.WESLACK_AGENTS_CONFIG;
+    process.env.WESLACK_AGENTS_CONFIG = acpConfig;
+
   const server = createSidecarPreviewServer({ dbPath });
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -138,6 +165,54 @@ echo '[]'
     const promoteJson = await promoteRes.json();
     assert.equal(promoteJson.ok, true);
     assert.ok(promoteJson.data.promoted >= 1);
+
+    // 6. 本机智能体对话（ACP 常驻会话）：建会话 → 预览随附上下文 → 发一句话走替身 ACP agent
+    const chatCreateRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "agent_chat_create",
+        params: { session_id: "grp-overseas-01", channel_id: "", agent: "claude" },
+      }),
+    });
+    const chatCreateJson = await chatCreateRes.json();
+    assert.equal(chatCreateJson.ok, true, JSON.stringify(chatCreateJson));
+    assert.ok(chatCreateJson.data.chat.chat_id.startsWith("chat-"));
+    assert.ok(Array.isArray(chatCreateJson.data.context));
+
+    const chatId = chatCreateJson.data.chat.chat_id;
+    const chatSendRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "agent_chat_send",
+        params: { chat_id: chatId, text: "把老陈的框架合同审一遍", agent: "claude" },
+      }),
+    });
+    const chatSendJson = await chatSendRes.json();
+    assert.equal(chatSendJson.ok, true, JSON.stringify(chatSendJson));
+    assert.equal(chatSendJson.data.turn.status, "running");
+
+    // ACP 轮次在后台线程完成：轮询 agent_chat_turns 直到出正文。
+    let finalTurn = null;
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((r) => setTimeout(r, 100));
+      const turnsRes = await fetch(`${baseUrl}/api/rpc`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ method: "agent_chat_turns", params: { chat_id: chatId } }),
+      });
+      const turnsJson = await turnsRes.json();
+      const agentTurn = turnsJson.data.turns.filter((t) => t.role === "agent").at(-1);
+      if (agentTurn && agentTurn.status !== "running") {
+        finalTurn = agentTurn;
+        break;
+      }
+    }
+    assert.ok(finalTurn, "ACP 轮次应落地");
+    assert.equal(finalTurn.status, "done");
+    assert.match(finalTurn.content, /老陈的框架合同/);
+
   } finally {
     if (prevVaultBin === undefined) {
       delete process.env.WESLACK_VAULT_BIN;
@@ -148,6 +223,11 @@ echo '[]'
       delete process.env.WESLACK_CONFIG;
     } else {
       process.env.WESLACK_CONFIG = prevCfgPath;
+    }
+    if (prevAcpCfg === undefined) {
+      delete process.env.WESLACK_AGENTS_CONFIG;
+    } else {
+      process.env.WESLACK_AGENTS_CONFIG = prevAcpCfg;
     }
     await new Promise((resolve) => server.close(resolve));
     await rm(tempDir, { recursive: true, force: true });
