@@ -61,6 +61,7 @@ fn enrich_gui_process_path() {
     let current = std::env::var("PATH").unwrap_or_default();
     let extras = [
         format!("{}/.local/bin", home),
+        format!("{}/.kimi-code/bin", home),
         "/opt/homebrew/bin".to_string(),
         "/usr/local/bin".to_string(),
     ];

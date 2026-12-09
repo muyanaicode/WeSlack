@@ -353,11 +353,21 @@ pub fn derive_local_wechat_v2_key() -> Option<WechatV2Key> {
                 .map(|h| PathBuf::from(h).join(".config/wechat-local-vault.json"))
         });
 
+    let mut cached_uin = String::new();
     if let Some(cfg) = cfg_path {
         if let Ok(raw) = fs::read_to_string(&cfg) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(w) = val.get("wxid").and_then(|v| v.as_str()) {
                     wxid = w.trim().to_string();
+                }
+                let u_opt = val
+                    .get("uin")
+                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())));
+                if let Some(u) = u_opt {
+                    let trimmed = u.trim();
+                    if !trimmed.is_empty() && trimmed != "0" && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                        cached_uin = trimmed.to_string();
+                    }
                 }
             }
         }
@@ -383,26 +393,30 @@ pub fn derive_local_wechat_v2_key() -> Option<WechatV2Key> {
     }
     let clean_wxid = strip_account_hex_suffix(&wxid);
 
-    let kv_dir = docs.join("app_data/net/kvcomm");
-    let mut uins: BTreeSet<String> = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(&kv_dir) {
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().into_string().ok() else {
-                continue;
-            };
-            if let Some(rest) = name.strip_prefix("key_") {
-                if let Some((digits, _)) = rest.split_once('_') {
-                    if !digits.is_empty()
-                        && digits != "0"
-                        && digits.chars().all(|c| c.is_ascii_digit())
-                    {
-                        uins.insert(digits.to_string());
+    let uin = if !cached_uin.is_empty() {
+        cached_uin
+    } else {
+        let kv_dir = docs.join("app_data/net/kvcomm");
+        let mut uins: BTreeSet<String> = BTreeSet::new();
+        if let Ok(entries) = fs::read_dir(&kv_dir) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().into_string().ok() else {
+                    continue;
+                };
+                if let Some(rest) = name.strip_prefix("key_") {
+                    if let Some((digits, _)) = rest.split_once('_') {
+                        if !digits.is_empty()
+                            && digits != "0"
+                            && digits.chars().all(|c| c.is_ascii_digit())
+                        {
+                            uins.insert(digits.to_string());
+                        }
                     }
                 }
             }
         }
-    }
-    let uin = uins.into_iter().next()?;
+        uins.into_iter().next()?
+    };
     let uin_num: u64 = uin.parse().ok()?;
     let hex = md5_hex(format!("{uin}{clean_wxid}").as_bytes());
     let mut aes_key = [0u8; 16];

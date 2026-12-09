@@ -34,7 +34,43 @@ const EXECUTORS: &[(&str, &str, &str)] = &[
     ("codex", "Codex", "codex"),
 ];
 
+fn enriched_path_env() -> String {
+    let current = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut extras: Vec<String> = Vec::new();
+    if !home.is_empty() {
+        extras.push(format!("{home}/.local/bin"));
+        extras.push(format!("{home}/.kimi-code/bin"));
+    }
+    extras.push("/opt/homebrew/bin".to_string());
+    extras.push("/usr/local/bin".to_string());
+    let mut parts: Vec<String> = Vec::new();
+    for p in extras {
+        if !current.split(':').any(|seg| seg == p) {
+            parts.push(p);
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts.join(":")
+}
+
+fn is_pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 pub fn agent_executors() -> Vec<(String, String, bool)> {
+    let path_env = enriched_path_env();
     EXECUTORS
         .iter()
         .map(|(id, label, bin)| {
@@ -44,6 +80,7 @@ pub fn agent_executors() -> Vec<(String, String, bool)> {
                     Command::new("bash")
                         .arg("-lc")
                         .arg(format!("command -v {} >/dev/null 2>&1", bin))
+                        .env("PATH", &path_env)
                         .status()
                         .map(|s| s.success())
                         .unwrap_or(false)
@@ -461,9 +498,10 @@ fn build_prompt(task: &AgentTask, binding: Option<&WorkspaceBinding>) -> String 
         Some(b) => format!(
             "\n已绑定项目工作区：{}（名称：{}）\n\
              工作区要求：\n\
-             - 你当前工作目录即该客户项目工作区，开工先读取工作区 AGENTS.md 与 HANDOFF.md（若存在），遵守既有门禁与契约。\n\
-             - 若原文中列出 `[客户截图已解密: <路径>]`，必须用 Read 工具逐张查看红框、圈注与排版细节后再动手，禁止漏读后半段消息。\n\
-             - 修改完成并跑通本地验证门禁后，在回复末尾按如下固定分隔格式给出可直接复制发送给客户的回复：\n\
+             - 你当前工作目录即该客户项目工作区，开工先读取工作区 AGENTS.md、delivery/AGENTS.md 与 delivery/HANDOFF.md（若存在），遵守既有门禁与契约。\n\
+             - 若原文中列出 `[客户截图已解密: <路径>]`，必须用 Read 工具逐张查看红框、圈注与页面细节后再判断，禁止漏读后半段消息。\n\
+             - 区分咨询类问题与交付修改任务：若客户提问在工作区既有文档/方案（如 IA 方案、合同、HANDOFF）里已有明确结论，只做只读核验、不要改任何文件或提交 git，直接输出核查结论与建议回复；若确需修改或产出交付物，须严守工作区边界（绝不自动发群、绝不覆盖生产站、禁 `git add -A`/`git reset --hard`）并跑通本地检查。\n\
+             - 完成后务必在回复末尾按如下固定分隔格式给出可直接复制发送给客户的回复：\n\
              【建议群回复】\n\
              <纯客户语言、零内部工程术语的简明回复>\n\
              NEEDS_CONFIRMATION: <一句话说明待人工确认发布/发群的事项>\n",
@@ -563,14 +601,21 @@ pub fn approve_agent_task(db_path: &Path, task_id: &str, agent_id: Option<&str>)
     fs::write(run_dir.join("prompt.txt"), &prompt)?;
 
     let script = runner_script(agent_id, &run_dir);
-    let child = Command::new("bash")
-        .arg("-lc")
+    let mut cmd = Command::new("bash");
+    cmd.arg("-lc")
         .arg(script)
         .current_dir(&exec_cwd)
+        .env("PATH", enriched_path_env())
+        .envs(crate::agent_acp::task_supply_env(agent_id))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn()?;
     let pid = child.id() as i32;
 
     store.set_agent_task_agent(task_id, agent_id)?;
@@ -613,17 +658,33 @@ fn run_output(workspace: &Path) -> String {
     truncate_chars(stderr.trim(), 2000)
 }
 
-/// 检查后台执行是否结束，并把结果写回任务。
+/// 检查后台执行是否结束，并把结果写回任务；同时回收异常退出的孤儿进程并生成完成提醒。
 pub fn refresh_agent_tasks(db_path: &Path) -> Result<()> {
     let store = HybridStore::open(db_path)?;
     let now_ts = now_secs();
     for task in store.list_running_agent_tasks()? {
-        if task.run_pid.is_none() {
+        let Some(pid) = task.run_pid else {
             continue;
-        }
+        };
         let workspace = task_workspace(db_path, &task.task_id);
         let exit_path = workspace.join("exit.code");
         if !exit_path.exists() {
+            // 若后台进程已退出但尚未产出 exit.code，二次复核后标记失败，防止长期占用单飞槽位
+            if !is_pid_alive(pid) && !exit_path.exists() {
+                let err_tail = run_output(&workspace);
+                let msg = if err_tail.is_empty() {
+                    "后台智能体进程已退出但未写入结果，可点击重新执行。".to_string()
+                } else {
+                    err_tail
+                };
+                let _ = store.update_agent_task_status(
+                    &task.task_id,
+                    STATUS_FAILED,
+                    Some(&msg),
+                    None,
+                    now_ts,
+                );
+            }
             continue;
         }
         let exit_code: i32 = fs::read_to_string(&exit_path)
@@ -639,8 +700,100 @@ pub fn refresh_agent_tasks(db_path: &Path) -> Result<()> {
             STATUS_FAILED
         };
         store.update_agent_task_status(&task.task_id, status, Some(&output), None, now_ts)?;
+        if matches!(status, STATUS_NEEDS_CONFIRMATION | STATUS_DONE) {
+            let item = ProactiveItem {
+                item_id: format!("pi-ready-{}", task.task_id),
+                dedup_key: format!("agent-ready:{}", task.task_id),
+                kind: ProactiveKind::OrderOrService,
+                circle: CircleTier::CustomerDelivery,
+                priority: ProactivePriority::P1Important,
+                status: ProactiveStatus::Pending,
+                session_id: task.source_session_id.clone(),
+                session_title: task.source_session_title.clone(),
+                title: format!("{} · 建议回复已就绪", task.source_session_title),
+                summary: "本机智能体已完成核查与处理，请打开 WeSlack 确认并一键复制建议回复。".to_string(),
+                evidence_excerpt: truncate_chars(&output, 220),
+                suggested_reply: String::new(),
+                matched_materials: Vec::new(),
+                subscription_id: None,
+                due_at_ts: None,
+                remind_at_ts: Some(now_ts),
+                notified_at_ts: None,
+                created_at_ts: now_ts,
+                updated_at_ts: now_ts,
+            };
+            let _ = store.upsert_proactive_item(&item, &[]);
+        }
     }
     Ok(())
+}
+
+/// 交付圈层自动派单（单飞互斥）：对已绑定项目工作区且在白名单内的待处理任务，
+/// 自动拉起本机智能体进入对应工作区干活，直到输出 `NEEDS_CONFIRMATION` 停在人工确认前。
+pub fn auto_dispatch_bound_delivery_tasks(db_path: &Path) -> Result<Vec<AgentTask>> {
+    let store = HybridStore::open(db_path)?;
+    let p_cfg = store.load_proactive_settings()?;
+    if !p_cfg.auto_dispatch_delivery {
+        return Ok(Vec::new());
+    }
+    let sessions: HashMap<String, crate::models::ChatSession> = store
+        .list_sessions()?
+        .into_iter()
+        .map(|s| (s.session_id.clone(), s))
+        .collect();
+
+    let mut occupied_workspaces: HashSet<PathBuf> = HashSet::new();
+    for running in store.list_running_agent_tasks()? {
+        if running.run_pid.map(is_pid_alive).unwrap_or(false) {
+            if let Some(binding) =
+                find_binding_for_session(&running.source_session_id, &running.source_session_title)
+            {
+                occupied_workspaces.insert(binding.workspace_path);
+            }
+        }
+    }
+
+    let chosen_agent = ["claude", "codex", "kimi"]
+        .into_iter()
+        .find(|id| executor_available(id));
+    let Some(agent_id) = chosen_agent else {
+        return Ok(Vec::new());
+    };
+
+    let tasks = store.list_agent_tasks(50)?;
+    drop(store);
+
+    let mut dispatched = Vec::new();
+    for task in tasks {
+        if task.status != STATUS_PROPOSED || !task.task_id.starts_with("agt-burst-") {
+            continue;
+        }
+        let Some(session) = sessions.get(&task.source_session_id) else {
+            continue;
+        };
+        if !session.whitelisted
+            || session.blacklisted
+            || session.circle == CircleTier::FamilyInner
+        {
+            continue;
+        }
+        let Some(binding) =
+            find_binding_for_session(&task.source_session_id, &task.source_session_title)
+        else {
+            continue;
+        };
+        if !binding.workspace_path.is_dir() {
+            continue;
+        }
+        if occupied_workspaces.contains(&binding.workspace_path) {
+            continue;
+        }
+        if let Ok(started) = approve_agent_task(db_path, &task.task_id, Some(agent_id)) {
+            occupied_workspaces.insert(binding.workspace_path);
+            dispatched.push(started);
+        }
+    }
+    Ok(dispatched)
 }
 
 pub fn dismiss_agent_task(db_path: &Path, task_id: &str) -> Result<()> {

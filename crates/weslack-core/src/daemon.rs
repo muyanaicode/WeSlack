@@ -161,9 +161,16 @@ pub fn resolve_watch_paths(staging_dir: &str) -> Vec<PathBuf> {
                     });
                 if let Some(base) = db_base {
                     for rel in [
+                        "session/session.db",
                         "session/session.db-wal",
+                        "message/message_0.db",
                         "message/message_0.db-wal",
+                        "message/message_1.db",
                         "message/message_1.db-wal",
+                        "message/message_2.db",
+                        "message/message_2.db-wal",
+                        "message/message_3.db",
+                        "message/message_3.db-wal",
                     ] {
                         let wal = base.join(rel);
                         if wal.exists() {
@@ -211,6 +218,7 @@ pub fn read_daemon_status(db_path: &Path, store: &HybridStore) -> DaemonRuntimeS
         pending_total_count,
         autostart_installed,
         mode_label: "standby".to_string(),
+        last_sync_error: None,
     }
 }
 
@@ -254,8 +262,10 @@ pub fn run_daemon_tick(
     let mut store = HybridStore::open(db_path)?;
     let p_cfg = store.load_proactive_settings()?;
     let app_settings = store.load_settings()?;
+    let prev_status = read_daemon_status(db_path, &store);
     let mut cdc_synced_messages = 0usize;
     let mut last_cdc_ts = 0i64;
+    let mut sync_error = prev_status.last_sync_error.clone();
 
     if trigger_external_sync && p_cfg.daemon_enabled {
         // 1. 若配置了本机 wechat-vault，静默增量刷新并只拉取白名单会话游标之后的新消息
@@ -266,22 +276,44 @@ pub fn run_daemon_tick(
                 Some(app_settings.windows_snapshot_dir.as_str()).filter(|s| !s.trim().is_empty()),
             );
             if vault.is_installed() {
-                let _ = vault.refresh_incremental_quiet();
+                match vault.refresh_incremental_quiet() {
+                    Ok(_) => {
+                        sync_error = None;
+                    }
+                    Err(err) => {
+                        let raw = err.to_string();
+                        if raw.contains("Operation not permitted") {
+                            sync_error = Some(
+                                "macOS 完全磁盘访问权限受阻：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」勾选 /Applications/WeSlack.app 后生效".to_string(),
+                            );
+                        } else {
+                            sync_error = Some(raw);
+                        }
+                    }
+                }
                 if let Ok(remote_sessions) = vault.fetch_recent_sessions(5000) {
                     let local_sessions = store.list_sessions().unwrap_or_default();
+                    let mut step1_backfills = 0usize;
                     for ls in local_sessions.iter().filter(|s| s.whitelisted && !s.blacklisted) {
                         if let Some(rs) = remote_sessions.iter().find(|r| r.session_id == ls.session_id) {
-                            // 没有摄入游标 = 首次纳入监听，回填历史而不是等新消息。
+                            // 仅对尚未完成首次回填的会话执行历史回填；空历史会话记入 backfill_done，避免反复扫 150+ 空会话拖慢实时同步。
                             let cursor = store
                                 .get_ingestion_cursor(&ls.session_id)
                                 .ok()
                                 .flatten();
+                            let done_key = format!("backfill_done:{}", ls.session_id);
+                            let already_backfilled =
+                                store.engine_get(&done_key).ok().flatten().is_some();
                             let (cursor_ts, backfill) = match cursor {
                                 Some((ts, _)) => (ts, false),
-                                None => (0, true),
+                                None if !already_backfilled => (0, true),
+                                None => (ls.last_active_ts, false),
                             };
                             if backfill || rs.last_active_ts > cursor_ts {
-                                let limit = if backfill { 500 } else { 60 };
+                                if backfill && step1_backfills >= 5 {
+                                    continue;
+                                }
+                                let limit = if backfill { 200 } else { 60 };
                                 if let Ok(raws) = vault.fetch_chat_history(&ls.session_id, None, limit) {
                                     for raw in &raws {
                                         if backfill || raw.timestamp > cursor_ts {
@@ -290,6 +322,10 @@ pub fn run_daemon_tick(
                                                 last_cdc_ts = now_ts;
                                             }
                                         }
+                                    }
+                                    if backfill {
+                                        let _ = store.engine_set(&done_key, "1");
+                                        step1_backfills += 1;
                                     }
                                 }
                             }
@@ -389,9 +425,11 @@ pub fn run_daemon_tick(
     // 4. 运行双向 SLA、商机跟进与好友保温巡检
     new_proactive_items += evaluate_ambient_watchdogs(&store, now_ts)?;
 
-    // 4.5 事件驱动本地智能体：新消息转待批准任务，并回收后台执行结果
+    // 4.5 事件驱动本地智能体：回收完成结果 → 扫描新消息聚合成单 → 已绑定客户交付群自动单飞派单
     if p_cfg.daemon_enabled {
+        let _ = crate::agent_tasks::refresh_agent_tasks(db_path);
         let _ = crate::agent_tasks::scan_actionable_events(&store);
+        let _ = crate::agent_tasks::auto_dispatch_bound_delivery_tasks(db_path);
         let _ = crate::agent_tasks::refresh_agent_tasks(db_path);
     }
 
@@ -424,13 +462,18 @@ pub fn run_daemon_tick(
         last_cdc_ts: if last_cdc_ts > 0 {
             last_cdc_ts
         } else {
-            read_daemon_status(db_path, &store).last_cdc_ts
+            prev_status.last_cdc_ts
         },
         proactive_rev,
         pending_p0_count,
         pending_total_count,
         autostart_installed: is_launch_agent_installed(None),
-        mode_label: "resident_active".to_string(),
+        mode_label: if sync_error.is_some() {
+            "sync_degraded".to_string()
+        } else {
+            "resident_active".to_string()
+        },
+        last_sync_error: sync_error,
     };
     write_daemon_status(db_path, &status);
 
@@ -476,6 +519,7 @@ where
         let mut tracker = CdcFingerprintTracker::default();
         let mut last_rev = 0u64;
         let mut last_sched_tick = Instant::now() - Duration::from_secs(15);
+        let mut last_external_sync = Instant::now() - Duration::from_secs(60);
         let mut first_boot_sync = true;
 
         while !stop_clone.load(Ordering::Relaxed) {
@@ -488,11 +532,16 @@ where
             let watch_paths = resolve_watch_paths(&staging_dir);
             let cdc_ready = matches!(tracker.observe(&watch_paths, now_inst), CdcTrigger::Ready);
             let sched_due = now_inst.saturating_duration_since(last_sched_tick) >= Duration::from_secs(15);
+            let periodic_sync_due =
+                now_inst.saturating_duration_since(last_external_sync) >= Duration::from_secs(45);
 
-            if first_boot_sync || cdc_ready || sched_due {
-                let do_sync = first_boot_sync || cdc_ready;
+            if first_boot_sync || cdc_ready || sched_due || periodic_sync_due {
+                let do_sync = first_boot_sync || cdc_ready || periodic_sync_due;
                 first_boot_sync = false;
                 last_sched_tick = now_inst;
+                if do_sync {
+                    last_external_sync = now_inst;
+                }
                 let now_ts = chrono::Utc::now().timestamp();
                 if let Ok(report) = run_daemon_tick(&db_path, now_ts, do_sync, true) {
                     if report.proactive_rev != last_rev {

@@ -2659,6 +2659,14 @@ export function App(): ReactElement {
         </nav>
       </header>
 
+      {daemonStatus?.last_sync_error && !errorState && (
+        <section className="status-banner" aria-live="polite">
+          <div className="card-header">
+            <span className="body-copy">数据源同步提示：{daemonStatus.last_sync_error}</span>
+          </div>
+        </section>
+      )}
+
       {noticeBanner && !errorState && (
         <section className="status-banner status-banner-success" aria-live="polite">
           <div className="card-header">

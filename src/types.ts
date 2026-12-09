@@ -443,6 +443,7 @@ export interface ProactiveItem {
 
 export interface ProactiveSettings {
   daemon_enabled: boolean;
+  auto_dispatch_delivery?: boolean;
   desktop_notifications: boolean;
   autostart_enabled: boolean;
   quiet_hours_start: string;
@@ -467,6 +468,7 @@ export interface DaemonRuntimeStatus {
   pending_total_count: number;
   autostart_installed: boolean;
   mode_label: string;
+  last_sync_error?: string | null;
 }
 
 export interface MaterialStageResult {

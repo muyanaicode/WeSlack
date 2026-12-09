@@ -743,6 +743,8 @@ pub struct ProactiveSettings {
     #[serde(default = "default_true")]
     pub daemon_enabled: bool,
     #[serde(default = "default_true")]
+    pub auto_dispatch_delivery: bool,
+    #[serde(default = "default_true")]
     pub desktop_notifications: bool,
     #[serde(default)]
     pub autostart_enabled: bool,
@@ -800,6 +802,7 @@ impl Default for ProactiveSettings {
     fn default() -> Self {
         Self {
             daemon_enabled: true,
+            auto_dispatch_delivery: true,
             desktop_notifications: true,
             autostart_enabled: false,
             quiet_hours_start: default_quiet_start(),
@@ -827,6 +830,8 @@ pub struct DaemonRuntimeStatus {
     pub pending_total_count: usize,
     pub autostart_installed: bool,
     pub mode_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_error: Option<String>,
 }
 
 pub const TRIAGE_INBOX_CHANNEL_ID: &str = "ch-inbox-triage";

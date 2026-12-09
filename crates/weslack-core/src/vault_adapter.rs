@@ -90,8 +90,8 @@ impl WechatVaultAdapter {
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
-        // decrypt --mode incremental 中 FTS 索引库非零退出但含 Done: 属已知无害项
-        if !output.status.success() && !(tolerate_fts && stdout.contains("Done:")) {
+        // 仅允许非核心 FTS 索引库失败；若 message_0 / session 等主库 MISS 必须显式报错，绝不静默吞错
+        if !output.status.success() && !(tolerate_fts && is_fts_only_decrypt_warning(&stdout)) {
             let tail: String = stderr
                 .chars()
                 .chain(stdout.chars())
@@ -441,4 +441,46 @@ fn expand_tilde(path_str: &str) -> PathBuf {
         }
     }
     PathBuf::from(path_str)
+}
+
+/// 严格校验增量解密输出：含 `Done:` 时，若存在 `MISS` 行则必须全部属 `*_fts*` 索引库，
+/// 无 `MISS` 行时须显式标明仅跳过 FTS；主库 `message_0`/`session` 失败一律返回 false。
+pub fn is_fts_only_decrypt_warning(stdout: &str) -> bool {
+    if !stdout.contains("Done:") {
+        return false;
+    }
+    let mut miss_dbs: Vec<&str> = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("MISS ") {
+            if let Some(db_token) = rest.split_whitespace().next() {
+                miss_dbs.push(db_token.trim_end_matches(':'));
+            }
+        }
+    }
+    if !miss_dbs.is_empty() {
+        miss_dbs.iter().all(|name| name.to_ascii_lowercase().contains("fts"))
+    } else {
+        stdout.to_ascii_lowercase().contains("fts")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_fts_only_decrypt_warning;
+
+    #[test]
+    fn fts_tolerance_rejects_message_or_session_miss_and_allows_fts_only() {
+        let fts_only = "OK message_0 -> out\nMISS message_fts : fts err\nMISS contact/contact_fts.db : fts err\nDone: 1 decrypted, 2 failed, 5 skipped\n";
+        assert!(is_fts_only_decrypt_warning(fts_only));
+
+        let legacy_fts = "Incremental refresh... Done: 2 databases updated (FTS skipped)\n";
+        assert!(is_fts_only_decrypt_warning(legacy_fts));
+
+        let msg_miss = "MISS message_0 : WAL recovery requires local tool\nMISS session : Operation not permitted\nDone: 0 decrypted, 2 failed, 5 skipped\n";
+        assert!(!is_fts_only_decrypt_warning(msg_miss));
+
+        let empty_done = "Done: 0 decrypted, 0 failed, 0 skipped\n";
+        assert!(!is_fts_only_decrypt_warning(empty_done));
+    }
 }

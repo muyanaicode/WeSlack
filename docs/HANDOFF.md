@@ -2,6 +2,12 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-09 · 打通微信最新消息识别与交付群无人值守自动派单闭环（checkpoint，本地全绿）
+
+- **解密真错透传与回填风暴根治**：修复 `crates/weslack-core/src/vault_adapter.rs` 仅凭 `Done:` 吞掉 `MISS message_0/session` 的假绿缺陷（新增 `is_fts_only_decrypt_warning`）；在 `models.rs` / `daemon.rs` / `src/App.tsx` 透传 `DaemonRuntimeStatus.last_sync_error` 并新增 45s 安全网补扫与 `message_0..3.db/-wal` 全监测；修复 `daemon.rs` Step 1 未检查 `backfill_done` 导致 150+ 空 `@openim` 会话反复阻塞 2–5 分钟的问题（单轮耗时降至 <5s）；`wechat_media.rs` 支持从 `wechat-local-vault.json` 读缓存 `uin`。
+- **客户交付群无人值守自动派单（单飞互斥）**：在 `agent_acp.rs` 新增 `task_supply_env`（250ms 探测本机 Magpie 供给并叠加 `agents.json`），在 `agent_tasks.rs` 实现 `auto_dispatch_bound_delivery_tasks`（仅自动派发白名单且已绑定客户工作区的 `agt-burst-` 任务，按工作区单飞互斥、`process_group(0)` 脱离父进程组、补齐 `~/.kimi-code/bin` 与 `/opt/homebrew/bin` `PATH`、孤儿 PID 回收与完成主动通知）；`scripts/ensure-local-codesign.sh` + `scripts/bundle-macos-app.mjs` 改为固定本地签名证书 `WeSlack Local Signer`（证书根 `385757b8...` 锚定，重编不再重置 macOS 完全磁盘访问权限）。
+- **门禁与真实联调**：`cargo test --workspace --offline`（42/42，含新增 `auto_dispatch_runs_bound_delivery_single_flight_and_reaches_needs_confirmation` 与 `fts_tolerance` 回归）、`npm test` 3/3、`lint-invariants` 0 违规 + 13/13、`verify-modern-web --changed-only` 全绿；常驻 `/Applications/WeSlack.app` 实测自动拉起 `claude` 进入迪凯工作区处理最新 21 条消息 + 8 张截图；无新增 FM。
+
 ## 2026-12-09 · 启动首轮同步修复 + 待确认交付任务置顶排序（checkpoint，本地全绿）
 
 - **冷启动同步与排序修复**：修复 `crates/weslack-core/src/daemon.rs` 守护启动时未立刻执行首轮外部库同步导致启动前新消息遗漏的问题（新增 `first_boot_sync = true`）；修复 `crates/weslack-core/src/storage.rs` `list_agent_tasks` 将 `proposed` 排在 `needs_confirmation` 之前导致已就绪待确认任务被无关群消息挤出 Top 30 的问题（调整为 `needs_confirmation` → `running` → `proposed`，优先展示已绑定客户工作区任务并按 `updated_ts DESC` 排序）。

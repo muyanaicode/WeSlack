@@ -287,6 +287,63 @@ pub fn spec_for(id: &str) -> Option<AcpAgentSpec> {
     acp_agents().into_iter().find(|s| s.id == id)
 }
 
+/// 为后台自主任务组装模型供给环境变量：
+/// - 单元测试替身（`WESLACK_AGENT_<ID>_BIN`）保持完全离线隔离；
+/// - 探测本机 magpie 回环端口（250ms 超时），在线时注入 magpie 路由并叠加 `~/.weslack/agents.json` 覆盖；
+/// - magpie 未启动时回落到用户本机 CLI 原生登录态，避免单点阻塞。
+pub(crate) fn task_supply_env(agent_id: &str) -> Vec<(String, String)> {
+    let override_key = format!("WESLACK_AGENT_{}_BIN", agent_id.to_uppercase().replace('-', "_"));
+    if std::env::var(&override_key)
+        .ok()
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return Vec::new();
+    }
+    let base = magpie_base();
+    let host_port = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .unwrap_or(base.as_str())
+        .split('/')
+        .next()
+        .unwrap_or("127.0.0.1:3425");
+    let magpie_up = host_port
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|addr| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok())
+        .unwrap_or(false);
+
+    let mut env = if magpie_up {
+        if agent_id == "kimi" {
+            let _ = ensure_kimi_home();
+        }
+        magpie_env(agent_id)
+    } else {
+        Vec::new()
+    };
+
+    if let Ok(raw) = std::fs::read_to_string(agents_config_path()) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(arr) = val.get("agents").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if item.get("id").and_then(|v| v.as_str()) == Some(agent_id) {
+                        if let Some(obj) = item.get("env").and_then(|v| v.as_object()) {
+                            for (k, v) in obj {
+                                if let Some(s) = v.as_str() {
+                                    env.retain(|(ek, _)| ek != k);
+                                    env.push((k.clone(), s.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    env
+}
+
 fn command_available(command: &[String]) -> bool {
     // npx 形态只要求 npx 存在（首次运行会下载适配器）；其它按首个 token 探测。
     let Some(bin) = command.first() else {

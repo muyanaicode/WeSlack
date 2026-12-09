@@ -145,7 +145,27 @@ const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
 `;
 writeFileSync(join(APP_BUNDLE, "Contents", "Info.plist"), infoPlist, "utf8");
 
-execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", APP_BUNDLE], {
+function resolveCodesignIdentity() {
+  const explicit = (process.env.WESLACK_CODESIGN_IDENTITY || "").trim();
+  if (explicit) return explicit;
+  const preferred = "WeSlack Local Signer";
+  try {
+    const out = execFileSync("/usr/bin/security", ["find-identity", "-p", "codesigning"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (out.includes(`"${preferred}"`)) {
+      return preferred;
+    }
+  } catch {
+    // 找不到本机签名证书时回落 ad-hoc，确保离线构建不阻塞
+  }
+  return "-";
+}
+
+const SIGN_IDENTITY = resolveCodesignIdentity();
+
+execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", SIGN_IDENTITY, APP_BUNDLE], {
   stdio: "inherit",
 });
 
@@ -161,7 +181,7 @@ if (shouldInstall) {
   installedPath = join(targetDir, "WeSlack.app");
   rmSync(installedPath, { recursive: true, force: true });
   cpSync(APP_BUNDLE, installedPath, { recursive: true });
-  execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", installedPath], {
+  execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", SIGN_IDENTITY, installedPath], {
     stdio: "inherit",
   });
   const lsregister =
@@ -171,4 +191,6 @@ if (shouldInstall) {
   }
 }
 
-console.log(JSON.stringify({ ok: true, bundlePath: APP_BUNDLE, installedPath }, null, 2));
+console.log(
+  JSON.stringify({ ok: true, bundlePath: APP_BUNDLE, installedPath, signingIdentity: SIGN_IDENTITY }, null, 2),
+);
