@@ -476,6 +476,7 @@ where
         let mut tracker = CdcFingerprintTracker::default();
         let mut last_rev = 0u64;
         let mut last_sched_tick = Instant::now() - Duration::from_secs(15);
+        let mut first_boot_sync = true;
 
         while !stop_clone.load(Ordering::Relaxed) {
             let now_inst = Instant::now();
@@ -488,10 +489,12 @@ where
             let cdc_ready = matches!(tracker.observe(&watch_paths, now_inst), CdcTrigger::Ready);
             let sched_due = now_inst.saturating_duration_since(last_sched_tick) >= Duration::from_secs(15);
 
-            if cdc_ready || sched_due {
+            if first_boot_sync || cdc_ready || sched_due {
+                let do_sync = first_boot_sync || cdc_ready;
+                first_boot_sync = false;
                 last_sched_tick = now_inst;
                 let now_ts = chrono::Utc::now().timestamp();
-                if let Ok(report) = run_daemon_tick(&db_path, now_ts, cdc_ready, true) {
+                if let Ok(report) = run_daemon_tick(&db_path, now_ts, do_sync, true) {
                     if report.proactive_rev != last_rev {
                         last_rev = report.proactive_rev;
                         on_delta(report.proactive_rev, report.pending_total_count);

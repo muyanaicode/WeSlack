@@ -2,6 +2,12 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-09 · 启动首轮同步修复 + 待确认交付任务置顶排序（checkpoint，本地全绿）
+
+- **冷启动同步与排序修复**：修复 `crates/weslack-core/src/daemon.rs` 守护启动时未立刻执行首轮外部库同步导致启动前新消息遗漏的问题（新增 `first_boot_sync = true`）；修复 `crates/weslack-core/src/storage.rs` `list_agent_tasks` 将 `proposed` 排在 `needs_confirmation` 之前导致已就绪待确认任务被无关群消息挤出 Top 30 的问题（调整为 `needs_confirmation` → `running` → `proposed`，优先展示已绑定客户工作区任务并按 `updated_ts DESC` 排序）。
+- **真实客户闭环验证**：实测拉通迪凯光电 VIP 群（`49216627779@chatroom`）17 条连发消息+5 张红框截图防抖聚合并自动产出 `agt-burst-vault-49216627779@chatroom-message_0.db-409`，回写 5 篇 Word 交付路径与 `【建议群回复】` 后通过 `agent_tasks` RPC 验证该待确认卡片稳居首位，重新打包安装并重启 `/Applications/WeSlack.app`。
+- **门禁与 FM 结论**：`cargo test --workspace --offline`（40/40 全绿）、`lint-invariants` 0 违规 + `--selftest` 全过；无新增 FM。
+
 ## 2026-12-09 · P1 交付闭环升级：微信 V2 原生图片解密 + 交付圈层 90s 防抖聚合 + 客户工作区绑定（checkpoint，本地全绿）
 
 - **纯安全 Rust 图片只读解密**：新增 `crates/weslack-core/src/wechat_media.rs`（RFC-1321 MD5 + FIPS-197 AES-128-ECB + XOR + `wxgf` 调 `ffmpeg` 转 JPG，零外部加密 crate、零 `.unwrap()`、不触碰微信进程/WCDB）；按 32 位 hex stem 聚合并以最早时间戳匹配，优先解 `_h.dat` 高清图落盘 `.weslack-data/media/`（0600）。实测本机 `49216627779@chatroom` 今日 5/5 高清截图（375/378/379/382/384）原生解密落盘。

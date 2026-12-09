@@ -3071,8 +3071,10 @@ impl HybridStore {
                     source_message_ids_json, title, trigger_text, status, plan, result, agent_id, run_pid
              FROM agent_tasks
              WHERE status != 'dismissed'
-             ORDER BY CASE status WHEN 'proposed' THEN 0 WHEN 'needs_confirmation' THEN 1
-                                 WHEN 'running' THEN 2 ELSE 3 END ASC,
+             ORDER BY CASE status WHEN 'needs_confirmation' THEN 0 WHEN 'running' THEN 1
+                                 WHEN 'proposed' THEN 2 ELSE 3 END ASC,
+                      CASE WHEN plan != '' THEN 0 ELSE 1 END ASC,
+                      updated_ts DESC,
                       created_ts DESC
              LIMIT ?",
         )?;
