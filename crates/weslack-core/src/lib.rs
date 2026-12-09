@@ -1,5 +1,7 @@
 pub mod beeper_adapter;
 pub mod agent_tasks;
+pub mod agent_chat;
+pub mod agent_acp;
 pub mod channels;
 pub mod cloud_events;
 pub mod cognitive;
@@ -19,7 +21,9 @@ pub mod storage;
 pub mod temporal;
 pub mod events;
 pub mod vault_adapter;
+pub mod wechat_media;
 pub mod window_tracker;
+pub mod workspace_binding;
 
 #[cfg(test)]
 mod tests {

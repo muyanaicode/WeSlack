@@ -1617,6 +1617,194 @@ dialog.modal-sheet::backdrop {
   background-color: var(--color-surface);
 }
 
+/* ---- 本机智能体对话 ---- */
+.agent-workspace-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+}
+
+.agent-chat-rail {
+  display: none;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  background-color: var(--color-bg);
+  box-shadow: none;
+}
+
+@media (min-width: 1024px) {
+  .agent-workspace-grid {
+    grid-template-columns: var(--channel-rail-width) minmax(0, 1fr);
+  }
+  .agent-chat-rail {
+    display: flex;
+    position: sticky;
+    inset-block-start: var(--space-3);
+  }
+}
+
+.agent-chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  max-block-size: var(--layout-scroll-max);
+  overflow: auto;
+}
+
+.agent-chat-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  padding: var(--space-2);
+  border: var(--border-hairline) solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text);
+  text-align: start;
+  cursor: pointer;
+}
+
+.agent-chat-item:hover {
+  background-color: var(--color-surface-subtle);
+}
+
+.agent-chat-item[aria-current="true"] {
+  background-color: var(--color-surface);
+  border-color: var(--color-accent);
+}
+
+.agent-chat-item-title {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-chat-item-meta {
+  display: flex;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.agent-chat-surface {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2-5);
+}
+
+.agent-context-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  padding-block-end: var(--space-2);
+  border-block-end: var(--border-hairline) solid var(--color-border);
+}
+
+.agent-turn-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  /* 窄屏交给整页滚动，避免嵌套滚动条截断轮次。 */
+  max-block-size: none;
+  overflow: visible;
+}
+
+@media (min-width: 1024px) {
+  .agent-turn-list {
+    max-block-size: 56vh;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+.agent-turn {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2-5);
+  border-radius: var(--radius-md);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+}
+
+.agent-turn-user {
+  background-color: var(--color-bg);
+  border-color: var(--color-border-strong);
+}
+
+.agent-turn-head {
+  display: flex;
+  align-items: safe center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.agent-turn-refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.agent-turn-body {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-body);
+  color: var(--color-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.agent-status {
+  padding: var(--space-0-5) var(--space-1-5);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+}
+
+.agent-status-running {
+  background-color: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.agent-status-needs_confirmation {
+  background-color: var(--color-warning-soft);
+  color: var(--color-warning);
+}
+
+.agent-permission-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-warning-soft);
+  border: var(--border-hairline) solid var(--color-warning);
+}
+
+.agent-permission-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-accent-soft);
+  border: var(--border-hairline) solid var(--color-accent);
+}
+
+.agent-status-failed {
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
 /* ---- 今日视图事件卡片 ---- */
 .event-list {
   display: flex;

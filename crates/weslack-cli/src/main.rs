@@ -27,6 +27,49 @@ fn main() {
             let out = dispatch_rpc(&PathBuf::from(db), &method, &params);
             println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| "{}".into()));
         }
+        // 常驻 RPC：一行一个请求（`{"id":1,"method":"bootstrap","params":{}}`），
+        // 与 `rpc` 单发语义相同，但同一个进程长期持有 ACP 子进程与流式会话。
+        "rpc-stdio" => {
+            let db = PathBuf::from(
+                flag_val(&args, "--db").unwrap_or_else(|| ".weslack-data/weslack.db".into()),
+            );
+            let stdin = io::stdin();
+            let mut stdout = io::stdout();
+            for line in stdin.lock().lines() {
+                let Ok(line_str) = line else { break };
+                let trimmed = line_str.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let request: Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            json!({ "id": Value::Null, "ok": false, "error": { "error_code": "ERR_INVALID_INPUT", "message": format!("请求不是合法 JSON: {e}"), "hint": "每行发送一个 JSON 请求。" } })
+                        );
+                        let _ = stdout.flush();
+                        continue;
+                    }
+                };
+                let method = request
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("bootstrap")
+                    .to_string();
+                let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+                let out = dispatch_rpc(&db, &method, &params);
+                let envelope = json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "ok": out.get("ok").cloned().unwrap_or(Value::Bool(false)),
+                    "data": out.get("data").cloned().unwrap_or(Value::Null),
+                    "error": out.get("error").cloned().unwrap_or(Value::Null),
+                });
+                let _ = writeln!(stdout, "{}", serde_json::to_string(&envelope).unwrap_or_default());
+                let _ = stdout.flush();
+            }
+        }
         "mcp-stdio" => {
             let db = flag_val(&args, "--db").unwrap_or_else(|| ".weslack-data/weslack.db".into());
             let mut store = match HybridStore::open(&PathBuf::from(&db)) {
@@ -297,7 +340,7 @@ fn main() {
             }
         },
         _ => {
-            println!("weslack-cli commands:\n  rpc --db <path> --method <name> --params <json>\n  daemon [--db <path>] [--once] [--refresh-sources] [--notify]\n  daemon-status [--db <path>]\n  install-autostart [--db <path>]\n  uninstall-autostart\n  mcp-stdio [--db <path>]\n  mcp-tools\n  mcp-call <tool_name> [args_json] [--db <path>]\n  bench [--count 2000]");
+            println!("weslack-cli commands:\n  rpc --db <path> --method <name> --params <json>\n  rpc-stdio [--db <path>]\n  daemon [--db <path>] [--once] [--refresh-sources] [--notify]\n  daemon-status [--db <path>]\n  install-autostart [--db <path>]\n  uninstall-autostart\n  mcp-stdio [--db <path>]\n  mcp-tools\n  mcp-call <tool_name> [args_json] [--db <path>]\n  bench [--count 2000]");
         }
     }
 }

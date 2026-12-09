@@ -1,3 +1,6 @@
+use crate::agent_chat::{
+    create_agent_chat, preview_agent_context, send_agent_chat_message,
+};
 use crate::agent_tasks::{
     agent_executors, approve_agent_task, dismiss_agent_task, refresh_agent_tasks,
     scan_actionable_events,
@@ -53,6 +56,8 @@ pub fn dispatch_rpc(db_path: &Path, method: &str, params: &Value) -> Value {
 }
 
 fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
+    // 进程重启后 ACP 子进程不复存在：先把上次遗留的执行态收敛掉。
+    crate::agent_acp::recover_once(db_path);
     let mut store = HybridStore::open(db_path)?;
 
     match method {
@@ -147,6 +152,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "daemon_status": daemon_status,
                 "proactive_rev": proactive_rev,
                 "agent_tasks": store.list_agent_tasks(30).unwrap_or_default(),
+                "agent_chats": store.list_agent_chats(40).unwrap_or_default(),
                 "snap": snap,
                 "vault_status": vault_status,
                 "total_indexed": store.total_whitelisted_messages()?
@@ -237,12 +243,127 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .map(|(id, label, available)| json!({
                     "id": id, "label": label, "available": available
                 }))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            "acp_executors": crate::agent_acp::acp_agent_list()
         })),
         "agent_task_dismiss" => {
             let task_id = req_str(params, "task_id")?;
             dismiss_agent_task(db_path, &task_id)?;
             Ok(json!({ "tasks": store.list_agent_tasks(30)? }))
+        }
+        "agent_chats" => {
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+            Ok(json!({ "chats": store.list_agent_chats(limit)? }))
+        }
+        "agent_chat_create" => {
+            let session_id = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let title = params.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let channel_id = params
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let agent_id = params
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or(crate::agent_tasks::DEFAULT_AGENT);
+            let chat = create_agent_chat(db_path, title, &session_id, &channel_id, agent_id)?;
+            let context = preview_agent_context(
+                &store,
+                &session_id,
+                params.get("span_id").and_then(|v| v.as_str()),
+            )?;
+            Ok(json!({
+                "chat": chat,
+                "context": context,
+                "chats": store.list_agent_chats(40)?
+            }))
+        }
+        "agent_chat_turns" => {
+            let chat_id = req_str(params, "chat_id")?;
+            let (always_allowed, pending_permission) =
+                crate::agent_acp::chat_permission_state(&chat_id);
+            Ok(json!({
+                "chat": store.get_agent_chat(&chat_id)?,
+                "turns": store.list_agent_turns(&chat_id, 200)?,
+                "alive": crate::agent_acp::chat_process_alive(&chat_id),
+                "always_allowed": always_allowed,
+                "pending_permission": pending_permission
+            }))
+        }
+        "agent_chat_send" => {
+            let chat_id = req_str(params, "chat_id")?;
+            let text = req_str(params, "text")?;
+            let agent = params.get("agent").and_then(|v| v.as_str());
+            let span_id = params.get("span_id").and_then(|v| v.as_str());
+            let turn = send_agent_chat_message(db_path, &chat_id, &text, agent, span_id)?;
+            Ok(json!({
+                "turn": turn,
+                "chat": store.get_agent_chat(&chat_id)?,
+                "turns": store.list_agent_turns(&chat_id, 200)?,
+                "chats": store.list_agent_chats(40)?
+            }))
+        }
+        "agent_permission_respond" => {
+            let chat_id = req_str(params, "chat_id")?;
+            // decision: once | always | reject（allow 布尔值兼容旧调用）
+            let decision_raw = params
+                .get("decision")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if params.get("allow").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        "once".to_string()
+                    } else {
+                        "reject".to_string()
+                    }
+                });
+            let decision = match decision_raw.as_str() {
+                "always" => crate::agent_acp::PermissionDecision::AllowAlways,
+                "once" | "allow" => crate::agent_acp::PermissionDecision::AllowOnce,
+                _ => crate::agent_acp::PermissionDecision::Reject,
+            };
+            crate::agent_acp::respond_permission(&chat_id, decision)?;
+            if decision != crate::agent_acp::PermissionDecision::Reject {
+                let _ = store.update_agent_chat(
+                    &chat_id,
+                    Some("running"),
+                    None,
+                    None,
+                    None,
+                    chrono::Utc::now().timestamp(),
+                );
+            }
+            Ok(json!({
+                "ok": true,
+                "always_allowed": crate::agent_acp::always_allowed_categories(&chat_id),
+                "turns": store.list_agent_turns(&chat_id, 200)?,
+                "chat": store.get_agent_chat(&chat_id)?
+            }))
+        }
+        "agent_permission_clear_always" => {
+            let chat_id = req_str(params, "chat_id")?;
+            let cleared = crate::agent_acp::clear_always_allowed(&chat_id)?;
+            Ok(json!({ "cleared": cleared }))
+        }
+        "agent_chat_cancel" => {
+            let chat_id = req_str(params, "chat_id")?;
+            crate::agent_acp::cancel_chat(&chat_id)?;
+            Ok(json!({ "cancelled": true }))
+        }
+        "agent_context_preview" => {
+            let session_id = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let span_id = params.get("span_id").and_then(|v| v.as_str());
+            Ok(json!({
+                "context": preview_agent_context(&store, session_id, span_id)?
+            }))
         }
         "seed_demo" => {
             let count = seed_demo_workspace(&mut store)?;
@@ -1627,6 +1748,55 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "channels": channels,
                 "active_channel_id": active_id,
                 "spans": spans
+            }))
+        }
+        "workspace_bindings" => {
+            let bindings = crate::workspace_binding::load_workspace_bindings();
+            Ok(json!({ "bindings": bindings }))
+        }
+        "resolve_session_media" => {
+            let sid = req_str(params, "session_id")?;
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 300) as usize;
+            let messages = store.get_recent_session_messages(&sid, limit)?;
+            let img_queries: Vec<(String, i64)> = messages
+                .iter()
+                .filter(|m| m.msg_type.eq_ignore_ascii_case("image"))
+                .map(|m| (m.message_id.clone(), m.timestamp))
+                .collect();
+            let cache_root = db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let resolved = crate::wechat_media::resolve_session_decrypted_images(
+                cache_root,
+                &sid,
+                &img_queries,
+            );
+            let mut items: Vec<crate::wechat_media::DecryptedMediaItem> = messages
+                .iter()
+                .filter_map(|m| {
+                    let path = resolved.get(&m.message_id)?;
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("jpg")
+                        .to_string();
+                    Some(crate::wechat_media::DecryptedMediaItem {
+                        message_id: m.message_id.clone(),
+                        path: path.to_string_lossy().to_string(),
+                        ext,
+                    })
+                })
+                .collect();
+            items.sort_by(|a, b| a.message_id.cmp(&b.message_id));
+            Ok(json!({
+                "session_id": sid,
+                "count": items.len(),
+                "items": items
             }))
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),

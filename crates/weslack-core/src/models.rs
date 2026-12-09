@@ -1064,3 +1064,49 @@ pub struct AgentTask {
     pub agent_id: String,
     pub run_pid: Option<i32>,
 }
+
+/// 一条随对话发送给本机智能体的上下文引用（微信会话、话轮、附件绝对路径）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentContextRef {
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentChatTurn {
+    pub turn_id: String,
+    pub chat_id: String,
+    pub seq: i64,
+    pub role: String,
+    pub agent_id: String,
+    pub content: String,
+    pub status: String,
+    #[serde(default)]
+    pub context_refs: Vec<AgentContextRef>,
+    pub run_pid: Option<i32>,
+    pub created_ts: i64,
+    pub updated_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentChat {
+    pub chat_id: String,
+    pub title: String,
+    pub session_id: String,
+    pub session_title: String,
+    pub channel_id: String,
+    pub agent_id: String,
+    /// 执行器侧会话标识（ACP sessionId），用于多轮续接。
+    pub session_ref: String,
+    pub status: String,
+    pub last_preview: String,
+    pub turn_count: usize,
+    pub created_ts: i64,
+    pub updated_ts: i64,
+}

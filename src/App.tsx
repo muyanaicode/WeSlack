@@ -31,6 +31,9 @@ import { callBackendRpc, subscribeProactiveEvents } from "./lib/bridge";
 import { attachDialogEnhancements, initFormValidationAriaSync } from "./lib/modernWebEnhancements";
 import type {
   ActionTodo,
+  AgentChat,
+  AgentChatTurn,
+  AgentContextRef,
   AgentExecutor,
   AgentTask,
   AnalysisEntry,
@@ -70,7 +73,16 @@ import type {
 const CLOUD_CATALOG: CloudCatalog = cloudCatalogJson as CloudCatalog;
 const TRIAGE_INBOX_CHANNEL_ID = "ch-inbox-triage";
 
-type ActiveTab = "today" | "channels" | "pulse" | "materials" | "clusters" | "deep" | "todos" | "search";
+type ActiveTab =
+  | "today"
+  | "channels"
+  | "agent"
+  | "pulse"
+  | "materials"
+  | "clusters"
+  | "deep"
+  | "todos"
+  | "search";
 
 const CIRCLE_META: Record<CircleTier, { label: string; badge: string; hint: string }> = {
   family_inner: {
@@ -241,6 +253,22 @@ function describeDataDestination(ps: PublicProviderSettings | null): {
   };
 }
 
+function extractSuggestedReply(resultText: string): string | null {
+  const raw = resultText.trim();
+  if (!raw) return null;
+  const marker = "【建议群回复】";
+  const idx = raw.indexOf(marker);
+  if (idx >= 0) {
+    let body = raw.slice(idx + marker.length).trim();
+    const stopIdx = body.indexOf("NEEDS_CONFIRMATION:");
+    if (stopIdx >= 0) {
+      body = body.slice(0, stopIdx).trim();
+    }
+    if (body) return body;
+  }
+  return null;
+}
+
 function entryKindLabel(kind: string): string {
   switch (kind) {
     case "chat":
@@ -370,6 +398,12 @@ export function App(): ReactElement {
   const [agentTasks, setAgentTasks] = useState<AgentTask[]>([]);
   const [agentExecutors, setAgentExecutors] = useState<AgentExecutor[]>([]);
   const [agentChoice, setAgentChoice] = useState("claude");
+  const [agentChats, setAgentChats] = useState<AgentChat[]>([]);
+  const [activeChatId, setActiveChatId] = useState<string>("");
+  const [agentTurns, setAgentTurns] = useState<AgentChatTurn[]>([]);
+  const [agentDraft, setAgentDraft] = useState<string>("");
+  const [agentContext, setAgentContext] = useState<AgentContextRef[]>([]);
+  const [agentAlwaysAllowed, setAgentAlwaysAllowed] = useState<string[]>([]);
   const [settingsSessionQuery, setSettingsSessionQuery] = useState("");
   const [subscriptions, setSubscriptions] = useState<WatchSubscription[]>([]);
   const [materials, setMaterials] = useState<MaterialAsset[]>([]);
@@ -484,6 +518,7 @@ export function App(): ReactElement {
   useEffect(() => {
     const tabOrder: ActiveTab[] = [
       "channels",
+      "agent",
       "pulse",
       "materials",
       "clusters",
@@ -569,6 +604,7 @@ export function App(): ReactElement {
     }
     setProactiveItems(d.proactive_items ?? []);
     setAgentTasks(d.agent_tasks ?? []);
+    setAgentChats(d.agent_chats ?? []);
     setSubscriptions(d.subscriptions ?? []);
     setMaterials(d.materials ?? []);
     if (d.proactive_settings) {
@@ -1106,6 +1142,62 @@ export function App(): ReactElement {
     setNoticeBanner("本地智能体已开始自主执行，结果会在完成后回到这里。");
   };
 
+  const handleRespondAgentPermission = async (decision: "once" | "always" | "reject") => {
+    if (!activeChatId) return;
+    setBusyAction("agent-permission");
+    const res = await callBackendRpc<{
+      turns: AgentChatTurn[];
+      chat: AgentChat | null;
+      always_allowed?: string[];
+    }>("agent_permission_respond", { chat_id: activeChatId, decision });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setAgentTurns(res.data.turns);
+    setAgentAlwaysAllowed(res.data.always_allowed ?? []);
+    if (res.data.chat) {
+      setAgentChats((prev) =>
+        prev.map((c) => (c.chat_id === res.data.chat?.chat_id ? (res.data.chat as AgentChat) : c)),
+      );
+    }
+    setNoticeBanner(
+      decision === "always"
+        ? "本会话已对该类操作改为自动放行，随时可撤销。"
+        : decision === "once"
+          ? "已放行这一步，智能体继续执行。"
+          : "已拒绝这一步，智能体将换方案或停下。",
+    );
+  };
+
+  const handleClearAgentAlwaysAllowed = async () => {
+    if (!activeChatId) return;
+    setBusyAction("agent-permission-clear");
+    const res = await callBackendRpc<{ cleared: number }>("agent_permission_clear_always", {
+      chat_id: activeChatId,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setAgentAlwaysAllowed([]);
+    setNoticeBanner(`已撤销本会话的自动放行（${res.data.cleared} 类），恢复逐次确认。`);
+  };
+
+  const handleCopyTaskReply = async (task: AgentTask) => {
+    const reply = extractSuggestedReply(task.result) ?? task.result.trim();
+    if (!reply) return;
+    try {
+      await navigator.clipboard.writeText(reply);
+      setNoticeBanner("已复制建议回复到剪贴板，可直接粘贴至微信会话。");
+    } catch (err) {
+      console.error("[WeSlack] copy task reply failed:", err);
+      setNoticeBanner("剪贴板复制失败，请手动选中建议回复文本复制。");
+    }
+  };
+
   const handleDismissAgentTask = async (taskId: string) => {
     setBusyAction(`agent-dismiss-${taskId}`);
     const res = await callBackendRpc<{ tasks: AgentTask[] }>("agent_task_dismiss", {
@@ -1143,14 +1235,135 @@ export function App(): ReactElement {
     }
   };
 
+  const loadAgentTurns = async (chatId: string) => {
+    if (!chatId) {
+      setAgentTurns([]);
+      return;
+    }
+    const res = await callBackendRpc<{
+      chat: AgentChat | null;
+      turns: AgentChatTurn[];
+      always_allowed?: string[];
+    }>("agent_chat_turns", { chat_id: chatId });
+    if (!res.ok) return;
+    setAgentTurns(res.data.turns);
+    setAgentAlwaysAllowed(res.data.always_allowed ?? []);
+    if (res.data.chat) {
+      setAgentChats((prev) =>
+        prev.some((c) => c.chat_id === res.data.chat?.chat_id)
+          ? prev.map((c) => (c.chat_id === res.data.chat?.chat_id ? (res.data.chat as AgentChat) : c))
+          : [res.data.chat as AgentChat, ...prev],
+      );
+    }
+  };
+
+  const handleSelectAgentChat = async (chatId: string) => {
+    setActiveChatId(chatId);
+    setAgentDraft("");
+    const target = agentChats.find((c) => c.chat_id === chatId);
+    if (target) setAgentChoice(target.agent_id || agentChoice);
+    await loadAgentTurns(chatId);
+    const preview = await callBackendRpc<{ context: AgentContextRef[] }>("agent_context_preview", {
+      session_id: target?.session_id ?? activeSessionId,
+    });
+    if (preview.ok) setAgentContext(preview.data.context);
+  };
+
+  const handleCreateAgentChat = async (
+    sessionId: string,
+    channelId: string,
+    spanId?: string,
+  ) => {
+    setBusyAction("agent-chat-create");
+    const res = await callBackendRpc<{
+      chat: AgentChat;
+      context: AgentContextRef[];
+      chats: AgentChat[];
+    }>("agent_chat_create", {
+      session_id: sessionId,
+      channel_id: channelId,
+      agent: agentChoice,
+      span_id: spanId,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setAgentChats(res.data.chats);
+    setActiveChatId(res.data.chat.chat_id);
+    setAgentContext(res.data.context);
+    setAgentTurns([]);
+    setTab("agent");
+  };
+
+  const handleSendAgentMessage = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const text = agentDraft.trim();
+    if (!text) return;
+    let chatId = activeChatId;
+    if (!chatId) {
+      const created = await callBackendRpc<{
+        chat: AgentChat;
+        context: AgentContextRef[];
+        chats: AgentChat[];
+      }>("agent_chat_create", {
+        session_id: activeSessionId,
+        channel_id: activeChannelId,
+        agent: agentChoice,
+      });
+      if (!created.ok) {
+        setErrorState(created.error);
+        return;
+      }
+      chatId = created.data.chat.chat_id;
+      setAgentChats(created.data.chats);
+      setActiveChatId(chatId);
+    }
+    setBusyAction("agent-send");
+    const res = await callBackendRpc<{
+      chat: AgentChat;
+      turns: AgentChatTurn[];
+      chats: AgentChat[];
+    }>("agent_chat_send", {
+      chat_id: chatId,
+      text,
+      agent: agentChoice,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setAgentDraft("");
+    setAgentTurns(res.data.turns);
+    setAgentChats(res.data.chats);
+  };
+
+  useEffect(() => {
+    if (tab !== "agent" || !activeChatId) return;
+    const running = agentTurns.some((t) => t.role === "agent" && t.status === "running");
+    const timer = window.setInterval(() => {
+      void loadAgentTurns(activeChatId);
+    }, running ? 4000 : 20000);
+    return () => window.clearInterval(timer);
+  }, [tab, activeChatId, agentTurns]);
+
   useEffect(() => {
     void (async () => {
-      const res = await callBackendRpc<{ executors: AgentExecutor[] }>("agent_executors", {});
+      const res = await callBackendRpc<{
+        executors: AgentExecutor[];
+        acp_executors?: AgentExecutor[];
+      }>("agent_executors", {});
       if (!res.ok) return;
-      setAgentExecutors(res.data.executors);
-      const current = res.data.executors.find((e) => e.id === agentChoice);
+      // 对话走 ACP 常驻会话；事件任务仍用单发执行器，这里优先展示 ACP 列表。
+      const list = res.data.acp_executors?.length ? res.data.acp_executors : res.data.executors;
+      setAgentExecutors(list);
+      const current = list.find((e) => e.id === agentChoice);
       if (!current?.available) {
-        const fallback = res.data.executors.find((e) => e.available);
+        const fallback = list.find((e) => e.available);
         if (fallback) setAgentChoice(fallback.id);
       }
     })();
@@ -2003,7 +2216,7 @@ export function App(): ReactElement {
   });
 
   return (
-    <div className={`sidecar-shell ${tab === "channels" ? "sidecar-shell-wide" : ""}`}>
+    <div className={`sidecar-shell ${tab === "channels" || tab === "agent" ? "sidecar-shell-wide" : ""}`}>
       {showOnboarding && (
         <section className="onboarding-overlay" data-testid="onboarding" aria-label="首次使用引导">
           <div className="onboarding-card">
@@ -2346,6 +2559,23 @@ export function App(): ReactElement {
             type="button"
             role="tab"
             className="tab-btn"
+            aria-selected={tab === "agent"}
+            data-testid="tab-agent"
+            onClick={() => {
+              setTab("agent");
+              setContextExpanded(false);
+            }}
+          >
+            <span>智能体</span>
+            <span className="count-pill">
+              {agentChats.filter((c) => c.status === "running").length || agentChats.length}
+            </span>
+            <span className="tab-kbd" aria-hidden="true">⌘2</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tab-btn"
             aria-selected={tab === "pulse"}
             onClick={() => {
               setTab("pulse");
@@ -2354,7 +2584,7 @@ export function App(): ReactElement {
           >
             <span>主动简报</span>
             <span className="count-pill">{proactiveItems.length}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘2</span>
+            <span className="tab-kbd" aria-hidden="true">⌘3</span>
           </button>
           <button
             type="button"
@@ -2368,7 +2598,7 @@ export function App(): ReactElement {
           >
             <span>随手资料</span>
             <span className="count-pill">{materials.length}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘3</span>
+            <span className="tab-kbd" aria-hidden="true">⌘4</span>
           </button>
           <button
             type="button"
@@ -2379,7 +2609,7 @@ export function App(): ReactElement {
           >
             <span>话题聚类</span>
             <span className="count-pill">{clusters.length}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘4</span>
+            <span className="tab-kbd" aria-hidden="true">⌘5</span>
           </button>
           <button
             type="button"
@@ -2393,7 +2623,7 @@ export function App(): ReactElement {
           >
             <span>粘贴深析</span>
             <span className="count-pill">{entries.length}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘5</span>
+            <span className="tab-kbd" aria-hidden="true">⌘6</span>
           </button>
           <button
             type="button"
@@ -2407,7 +2637,7 @@ export function App(): ReactElement {
           >
             <span>行动待办</span>
             <span className="count-pill">{todos.filter((t) => !t.completed).length}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘6</span>
+            <span className="tab-kbd" aria-hidden="true">⌘7</span>
           </button>
           <button
             type="button"
@@ -2424,7 +2654,7 @@ export function App(): ReactElement {
           >
             <span>混合检索</span>
             <span className="count-pill">{totalIndexed}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘7</span>
+            <span className="tab-kbd" aria-hidden="true">⌘8</span>
           </button>
         </nav>
       </header>
@@ -2516,6 +2746,7 @@ export function App(): ReactElement {
         tab !== "channels" &&
         tab !== "search" &&
         tab !== "deep" &&
+        tab !== "agent" &&
         tab !== "pulse" &&
         tab !== "materials" ? (
         <section className="surface-card" data-testid="state-empty">
@@ -2618,6 +2849,330 @@ export function App(): ReactElement {
                     ))}
                   </div>
                 )}
+              </section>
+            )}
+            {tab === "agent" && (
+              <section className="agent-workspace-grid" data-testid="agent-workspace">
+                <aside className="agent-chat-rail surface-card" aria-label="本机智能体会话">
+                  <div className="card-header">
+                    <span className="field-label">本机智能体对话</span>
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      disabled={busyAction === "agent-chat-create"}
+                      onClick={() => void handleCreateAgentChat(activeSessionId, activeChannelId)}
+                    >
+                      <IconPlus size={16} />
+                      <span>新建</span>
+                    </button>
+                  </div>
+                  <div className="select-wrap">
+                    <label htmlFor="agent-rail-session" className="visually-hidden">
+                      选择对话关联的微信会话
+                    </label>
+                    <select
+                      id="agent-rail-session"
+                      className="select-control"
+                      value={activeSessionId}
+                      onChange={(e) => void handleSelectSession(e.target.value)}
+                    >
+                      <option value="">不带会话的通用对话</option>
+                      {sessions
+                        .filter((s) => s.whitelisted && !s.blacklisted)
+                        .map((s) => (
+                          <option key={`agent-rail-${s.session_id}`} value={s.session_id}>
+                            {s.title}
+                          </option>
+                        ))}
+                    </select>
+                    <IconChevronDown size={16} className="select-chevron" />
+                  </div>
+                  {agentChats.length === 0 ? (
+                    <p className="muted-copy">
+                      还没有对话。选一个微信会话后点「新建」，把群里的合同、报价与语音上下文直接交给本机智能体。
+                    </p>
+                  ) : (
+                    <div className="agent-chat-list">
+                      {agentChats.map((chat) => (
+                        <button
+                          key={chat.chat_id}
+                          type="button"
+                          className="agent-chat-item"
+                          aria-current={chat.chat_id === activeChatId}
+                          onClick={() => void handleSelectAgentChat(chat.chat_id)}
+                        >
+                          <span className="agent-chat-item-title">{chat.title}</span>
+                          <span className="muted-copy">
+                            {chat.last_preview || chat.session_title || "尚未开始"}
+                          </span>
+                          <span className="agent-chat-item-meta">
+                            <span className={`agent-status agent-status-${chat.status}`}>
+                              {chat.status === "running" ? "执行中" : `${chat.turn_count} 轮`}
+                            </span>
+                            <span className="mono muted-copy">
+                              {formatDateTimeShort(chat.updated_ts)}
+                            </span>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </aside>
+
+                <div className="primary-column">
+                  {!activeChatId ? (
+                    <section className="surface-card" data-testid="agent-empty">
+                      <div className="card-header">
+                        <h2 className="card-title">把微信里的真实事情，直接交给本机智能体办</h2>
+                        <span className="muted-copy">
+                          只读读取白名单会话，批准前不对外发送、不代你签字
+                        </span>
+                      </div>
+                      <p className="body-copy">
+                        选一个会话后新建对话，智能体会带上最近的群聊原文与文件本体（如框架合同
+                        docx），在本机读文件、列差异、起草答复；涉及签约与付款只做到最后一屏等你确认。
+                      </p>
+                      <div className="topbar-row">
+                        <div className="select-wrap">
+                          <label htmlFor="agent-new-session" className="visually-hidden">
+                            选择要带入的微信会话
+                          </label>
+                          <select
+                            id="agent-new-session"
+                            className="select-control"
+                            value={activeSessionId}
+                            onChange={(e) => void handleSelectSession(e.target.value)}
+                          >
+                            <option value="">通用对话（不带微信上下文）</option>
+                            {sessions
+                              .filter((s) => s.whitelisted && !s.blacklisted)
+                              .map((s) => (
+                                <option key={`agent-new-${s.session_id}`} value={s.session_id}>
+                                  {s.title}（{s.message_count} 条）
+                                </option>
+                              ))}
+                          </select>
+                          <IconChevronDown size={16} className="select-chevron" />
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={busyAction === "agent-chat-create"}
+                          onClick={() => void handleCreateAgentChat(activeSessionId, activeChannelId)}
+                        >
+                          {busyAction === "agent-chat-create" ? "创建中" : "与本机智能体开始"}
+                        </button>
+                      </div>
+                    </section>
+                  ) : (
+                    <section className="surface-card agent-chat-surface" data-testid="agent-chat-surface">
+                      <div className="card-header">
+                        <div className="topbar-row">
+                          <h2 className="card-title channel-title-inline">
+                            <IconHash size={16} />
+                            <span>
+                              {agentChats.find((c) => c.chat_id === activeChatId)?.title ?? "智能体对话"}
+                            </span>
+                          </h2>
+                          <span className="tag-badge">
+                            {agentChats.find((c) => c.chat_id === activeChatId)?.session_title ||
+                              "通用对话"}
+                          </span>
+                        </div>
+                        <div className="topbar-row">
+                          <label className="field-label" htmlFor="agent-chat-executor">
+                            执行器
+                          </label>
+                          <select
+                            id="agent-chat-executor"
+                            className="select-control"
+                            value={agentChoice}
+                            onChange={(e) => setAgentChoice(e.target.value)}
+                          >
+                            {agentExecutors.map((executor) => (
+                              <option
+                                key={executor.id}
+                                value={executor.id}
+                                disabled={!executor.available}
+                              >
+                                {executor.label}
+                                {executor.available ? "" : "（未安装）"}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      {agentContext.length > 0 && (
+                        <div className="agent-context-strip" aria-label="本轮随对话携带的微信上下文">
+                          {agentContext.map((ref, idx) => (
+                            <span
+                              key={`ctx-${idx}-${ref.label}`}
+                              className={`tag-badge ${ref.path ? "tag-accent" : "tag-warning"}`}
+                              title={ref.detail}
+                            >
+                              {ref.kind === "attachment" ? "文件" : "会话"}：{ref.label}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {agentAlwaysAllowed.length > 0 && (
+                        <div className="agent-permission-summary" data-testid="permission-always-summary">
+                          <span className="muted-copy">
+                            本会话已自动放行：{agentAlwaysAllowed.join("、")}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busyAction === "agent-permission-clear"}
+                            onClick={() => void handleClearAgentAlwaysAllowed()}
+                          >
+                            撤销自动放行
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="agent-turn-list" aria-live="polite">
+                        {agentTurns.length === 0 ? (
+                          <p className="muted-copy">
+                            直接说你要办的事，例如「把这份框架合同审一遍，重点看结算与违约」。
+                          </p>
+                        ) : (
+                          agentTurns.map((turn) => (
+                            <article
+                              key={turn.turn_id}
+                              className={`agent-turn agent-turn-${turn.role}`}
+                              data-testid={`agent-turn-${turn.role}`}
+                            >
+                              <div className="agent-turn-head">
+                                <span className="field-label">
+                                  {turn.role === "user" ? "你" : turn.agent_id || "本机智能体"}
+                                </span>
+                                <span className="mono muted-copy">
+                                  {formatClock(turn.created_ts)}
+                                </span>
+                                {turn.role === "agent" && (
+                                  <span className={`agent-status agent-status-${turn.status}`}>
+                                    {{
+                                      running: "执行中",
+                                      done: "已完成",
+                                      needs_permission: "待授权",
+                                      needs_confirmation: "待你确认",
+                                      failed: "未完成",
+                                    }[turn.status] ?? turn.status}
+                                  </span>
+                                )}
+                              </div>
+                              {turn.context_refs.filter((r) => r.kind === "attachment").length >
+                                0 && (
+                                <div className="agent-turn-refs">
+                                  {turn.context_refs
+                                    .filter((r) => r.kind === "attachment")
+                                    .map((ref, idx) => (
+                                      <span
+                                        key={`${turn.turn_id}-ref-${idx}`}
+                                        className={`tag-badge ${ref.path ? "tag-accent" : "tag-warning"}`}
+                                        title={ref.detail}
+                                      >
+                                        {ref.label}
+                                        {ref.path ? "" : "（未找到本机文件）"}
+                                      </span>
+                                    ))}
+                                </div>
+                              )}
+                              {turn.content ? (
+                                <p className="agent-turn-body">{turn.content}</p>
+                              ) : (
+                                <p className="muted-copy">
+                                  {turn.status === "running"
+                                    ? "正在本机执行，读文件与产出会写在工作目录…"
+                                    : "（无内容）"}
+                                </p>
+                              )}
+                              {turn.status === "needs_permission" && (
+                                <div className="agent-permission-bar">
+                                  <span className="muted-copy">
+                                    智能体要执行一步需要你确认的操作，放行后继续。
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary btn-compact"
+                                    data-testid="permission-once"
+                                    disabled={busyAction === "agent-permission"}
+                                    onClick={() => void handleRespondAgentPermission("once")}
+                                  >
+                                    允许这一步
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-compact"
+                                    data-testid="permission-always"
+                                    disabled={busyAction === "agent-permission"}
+                                    onClick={() => void handleRespondAgentPermission("always")}
+                                  >
+                                    本会话总是允许
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-compact"
+                                    data-testid="permission-reject"
+                                    disabled={busyAction === "agent-permission"}
+                                    onClick={() => void handleRespondAgentPermission("reject")}
+                                  >
+                                    拒绝
+                                  </button>
+                                </div>
+                              )}
+                            </article>
+                          ))
+                        )}
+                      </div>
+
+                      <form className="form-stack" onSubmit={(e) => void handleSendAgentMessage(e)}>
+                        <div className="field-group">
+                          <label htmlFor="agent-draft" className="visually-hidden">
+                            对智能体说的话
+                          </label>
+                          <textarea
+                            id="agent-draft"
+                            className="textarea-input"
+                            placeholder="例如：这是媒体汇CLUB老陈发来的框架合同，请逐条审计结算方式、违约责任和独家条款，列出对我方不利的地方，并给一版修改意见。"
+                            value={agentDraft}
+                            onChange={(e) => setAgentDraft(e.target.value)}
+                            onKeyDown={(e: KeyboardEvent<HTMLTextAreaElement>) => {
+                              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                                e.preventDefault();
+                                e.currentTarget.form?.requestSubmit();
+                              }
+                            }}
+                          />
+                        </div>
+                        <div className="card-footer">
+                          <button
+                            type="submit"
+                            className="btn btn-primary"
+                            disabled={
+                              busyAction === "agent-send" ||
+                              !agentDraft.trim() ||
+                              agentTurns.some((t) => t.role === "agent" && t.status === "running")
+                            }
+                          >
+                            <IconSendExternal size={16} />
+                            <span>
+                              {agentTurns.some((t) => t.role === "agent" && t.status === "running")
+                                ? "执行中"
+                                : "交给本机智能体"}
+                            </span>
+                          </button>
+                          <span className="muted-copy">
+                            会话内容与文件只在本机读取；签署、付款、对外发送前会停下来等你确认。
+                          </span>
+                        </div>
+                      </form>
+                    </section>
+                  )}
+                </div>
               </section>
             )}
             {tab === "channels" && (
@@ -3377,6 +3932,23 @@ export function App(): ReactElement {
                                 ? "收起原话"
                                 : `展开全部 ${span.message_count} 条原话${!isFamilySpan && span.message_count > 1 ? " / 拆话轮" : ""}`}
                             </button>
+                            {!isFamilySpan && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-compact"
+                                data-testid="span-handoff-agent"
+                                disabled={busyAction === "agent-chat-create"}
+                                onClick={() =>
+                                  void handleCreateAgentChat(
+                                    span.session_id,
+                                    activeChannel?.channel_id ?? "",
+                                    span.span_id,
+                                  )
+                                }
+                              >
+                                交给智能体
+                              </button>
+                            )}
 
                             {activeChannel?.kind === "triage_inbox" &&
                               quickButtons.map((cand) => (
@@ -3586,6 +4158,31 @@ export function App(): ReactElement {
                                 {busyAction === `agent-approve-${task.task_id}`
                                   ? "启动中"
                                   : "批准执行"}
+                              </button>
+                            )}
+                            {(task.status === "needs_confirmation" || task.status === "done") &&
+                              task.result.trim().length > 0 && (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-compact"
+                                  onClick={() => void handleCopyTaskReply(task)}
+                                >
+                                  <IconCopy size={16} />
+                                  <span>复制建议回复</span>
+                                </button>
+                              )}
+                            {(task.status === "needs_confirmation" ||
+                              task.status === "done" ||
+                              task.status === "failed") && (
+                              <button
+                                type="button"
+                                className="btn btn-compact"
+                                onClick={() => void handleApproveAgentTask(task.task_id)}
+                                disabled={busyAction === `agent-approve-${task.task_id}`}
+                              >
+                                {busyAction === `agent-approve-${task.task_id}`
+                                  ? "启动中"
+                                  : "重新执行"}
                               </button>
                             )}
                             {task.status !== "running" && (

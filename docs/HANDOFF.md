@@ -2,6 +2,37 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-09 · P1 交付闭环升级：微信 V2 原生图片解密 + 交付圈层 90s 防抖聚合 + 客户工作区绑定（checkpoint，本地全绿）
+
+- **纯安全 Rust 图片只读解密**：新增 `crates/weslack-core/src/wechat_media.rs`（RFC-1321 MD5 + FIPS-197 AES-128-ECB + XOR + `wxgf` 调 `ffmpeg` 转 JPG，零外部加密 crate、零 `.unwrap()`、不触碰微信进程/WCDB）；按 32 位 hex stem 聚合并以最早时间戳匹配，优先解 `_h.dat` 高清图落盘 `.weslack-data/media/`（0600）。实测本机 `49216627779@chatroom` 今日 5/5 高清截图（375/378/379/382/384）原生解密落盘。
+- **交付圈层 90s 防抖聚合与工作区绑定**：新增 `crates/weslack-core/src/workspace_binding.rs`（分层读取 `~/.weslack/workspaces.json`、`~/Dev/fde-factory/tenants/*.json` 与 `~/clients/registry.json`，实测自动发现 8 个本地工作区，零客户硬编码）；`agent_tasks.rs` 对 `customer_delivery` 与绑定会话启用按会话独立游标 + 90s 尾随静默聚合（过滤我方/内部回声与纯致谢短句，连发文字+解密截图合并为 1 条完整任务），执行 `cwd` 直指客户工作区；`agent_chat.rs` / `agent_acp.rs` 自动附带工作区守则与解密截图路径；新增 `workspace_bindings` / `resolve_session_media` RPC；`src/App.tsx` 任务卡新增「复制建议回复」（提取 `【建议群回复】` 块）与「重新执行」按钮。
+- **门禁与桌面端**：`cargo test --workspace --offline` 全绿（含新增 `tests/delivery_workflow.rs` 防抖+解密+白名单 fail-closed 集成测试）、`cargo check`（Tauri）0 警告、`lint-invariants` 0 违规 + `--selftest` 13/13、`npm test` 3/3、`npm run build`、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings；已重编 CLI 并更新安装 `/Applications/WeSlack.app` 常驻生效。
+
+## 2026-12-09 · 本地智能体接入改为 ACP 常驻会话 + 对话工作台（checkpoint，本地全绿）
+
+- **取证路径**：REA 解剖本机 Paseo（`@agentclientprotocol/sdk`、`dist/daemon`、`config.json` 的 `providers.*.extends=acp` + `["kimi","acp"]`）与 Alma（Go `acpsession`、内置 `codex-acp`、`providers.acp_args`）；magpie 只作模型供给（`127.0.0.1:3425` OpenAI/Anthropic 兼容）。结论：三家本地 agent 接入都不走 `claude -p`，一律 ACP stdio 常驻会话。
+- **新代码**：`crates/weslack-core/src/agent_acp.rs`（initialize → session/new → session/prompt，`session/update` 流式、`session/request_permission` 阻塞待批、`session/cancel`；`~/.weslack/agents.json` 覆盖/新增执行器）；`agent_chat.rs` 改为上下文拼装 + 微信附件解析后交给 ACP；`storage.rs` 新增 `agent_chats` / `agent_chat_turns`；`rpc.rs` 新增 `agent_chats`/`agent_chat_create`/`agent_chat_turns`/`agent_chat_send`/`agent_permission_respond`/`agent_chat_cancel`/`agent_context_preview`；`weslack-cli rpc-stdio` 常驻 RPC，`scripts/preview-server.mjs` 改用它（单进程持有 ACP 会话）。
+- **前端**：新「智能体」tab（⌘2，频道卡与 #频道 内均可「交给智能体」），左栏会话列表 + 右栏流式轮次、随附微信上下文标签、`允许这一步/拒绝` 权限条；类型补 `needs_permission`。
+- **真实跑通**：老陈（`wxid_y0l64kjo4ejr11`）框架合同 docx 被解析为真实本机路径（`…/msg/file/2026-12/…合同(3).docx`），真 `kimi acp` 读附件、跑 `textutil -convert txt` 并停在 Bash 权限请求；UI 放行后继续执行。ACP `session/load` 后 prompt 挂起为 Kimi 侧缺陷，故用常驻进程 + 重启收敛（`recover_orphaned_turns`），另加 240s 空闲超时防永久转圈。
+- 门禁：`cargo test --workspace --offline`（15+5+7+2 全过）、`cargo check`（Tauri）0 警告、`npm test` 3/3、`npm run build`、`lint-invariants` 0 违规 + `--selftest` 13/13、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings。
+- 下一步：权限条可再补「本会话总是允许」。
+
+## 2026-12-09 · 接上 magpie 统一模型供给（checkpoint，本地全绿）
+
+- **默认供给**：四类执行器（claude/kimi/codex/gemini）默认环境都指向本机 magpie（`http://127.0.0.1:3425`）。claude 用 `ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN/ANTHROPIC_MODEL`；codex 用 `OPENAI_BASE_URL/v1 + OPENAI_API_KEY + OPENAI_MODEL`。可用 `WESLACK_MAGPIE_BASE_URL` / `WESLACK_MAGPIE_API_KEY` / `WESLACK_MAGPIE_MODEL[_<AGENT>]` 覆盖；`~/.weslack/agents.json` 的 `env` 逐键覆盖默认（不再整块替换）。
+- **Kimi 的正确接法**（踩坑实证）：`KIMI_MODEL` 是**假开关**（bogus 值也被接受）；kimi 只从 config.toml 读 provider/model，且 `kimi-code/*` 依赖托管 OAuth 条目。故用 `KIMI_CODE_HOME=~/.weslack/kimi-home` 隔离 home（软链用户 `~/.kimi-code/credentials`，不复制凭据、不改全局配置），生成只含 `weslack-magpie` provider 与对应 model 的 config.toml，`default_model` 必须指 magpie —— 指向 `kimi-code/*` 会 `Authentication required`。
+- **ACP 模型切换**：`session/new` 返回 `configOptions`（category=model），用 **`session/set_config_option`** 切换（Alma 的 `acp_model_mapping` 同构）；Kimi 已实测列出并切到 `weslack-magpie/auto/deepseek-v4-pro`。`agent_executors` 新增 `supply` 字段供 UI/排障显示供给来源。
+- **实证**：Claude 经 magpie 返回正文，magpie `usage.jsonl` 新增 `deepseek-v4-pro / opencode-go`；负控 `WESLACK_MAGPIE_BASE_URL=http://127.0.0.1:1` 时 `supply` 随之改变（证明环境变量被真正消费，不是摆设）。Codex 需 `wire_api="responses"`（`"chat"` 已被新版拒绝）。
+- 门禁：`cargo test --workspace --offline`（15+6+7+2 全过，新增供给回归测试）、`cargo check`（Tauri）0 警告、`npm test` 3/3、`npm run build`、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings。
+
+## 2026-12-09 · 权限条「本会话总是允许」（checkpoint，本地全绿）
+
+- **语义**：`respond_permission` 改为三态 `AllowOnce / AllowAlways / Reject`。`AllowAlways` 优先转发 agent 自带的 `kind="allow_always"` 选项；agent 只给逐次选项时，客户端记住该工具类别（`pending_permission.category`）并在后续同类请求上自动回 `allow_once`，正文标注「已按本会话授权自动放行」。
+- **类别稳定键**：`permission_category` 取 `toolCall.kind`，缺省退标题首词，再无则 `tool`——保证同类工具聚合，不同工具不串。
+- **撤销**：`agent_permission_clear_always` + UI「撤销自动放行」；`agent_chat_turns` 回传 `always_allowed` / `pending_permission` 供展示。RPC 兼容旧 `allow` 布尔（映射 once/reject）。
+- **实证**：替身 ACP agent 连续两轮请求同类权限 —— 首轮挂起，点「本会话总是允许」后首轮收尾、`always_allowed=['execute']`；第二轮**不再停在待授权**并输出「已按本会话授权自动放行」；`clear_always` 后第三轮重新要求确认。浏览器实测三按钮 + 摘要条 + 撤销（截图 `/tmp/weslack-ui/permission-always-1440.png`）。
+- 门禁：`cargo test --workspace --offline`（15+7+2+7+2，含新增 `tests/agent_permission.rs` 与 always-allow 端到端）、`cargo check`（Tauri）0 警告、`npm test` 3/3、`npm run build`、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings。
+
 ## 2026-12-08 · Phase 1 事件内核骨架 + 时间解析扩展 + 测试修复（checkpoint，本地全绿）
 
 - 新增 `crates/weslack-core/src/events.rs`：业务事件扫描器（`scan_business_events`），按会话+类型聚类新消息，识别承诺/截止/待回复/报价/文档/风险六类事件，合并同类后写入 `proactive_items`；`get_today_events` 供前端「今日视图」调用。

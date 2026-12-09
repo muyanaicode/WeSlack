@@ -2,7 +2,8 @@ use crate::deep_analysis::DraftAnalysisEntry;
 use crate::degrade::normalize_raw_message;
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    ActionTodo, AgentTask, AnalysisEntry, AnchorType, AppSettings, CandidateChannelHint, ChannelAnchor,
+    ActionTodo, AgentChat, AgentChatTurn, AgentContextRef, AgentTask, AnalysisEntry, AnchorType,
+    AppSettings, CandidateChannelHint, ChannelAnchor,
     ChannelBindOp, ChannelKind, ChatSession, CircleTier, ContactEntry, DeepBreakdown,
     DegradationKind, HybridSearchHit, HybridSearchResponse, MaterialAsset, MaterialKind,
     MessageSpan, NormalizedMessage, ProactiveItem, ProactiveKind, ProactivePriority,
@@ -424,7 +425,41 @@ impl HybridStore {
             );
 
             CREATE INDEX IF NOT EXISTS idx_agent_tasks_status
-                ON agent_tasks(status, created_ts DESC);",
+                ON agent_tasks(status, created_ts DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_chats (
+                chat_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT '',
+                session_title TEXT NOT NULL DEFAULT '',
+                channel_id TEXT NOT NULL DEFAULT '',
+                agent_id TEXT NOT NULL DEFAULT 'claude',
+                session_ref TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'idle',
+                last_preview TEXT NOT NULL DEFAULT '',
+                turn_count INTEGER NOT NULL DEFAULT 0,
+                created_ts INTEGER NOT NULL,
+                updated_ts INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_chats_updated
+                ON agent_chats(updated_ts DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_chat_turns (
+                turn_id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                agent_id TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'done',
+                context_refs_json TEXT NOT NULL DEFAULT '[]',
+                run_pid INTEGER,
+                created_ts INTEGER NOT NULL,
+                updated_ts INTEGER NOT NULL,
+                UNIQUE(chat_id, seq)
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_chat_turns_chat
+                ON agent_chat_turns(chat_id, seq ASC);",
         )?;
 
         self.ensure_session_columns()?;
@@ -929,6 +964,27 @@ impl HybridStore {
         )?;
         let rows = stmt.query_map(params![session_id, limit.max(1) as i64], map_message_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// 读取某会话最近 N 条消息（按时间正序返回），供本地智能体对话拼装上下文。
+    pub fn get_recent_session_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<NormalizedMessage>> {
+        self.ensure_session_whitelisted(session_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id, session_id, session_title, sender_id, sender_name,
+                    timestamp, msg_type, display_text, segmented_terms, degradation, source_channel
+             FROM messages
+             WHERE session_id = ?1
+             ORDER BY timestamp DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit.clamp(1, 500) as i64], map_message_row)?;
+        let mut out: Vec<NormalizedMessage> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        out.reverse();
+        Ok(out)
     }
 
     pub fn get_new_messages(&self, since_ts: i64, limit: usize) -> Result<Vec<NormalizedMessage>> {
@@ -2892,6 +2948,59 @@ fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedMessage>
 }
 
 impl HybridStore {
+    /// 读取某会话在指定 rowid 之后的原始消息（带消息类型与发送人），供交付圈层聚合扫描使用。
+    #[allow(clippy::type_complexity)]
+    pub fn list_session_messages_after_rowid(
+        &self,
+        session_id: &str,
+        after_rowid: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String, String, i64, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.rowid, m.message_id, m.sender_id, m.sender_name,
+                    m.timestamp, m.msg_type, m.display_text
+             FROM messages m
+             JOIN sessions s ON s.session_id = m.session_id
+             WHERE m.session_id = ?1 AND s.whitelisted = 1 AND s.blacklisted = 0 AND m.rowid > ?2
+             ORDER BY m.rowid ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![session_id, after_rowid, limit.clamp(1, 500) as i64],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 查找指定时间戳之前的最新 rowid，用于首次启用交付防抖游标时不回放陈旧历史。
+    pub fn latest_session_rowid_before_ts(&self, session_id: &str, cutoff_ts: i64) -> Result<i64> {
+        let rowid: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(rowid), 0)
+                 FROM messages
+                 WHERE session_id = ?1 AND timestamp < ?2",
+                params![session_id, cutoff_ts],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(rowid)
+    }
+
     /// 白名单会话中按 rowid 游标增量读取消息，供事件扫描器使用。
     #[allow(clippy::type_complexity)]
     pub fn list_whitelisted_messages_after_rowid(
@@ -3082,6 +3191,228 @@ impl HybridStore {
         )?;
         Ok(count > 0)
     }
+
+    pub fn insert_agent_chat(&self, chat: &AgentChat) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO agent_chats
+             (chat_id, title, session_id, session_title, channel_id, agent_id, session_ref,
+              status, last_preview, turn_count, created_ts, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                chat.chat_id,
+                chat.title,
+                chat.session_id,
+                chat.session_title,
+                chat.channel_id,
+                chat.agent_id,
+                chat.session_ref,
+                chat.status,
+                chat.last_preview,
+                chat.turn_count as i64,
+                chat.created_ts,
+                chat.updated_ts
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_agent_chat(
+        &self,
+        chat_id: &str,
+        status: Option<&str>,
+        agent_id: Option<&str>,
+        session_ref: Option<&str>,
+        last_preview: Option<&str>,
+        updated_ts: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_chats
+             SET status = COALESCE(?2, status),
+                 agent_id = COALESCE(?3, agent_id),
+                 session_ref = COALESCE(?4, session_ref),
+                 last_preview = COALESCE(?5, last_preview),
+                 updated_ts = ?6
+             WHERE chat_id = ?1",
+            params![chat_id, status, agent_id, session_ref, last_preview, updated_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agent_chats(&self, limit: usize) -> Result<Vec<AgentChat>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chat_id, title, session_id, session_title, channel_id, agent_id, session_ref,
+                    status, last_preview, turn_count, created_ts, updated_ts
+             FROM agent_chats
+             ORDER BY updated_ts DESC
+             LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![limit.clamp(1, 100) as i64], map_agent_chat_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_agent_chat(&self, chat_id: &str) -> Result<Option<AgentChat>> {
+        let chat = self
+            .conn
+            .query_row(
+                "SELECT chat_id, title, session_id, session_title, channel_id, agent_id, session_ref,
+                        status, last_preview, turn_count, created_ts, updated_ts
+                 FROM agent_chats WHERE chat_id = ?1",
+                params![chat_id],
+                map_agent_chat_row,
+            )
+            .optional()?;
+        Ok(chat)
+    }
+
+    /// 追加一条对话轮次并原子维护 chat 的 turn_count。
+    pub fn append_agent_turn(
+        &self,
+        chat_id: &str,
+        role: &str,
+        agent_id: &str,
+        content: &str,
+        status: &str,
+        context_refs: &[AgentContextRef],
+        run_pid: Option<i32>,
+        now_ts: i64,
+    ) -> Result<AgentChatTurn> {
+        let seq: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM agent_chat_turns WHERE chat_id = ?1",
+                params![chat_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        let refs_json = serde_json::to_string(context_refs).unwrap_or_else(|_| "[]".to_string());
+        let turn = AgentChatTurn {
+            turn_id: format!("turn-{}-{}", chat_id, seq),
+            chat_id: chat_id.to_string(),
+            seq,
+            role: role.to_string(),
+            agent_id: agent_id.to_string(),
+            content: content.to_string(),
+            status: status.to_string(),
+            context_refs: context_refs.to_vec(),
+            run_pid,
+            created_ts: now_ts,
+            updated_ts: now_ts,
+        };
+        self.conn.execute(
+            "INSERT INTO agent_chat_turns
+             (turn_id, chat_id, seq, role, agent_id, content, status, context_refs_json, run_pid,
+              created_ts, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                turn.turn_id,
+                turn.chat_id,
+                turn.seq,
+                turn.role,
+                turn.agent_id,
+                turn.content,
+                turn.status,
+                refs_json,
+                turn.run_pid,
+                turn.created_ts,
+                turn.updated_ts
+            ],
+        )?;
+        self.conn.execute(
+            "UPDATE agent_chats
+             SET turn_count = turn_count + 1, updated_ts = ?2 WHERE chat_id = ?1",
+            params![chat_id, now_ts],
+        )?;
+        Ok(turn)
+    }
+
+    pub fn list_agent_turns(&self, chat_id: &str, limit: usize) -> Result<Vec<AgentChatTurn>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT turn_id, chat_id, seq, role, agent_id, content, status, context_refs_json,
+                    run_pid, created_ts, updated_ts
+             FROM agent_chat_turns
+             WHERE chat_id = ?1
+             ORDER BY seq DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![chat_id, limit.clamp(1, 200) as i64], map_agent_turn_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn list_pending_agent_turns(&self) -> Result<Vec<AgentChatTurn>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT turn_id, chat_id, seq, role, agent_id, content, status, context_refs_json,
+                    run_pid, created_ts, updated_ts
+             FROM agent_chat_turns
+             WHERE role = 'agent' AND status = 'running'",
+        )?;
+        let rows = stmt.query_map([], map_agent_turn_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_agent_turn(
+        &self,
+        turn_id: &str,
+        status: &str,
+        content: Option<&str>,
+        run_pid: Option<i32>,
+        updated_ts: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_chat_turns
+             SET status = ?2, content = COALESCE(?3, content), run_pid = COALESCE(?4, run_pid),
+                 updated_ts = ?5
+             WHERE turn_id = ?1",
+            params![turn_id, status, content, run_pid, updated_ts],
+        )?;
+        Ok(())
+    }
+}
+
+fn map_agent_chat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentChat> {
+    Ok(AgentChat {
+        chat_id: r.get(0)?,
+        title: r.get(1)?,
+        session_id: r.get(2)?,
+        session_title: r.get(3)?,
+        channel_id: r.get(4)?,
+        agent_id: r.get(5)?,
+        session_ref: r.get(6)?,
+        status: r.get(7)?,
+        last_preview: r.get(8)?,
+        turn_count: r.get::<_, i64>(9)? as usize,
+        created_ts: r.get(10)?,
+        updated_ts: r.get(11)?,
+    })
+}
+
+fn map_agent_turn_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentChatTurn> {
+    let refs_raw: String = r.get(7)?;
+    Ok(AgentChatTurn {
+        turn_id: r.get(0)?,
+        chat_id: r.get(1)?,
+        seq: r.get(2)?,
+        role: r.get(3)?,
+        agent_id: r.get(4)?,
+        content: r.get(5)?,
+        status: r.get(6)?,
+        context_refs: serde_json::from_str(&refs_raw).unwrap_or_default(),
+        run_pid: r.get(8)?,
+        created_ts: r.get(9)?,
+        updated_ts: r.get(10)?,
+    })
 }
 
 #[allow(clippy::type_complexity)]

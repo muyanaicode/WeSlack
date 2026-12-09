@@ -496,6 +496,7 @@ export interface BootstrapPayload {
   proactive_settings?: ProactiveSettings;
   daemon_status?: DaemonRuntimeStatus;
   agent_tasks?: AgentTask[];
+  agent_chats?: AgentChat[];
   proactive_rev?: number;
   snap: SidecarSnapPlan;
   vault_status: VaultStatusReport;
@@ -522,6 +523,43 @@ export interface AgentExecutor {
   id: string;
   label: string;
   available: boolean;
+}
+
+export interface AgentContextRef {
+  kind: "session" | "attachment" | string;
+  label: string;
+  detail: string;
+  path?: string | null;
+  message_id?: string | null;
+}
+
+export interface AgentChatTurn {
+  turn_id: string;
+  chat_id: string;
+  seq: number;
+  role: "user" | "agent" | string;
+  agent_id: string;
+  content: string;
+  status: "running" | "done" | "failed" | "needs_permission" | "needs_confirmation" | string;
+  context_refs: AgentContextRef[];
+  run_pid?: number | null;
+  created_ts: number;
+  updated_ts: number;
+}
+
+export interface AgentChat {
+  chat_id: string;
+  title: string;
+  session_id: string;
+  session_title: string;
+  channel_id: string;
+  agent_id: string;
+  session_ref: string;
+  status: string;
+  last_preview: string;
+  turn_count: number;
+  created_ts: number;
+  updated_ts: number;
 }
 
 export interface WebhookReceipt {

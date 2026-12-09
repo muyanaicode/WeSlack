@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -7,6 +7,93 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * 常驻 RPC 客户端：一个 `weslack-cli rpc-stdio` 子进程长期持有 ACP 智能体会话，
+ * 请求按行 JSON 往返（与 Paseo/Alma 的 daemon 模式同构）。崩溃时自动重启一次。
+ */
+export function createRpcBridge({ cliBin, dbPath }) {
+  let child = null;
+  let buffer = "";
+  let nextId = 1;
+  const pending = new Map();
+  let chain = Promise.resolve();
+
+  const failAll = (message) => {
+    for (const [, entry] of pending) {
+      entry.reject(new Error(message));
+    }
+    pending.clear();
+  };
+
+  const ensureChild = () => {
+    if (child) return child;
+    child = spawn(cliBin, ["rpc-stdio", "--db", dbPath], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const entry = pending.get(parsed.id);
+        if (!entry) continue;
+        pending.delete(parsed.id);
+        entry.resolve(parsed);
+      }
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      const text = String(chunk).trim();
+      if (text) console.error("[rpc-stdio]", text);
+    });
+    child.on("exit", () => {
+      child = null;
+      failAll("本地引擎进程已退出，请重试。");
+    });
+    // 预览/测试进程不应因为常驻引擎而无法退出。
+    child.unref();
+    child.stdin.unref?.();
+    child.stdout.unref?.();
+    child.stderr.unref?.();
+    return child;
+  };
+
+  const call = (method, params) =>
+    new Promise((resolve, reject) => {
+      const proc = ensureChild();
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      proc.stdin.write(`${JSON.stringify({ id, method, params: params ?? {} })}\n`);
+      const timer = setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error(`本地引擎响应超时：${method}`));
+        }
+      }, 900_000);
+      timer.unref?.();
+    });
+
+  return {
+    call,
+    close() {
+      if (child) {
+        child.stdin.end();
+        child.kill();
+        child = null;
+      }
+    },
+  };
+}
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const DIST_DIR = join(ROOT, "dist");
 const BIN_NAME = process.platform === "win32" ? "weslack-cli.exe" : "weslack-cli";
@@ -62,6 +149,8 @@ const MUTATING_METHODS = new Set([
   "set_session_routing",
   "undo_channel_op",
   "rebuild_channels",
+  "agent_chat_create",
+  "agent_chat_send",
 ]);
 
 export function createSidecarPreviewServer({
@@ -71,6 +160,7 @@ export function createSidecarPreviewServer({
   daemonIntervalMs = 15000,
 } = {}) {
   const sseClients = new Set();
+  const bridge = createRpcBridge({ cliBin: resolveCliBin(), dbPath });
   let lastBroadcastRev = -1;
   let tickInFlight = false;
 
@@ -117,7 +207,6 @@ export function createSidecarPreviewServer({
         const bodyRaw = Buffer.concat(chunks).toString("utf8") || "{}";
         const parsed = JSON.parse(bodyRaw);
         const method = String(parsed.method || "bootstrap");
-        const paramsJson = JSON.stringify(parsed.params || {});
 
         const cliBin = resolveCliBin();
         if (!existsSync(cliBin)) {
@@ -135,16 +224,25 @@ export function createSidecarPreviewServer({
           return;
         }
 
-        const { stdout } = await execFileAsync(cliBin, [
-          "rpc",
-          "--db",
-          dbPath,
-          "--method",
-          method,
-          "--params",
-          paramsJson,
-        ]);
-        const trimmed = stdout.trim();
+        let reply;
+        try {
+          const envelope = await bridge.call(method, parsed.params || {});
+          reply = JSON.stringify({
+            ok: envelope.ok === true,
+            data: envelope.data ?? undefined,
+            error: envelope.error ?? undefined,
+          });
+        } catch (err) {
+          reply = JSON.stringify({
+            ok: false,
+            error: {
+              error_code: "ERR_STORAGE_IO",
+              message: err instanceof Error ? err.message : String(err),
+              hint: "请检查本地引擎进程与执行器环境后重试。",
+            },
+          });
+        }
+        const trimmed = reply;
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         res.end(trimmed);
 
@@ -228,6 +326,7 @@ export function createSidecarPreviewServer({
   }
 
   server.on("close", () => {
+    bridge.close();
     if (daemonTimer) {
       clearInterval(daemonTimer);
       daemonTimer = null;
