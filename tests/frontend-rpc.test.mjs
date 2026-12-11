@@ -77,8 +77,6 @@ done
     assert.equal(bootJson.data.provider_settings.leaves_computer, false);
     assert.equal("api_key" in bootJson.data.provider_settings.providers.byok, false);
     assert.ok(Array.isArray(bootJson.data.entries) && bootJson.data.entries.length >= 1);
-    assert.ok(Array.isArray(bootJson.data.memory_profiles) && bootJson.data.memory_profiles.length >= 1);
-    assert.ok(Array.isArray(bootJson.data.agent_skills));
     assert.equal(typeof bootJson.data.vault_status.cli_installed, "boolean");
     assert.equal(bootJson.data.vault_status.cli_installed, true);
     assert.equal(bootJson.data.vault_status.vault_ready, true);
@@ -214,55 +212,6 @@ done
     assert.ok(finalTurn, "ACP 轮次应落地");
     assert.equal(finalTurn.status, "done");
     assert.match(finalTurn.content, /老陈的框架合同/);
-
-    // 7. Personal Agent 长期记忆合成/人工备注写入与 2 秒回传闭环 RPC
-    const synthRes = await fetch(`${baseUrl}/api/rpc`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ method: "synthesize_memories", params: {} }),
-    });
-    const synthJson = await synthRes.json();
-    assert.equal(synthJson.ok, true, JSON.stringify(synthJson));
-    assert.ok(Array.isArray(synthJson.data.memories) && synthJson.data.memories.length >= 1);
-
-    const upsertMemRes = await fetch(`${baseUrl}/api/rpc`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        method: "upsert_memory",
-        params: {
-          kind: "person",
-          title: "老陈",
-          subtitle: "法务合作方",
-          summary: "框架合同对接人",
-          manual_notes: "条款修改先给要点清单",
-          pinned: true,
-        },
-      }),
-    });
-    const upsertMemJson = await upsertMemRes.json();
-    assert.equal(upsertMemJson.ok, true, JSON.stringify(upsertMemJson));
-    assert.equal(upsertMemJson.data.memory.manual_notes, "条款修改先给要点清单");
-
-    const prevNoOsa = process.env.WESLACK_NO_OSASCRIPT;
-    process.env.WESLACK_NO_OSASCRIPT = "1";
-    const handoffRes = await fetch(`${baseUrl}/api/rpc`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        method: "agent_handoff_stage",
-        params: {
-          mode: "copy_reply",
-          text: "老陈您好，框架合同结算与违约条款修订要点已整理好，请查收。",
-          activate_wechat: true,
-        },
-      }),
-    });
-    if (prevNoOsa === undefined) delete process.env.WESLACK_NO_OSASCRIPT;
-    else process.env.WESLACK_NO_OSASCRIPT = prevNoOsa;
-    const handoffJson = await handoffRes.json();
-    assert.equal(handoffJson.ok, true, JSON.stringify(handoffJson));
-    assert.equal(handoffJson.data.staged.mode, "copy_reply");
 
   } finally {
     if (prevVaultBin === undefined) {

@@ -11,7 +11,7 @@
     "preview:sidecar": "node scripts/preview-server.mjs",
     "bundle:macos": "npm run build && node scripts/bundle-macos-app.mjs",
     "factory:issue": "node scripts/issue-factory.mjs",
-    "test": "node scripts/lint-invariants.mjs && node scripts/lint-invariants.mjs --selftest && tsc --noEmit && node --test tests/frontend-rpc.test.mjs tests/proactive-agent.test.mjs tests/virtual-channels.test.mjs"
+    "test": "node scripts/lint-invariants.mjs && node scripts/lint-invariants.mjs --selftest && tsc --noEmit && node --test tests/frontend-rpc.test.mjs tests/proactive-agent.test.mjs tests/virtual-channels.test.mjs tests/personal-agent.test.mjs"
   },
   "dependencies": {
     "react": "^19.0.0",
