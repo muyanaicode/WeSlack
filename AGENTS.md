@@ -1,6 +1,6 @@
 # AGENTS.md — WeSlack
 
-面向全球多行业一线团队的**只读桌面认知副驾驶与暗数据事实清洗底座**；远程槽位顶栏须如实披露目标主机域名；UI 遵循 Linear 单焦点右侧检视器（商业方案仅在设置/帮助弹窗呈现）。
+长在微信旁边的**本地优先 Personal Agent（个人智能体分身）**：全模态只读打通微信数据孤岛、沉淀人物与事项长期记忆、驱动本机 ACP 智能体与技能生态干活、2 秒剪贴板回传微信；远程槽位顶栏须如实披露目标主机域名；UI 收敛为三层 Agent-First 架构（分身 / #频道 / 记忆与资料；商业方案仅在设置/帮助弹窗呈现）。
 
 所有机械红线、商业事实源（`src/catalog/plans.json`）、Token 纯净度、错误处理与错误码一致性均由可执行门禁强制校验（见 `scripts/lint-invariants.mjs` 与 `crates/weslack-core/tests/invariants.rs`）：
 

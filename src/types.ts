@@ -499,6 +499,8 @@ export interface BootstrapPayload {
   daemon_status?: DaemonRuntimeStatus;
   agent_tasks?: AgentTask[];
   agent_chats?: AgentChat[];
+  memory_profiles?: MemoryProfile[];
+  agent_skills?: AgentSkillSummary[];
   proactive_rev?: number;
   snap: SidecarSnapPlan;
   vault_status: VaultStatusReport;
@@ -562,6 +564,52 @@ export interface AgentChat {
   turn_count: number;
   created_ts: number;
   updated_ts: number;
+}
+
+export type MemoryEntityKind = "person" | "matter";
+
+export interface MemoryProfile {
+  memory_id: string;
+  kind: MemoryEntityKind;
+  title: string;
+  subtitle: string;
+  circle: CircleTier;
+  summary: string;
+  key_facts: string[];
+  commitments: string[];
+  preferences: string[];
+  linked_session_ids: string[];
+  linked_channel_id?: string | null;
+  workspace_path?: string | null;
+  recent_files: string[];
+  pinned: boolean;
+  manual_notes: string;
+  source_count: number;
+  updated_ts: number;
+}
+
+export interface AgentSkillSummary {
+  skill_id: string;
+  name: string;
+  category: string;
+  description: string;
+  skill_md_path: string;
+}
+
+export interface AgentDeliverables {
+  suggested_reply: string;
+  artifact_paths: string[];
+  confirmation_note?: string | null;
+}
+
+export interface VoiceTranscriptRecord {
+  message_id: string;
+  session_id: string;
+  duration_ms: number;
+  wav_path: string;
+  transcript: string;
+  engine: string;
+  created_ts: number;
 }
 
 export interface WebhookReceipt {

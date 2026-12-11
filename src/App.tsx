@@ -34,7 +34,9 @@ import type {
   AgentChat,
   AgentChatTurn,
   AgentContextRef,
+  AgentDeliverables,
   AgentExecutor,
+  AgentSkillSummary,
   AgentTask,
   AnalysisEntry,
   AnchorType,
@@ -52,6 +54,8 @@ import type {
   MaterialAsset,
   MaterialKind,
   MaterialStageResult,
+  MemoryEntityKind,
+  MemoryProfile,
   MessageSpan,
   NormalizedMessage,
   ProactiveItem,
@@ -66,6 +70,7 @@ import type {
   VaultStatusReport,
   VirtualChannel,
   VisibilityLane,
+  VoiceTranscriptRecord,
   WatchSubscription,
   WebhookReceipt,
 } from "./types";
@@ -73,16 +78,10 @@ import type {
 const CLOUD_CATALOG: CloudCatalog = cloudCatalogJson as CloudCatalog;
 const TRIAGE_INBOX_CHANNEL_ID = "ch-inbox-triage";
 
-type ActiveTab =
-  | "today"
-  | "channels"
-  | "agent"
-  | "pulse"
-  | "materials"
-  | "clusters"
-  | "deep"
-  | "todos"
-  | "search";
+type ActiveTab = "agent" | "channels" | "memory";
+type AgentSubView = "inbox" | "chat";
+type ChannelSubView = "stream" | "todos" | "clusters";
+type MemorySubView = "profiles" | "materials" | "deep" | "search";
 
 const CIRCLE_META: Record<CircleTier, { label: string; badge: string; hint: string }> = {
   family_inner: {
@@ -361,7 +360,10 @@ function anchorTypeLabel(kind: AnchorType): string {
 }
 
 export function App(): ReactElement {
-  const [tab, setTab] = useState<ActiveTab>("channels");
+  const [tab, setTab] = useState<ActiveTab>("agent");
+  const [agentSubView, setAgentSubView] = useState<AgentSubView>("inbox");
+  const [channelSubView, setChannelSubView] = useState<ChannelSubView>("stream");
+  const [memorySubView, setMemorySubView] = useState<MemorySubView>("profiles");
   const [loading, setLoading] = useState<boolean>(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorState, setErrorState] = useState<SelfHealingError | null>(null);
@@ -404,6 +406,18 @@ export function App(): ReactElement {
   const [agentDraft, setAgentDraft] = useState<string>("");
   const [agentContext, setAgentContext] = useState<AgentContextRef[]>([]);
   const [agentAlwaysAllowed, setAgentAlwaysAllowed] = useState<string[]>([]);
+  const [agentSkills, setAgentSkills] = useState<AgentSkillSummary[]>([]);
+  const [quickCommand, setQuickCommand] = useState<string>("");
+  const [taskDeliverables, setTaskDeliverables] = useState<Record<string, AgentDeliverables>>({});
+  const [memoryProfiles, setMemoryProfiles] = useState<MemoryProfile[]>([]);
+  const [memoryKindFilter, setMemoryKindFilter] = useState<"all" | MemoryEntityKind>("all");
+  const [memoryQuery, setMemoryQuery] = useState<string>("");
+  const [memoryNoteDrafts, setMemoryNoteDrafts] = useState<Record<string, string>>({});
+  const [newMemTitle, setNewMemTitle] = useState<string>("");
+  const [newMemKind, setNewMemKind] = useState<MemoryEntityKind>("person");
+  const [newMemSubtitle, setNewMemSubtitle] = useState<string>("");
+  const [newMemSummary, setNewMemSummary] = useState<string>("");
+  const [newMemNotes, setNewMemNotes] = useState<string>("");
   const [settingsSessionQuery, setSettingsSessionQuery] = useState("");
   const [subscriptions, setSubscriptions] = useState<WatchSubscription[]>([]);
   const [materials, setMaterials] = useState<MaterialAsset[]>([]);
@@ -516,16 +530,7 @@ export function App(): ReactElement {
   }, [themePref]);
 
   useEffect(() => {
-    const tabOrder: ActiveTab[] = [
-      "channels",
-      "agent",
-      "pulse",
-      "materials",
-      "clusters",
-      "deep",
-      "todos",
-      "search",
-    ];
+    const tabOrder: ActiveTab[] = ["agent", "channels", "memory"];
     const onGlobalKeyDown = (ev: globalThis.KeyboardEvent) => {
       if (ev.isComposing || (!ev.metaKey && !ev.ctrlKey) || ev.altKey) return;
       if (
@@ -538,7 +543,8 @@ export function App(): ReactElement {
       const key = ev.key.toLowerCase();
       if (key === "k") {
         ev.preventDefault();
-        setTab("search");
+        setTab("memory");
+        setMemorySubView("search");
         setContextExpanded(false);
         window.setTimeout(() => {
           searchInputRef.current?.focus();
@@ -559,9 +565,7 @@ export function App(): ReactElement {
         ev.preventDefault();
         const nextTab = tabOrder[num - 1];
         setTab(nextTab);
-        if (nextTab !== "clusters") {
-          setContextExpanded(false);
-        }
+        setContextExpanded(false);
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
@@ -605,6 +609,8 @@ export function App(): ReactElement {
     setProactiveItems(d.proactive_items ?? []);
     setAgentTasks(d.agent_tasks ?? []);
     setAgentChats(d.agent_chats ?? []);
+    setMemoryProfiles(d.memory_profiles ?? []);
+    setAgentSkills(d.agent_skills ?? []);
     setSubscriptions(d.subscriptions ?? []);
     setMaterials(d.materials ?? []);
     if (d.proactive_settings) {
@@ -636,7 +642,8 @@ export function App(): ReactElement {
     }
 
     if (forcedState === "empty") {
-      setTab("clusters");
+      setTab("channels");
+      setChannelSubView("clusters");
       setActiveSessionId("");
       setClusters([]);
       setMessages([]);
@@ -646,7 +653,8 @@ export function App(): ReactElement {
     }
 
     if (forcedState === "error") {
-      setTab("clusters");
+      setTab("channels");
+      setChannelSubView("clusters");
       setActiveSessionId("grp-private-03");
       setClusters([]);
       setMessages([]);
@@ -1189,13 +1197,237 @@ export function App(): ReactElement {
   const handleCopyTaskReply = async (task: AgentTask) => {
     const reply = extractSuggestedReply(task.result) ?? task.result.trim();
     if (!reply) return;
-    try {
-      await navigator.clipboard.writeText(reply);
-      setNoticeBanner("已复制建议回复到剪贴板，可直接粘贴至微信会话。");
-    } catch (err) {
-      console.error("[WeSlack] copy task reply failed:", err);
-      setNoticeBanner("剪贴板复制失败，请手动选中建议回复文本复制。");
+    await handleStageAgentHandoff("copy_reply", reply, undefined, false);
+  };
+
+  const handleStageAgentHandoff = async (
+    mode: "copy_reply" | "clipboard_file" | "reveal_finder" | "activate_wechat",
+    text?: string,
+    filePath?: string,
+    activateWechat = false,
+  ) => {
+    setBusyAction(`handoff-${mode}`);
+    const res = await callBackendRpc<{
+      staged: { hint?: string; staged_text?: string; native_applied?: boolean };
+    }>("agent_handoff_stage", {
+      mode,
+      text,
+      file_path: filePath,
+      activate_wechat: activateWechat,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
     }
+    if (mode === "copy_reply" && text && !res.data.staged?.native_applied) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (err) {
+        console.error("[WeSlack] browser clipboard fallback failed:", err);
+      }
+    }
+    setErrorState(null);
+    setNoticeBanner(res.data.staged?.hint ?? "已备妥剪贴板内容，切回微信按 Cmd+V 即可发送。");
+  };
+
+  const handleLoadTaskDeliverables = async (taskId: string) => {
+    const res = await callBackendRpc<{ deliverables: AgentDeliverables }>(
+      "agent_extract_deliverables",
+      { task_id: taskId },
+    );
+    if (res.ok) {
+      setTaskDeliverables((prev) => ({ ...prev, [taskId]: res.data.deliverables }));
+    }
+  };
+
+  const handleQuickCommandSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const cmd = quickCommand.trim();
+    if (!cmd) return;
+    setBusyAction("quick-command");
+    const created = await callBackendRpc<{
+      chat: AgentChat;
+      context: AgentContextRef[];
+      chats: AgentChat[];
+    }>("agent_chat_create", {
+      title: cmd.slice(0, 24),
+      session_id: activeSessionId,
+      channel_id: activeChannelId,
+      agent: agentChoice,
+    });
+    if (!created.ok) {
+      setBusyAction(null);
+      setErrorState(created.error);
+      return;
+    }
+    const chatId = created.data.chat.chat_id;
+    setAgentChats(created.data.chats);
+    setActiveChatId(chatId);
+    setAgentContext(created.data.context);
+    setTab("agent");
+    setAgentSubView("chat");
+    const sent = await callBackendRpc<{
+      chat: AgentChat;
+      turns: AgentChatTurn[];
+      chats: AgentChat[];
+    }>("agent_chat_send", {
+      chat_id: chatId,
+      text: cmd,
+      agent: agentChoice,
+    });
+    setBusyAction(null);
+    if (!sent.ok) {
+      setErrorState(sent.error);
+      return;
+    }
+    setQuickCommand("");
+    setAgentTurns(sent.data.turns);
+    setAgentChats(sent.data.chats);
+  };
+
+  const handleTranscribeVoiceMessage = async (messageId: string) => {
+    setBusyAction(`voice-${messageId}`);
+    const res = await callBackendRpc<{
+      record: VoiceTranscriptRecord;
+      message: NormalizedMessage;
+    }>("transcribe_voice_message", { message_id: messageId });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setNoticeBanner(`已完成本机离线语音转写（${res.data.record.engine}），已同步写入本地混合检索。`);
+    if (activeChannelId) {
+      void handleSelectChannel(activeChannelId);
+    }
+  };
+
+  const handleTranscribeSessionVoices = async (sessionId: string) => {
+    if (!sessionId) return;
+    setBusyAction("voice-session");
+    const res = await callBackendRpc<{
+      transcribed: number;
+      records: VoiceTranscriptRecord[];
+    }>("transcribe_session_voices", { session_id: sessionId, limit: 5 });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setNoticeBanner(
+      res.data.transcribed > 0
+        ? `已离线转写 ${res.data.transcribed} 条微信语音并更新检索索引。`
+        : "当前会话暂无未转写语音（或语音文件未在本地缓存）。",
+    );
+    if (activeChannelId) {
+      void handleSelectChannel(activeChannelId);
+    }
+  };
+
+  const handleSynthesizeMemories = async () => {
+    setBusyAction("memory-synth");
+    const res = await callBackendRpc<{ synthesized: number; memories: MemoryProfile[] }>(
+      "synthesize_memories",
+      {},
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setMemoryProfiles(res.data.memories);
+    setNoticeBanner(`已从微信脉络与深析台账刷新 ${res.data.synthesized} 份人物与事项长期记忆（人工备注完整保留）。`);
+  };
+
+  const handleCreateMemoryProfile = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const title = newMemTitle.trim();
+    if (!title) return;
+    setBusyAction("memory-create");
+    const res = await callBackendRpc<{ memory: MemoryProfile; memories: MemoryProfile[] }>(
+      "upsert_memory",
+      {
+        kind: newMemKind,
+        title,
+        subtitle: newMemSubtitle.trim(),
+        summary: newMemSummary.trim(),
+        manual_notes: newMemNotes.trim(),
+        pinned: true,
+      },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setMemoryProfiles(res.data.memories);
+    setNewMemTitle("");
+    setNewMemSubtitle("");
+    setNewMemSummary("");
+    setNewMemNotes("");
+    setNoticeBanner(`已新建长期记忆档案「${res.data.memory.title}」。`);
+  };
+
+  const handleSaveMemoryNote = async (profile: MemoryProfile, nextPinned?: boolean) => {
+    setBusyAction(`memory-save-${profile.memory_id}`);
+    const noteText =
+      memoryNoteDrafts[profile.memory_id] !== undefined
+        ? memoryNoteDrafts[profile.memory_id]
+        : profile.manual_notes;
+    const res = await callBackendRpc<{ memory: MemoryProfile; memories: MemoryProfile[] }>(
+      "upsert_memory",
+      {
+        memory_id: profile.memory_id,
+        kind: profile.kind,
+        title: profile.title,
+        manual_notes: noteText,
+        pinned: nextPinned !== undefined ? nextPinned : profile.pinned,
+      },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setMemoryProfiles(res.data.memories);
+    setNoticeBanner(`已保存「${profile.title}」的长期记忆备注，后续分身执行将自动遵循。`);
+  };
+
+  const handleDeleteMemoryProfile = async (memoryId: string) => {
+    const res = await callBackendRpc<{ deleted: boolean; memories: MemoryProfile[] }>(
+      "delete_memory",
+      { memory_id: memoryId },
+    );
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setMemoryProfiles(res.data.memories);
+  };
+
+  const handlePromoteEntryToMemory = async (entryId: number) => {
+    setBusyAction(`promote-mem-${entryId}`);
+    const res = await callBackendRpc<{ memory: MemoryProfile; memories: MemoryProfile[] }>(
+      "promote_entry_to_memory",
+      { id: entryId },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setMemoryProfiles(res.data.memories);
+    setNoticeBanner(`已将深析台账沉淀至长期记忆「${res.data.memory.title}」。`);
+  };
+
+  const handleStartAgentWithMemory = async (profile: MemoryProfile) => {
+    const sid = profile.linked_session_ids[0] ?? activeSessionId;
+    const cid = profile.linked_channel_id ?? activeChannelId;
+    await handleCreateAgentChat(sid, cid);
+    setAgentDraft(`结合「${profile.title}」的长期记忆与历史承诺，帮我梳理下一步动作并拟一版建议回复。`);
   };
 
   const handleDismissAgentTask = async (taskId: string) => {
@@ -1315,6 +1547,7 @@ export function App(): ReactElement {
     setAgentContext(res.data.context);
     setAgentTurns([]);
     setTab("agent");
+    setAgentSubView("chat");
   };
 
   const handleSendAgentMessage = async (e: FormEvent<HTMLFormElement>) => {
@@ -2189,7 +2422,7 @@ export function App(): ReactElement {
     .slice(0, 120);
   const showOnboarding = (!onboarded || forcedOnboardingPreview) && !loading && !errorState;
   const destination = describeDataDestination(providerSettings);
-  const showContextDrawer = tab === "clusters" && contextExpanded;
+  const showContextDrawer = tab === "channels" && channelSubView === "clusters" && contextExpanded;
   const scopedMessages =
     highlightedMessageIds.size > 0
       ? messages.filter((m) => highlightedMessageIds.has(m.message_id))
@@ -2233,9 +2466,25 @@ export function App(): ReactElement {
     }
     return item.circle === pulseFilter;
   });
+  const filteredMemoryProfiles = memoryProfiles.filter((item) => {
+    if (memoryKindFilter !== "all" && item.kind !== memoryKindFilter) return false;
+    const q = memoryQuery.trim().toLowerCase();
+    if (!q) return true;
+    const hay = `${item.title} ${item.subtitle} ${item.summary} ${item.manual_notes} ${item.key_facts.join(" ")} ${item.commitments.join(" ")}`.toLowerCase();
+    return hay.includes(q);
+  });
+  const agentBadgeCount =
+    agentTasks.filter((t) => t.status === "needs_confirmation" || t.status === "running" || t.status === "proposed")
+      .length ||
+    agentChats.filter((c) => c.status === "running").length ||
+    todayEvents.length;
+  const skillCategoryCounts = agentSkills.reduce<Record<string, number>>((acc, s) => {
+    acc[s.category] = (acc[s.category] ?? 0) + 1;
+    return acc;
+  }, {});
 
   return (
-    <div className={`sidecar-shell ${tab === "channels" || tab === "agent" ? "sidecar-shell-wide" : ""}`}>
+    <div className="sidecar-shell sidecar-shell-wide">
       {showOnboarding && (
         <section className="onboarding-overlay" data-testid="onboarding" aria-label="首次使用引导">
           <div className="onboarding-card">
@@ -2362,10 +2611,11 @@ export function App(): ReactElement {
                     className="btn btn-primary"
                     onClick={() => {
                       completeOnboarding();
-                      setTab("channels");
+                      setTab("agent");
+                      setAgentSubView("inbox");
                     }}
                   >
-                    进入工作台
+                    进入分身工作台
                   </button>
                 </div>
               </>
@@ -2382,10 +2632,10 @@ export function App(): ReactElement {
               <span className="snap-live-dot" aria-hidden="true" />
               <span>
                 {daemonStatus?.running
-                  ? `常驻守护中 · 待关注 ${proactiveItems.length}`
+                  ? `微信分身守护中 · 待关注 ${proactiveItems.length}`
                   : snap?.target_detected
-                    ? "已贴靠 · 全渠道主动副驾驶"
-                    : `主动副驾驶待命 · 待关注 ${proactiveItems.length}`}
+                    ? "已贴靠微信 · 个人智能体待命"
+                    : `微信个人分身待命 · 待关注 ${proactiveItems.length}`}
               </span>
             </span>
             <button
@@ -2405,10 +2655,14 @@ export function App(): ReactElement {
             <button
               type="button"
               className="btn btn-compact cmd-search-btn"
-              title="跨群与频道快速检索（⌘K）"
+              title="跨群与记忆快速检索（⌘K）"
               onClick={() => {
-                setTab("search");
+                setTab("memory");
+                setMemorySubView("search");
                 setContextExpanded(false);
+                if (!searchResult) {
+                  void handleRunHybridSearch();
+                }
                 window.setTimeout(() => {
                   searchInputRef.current?.focus();
                 }, 0);
@@ -2428,7 +2682,7 @@ export function App(): ReactElement {
               <IconBell size={16} />
               <span>{busyAction === "patrol" ? "巡检中" : "立即巡检"}</span>
             </button>
-            {tab !== "channels" && (
+            {tab === "channels" && channelSubView === "clusters" && (
               <button
                 type="button"
                 className="btn btn-compact"
@@ -2460,7 +2714,7 @@ export function App(): ReactElement {
           </div>
         </div>
 
-        {tab !== "channels" && (
+        {tab === "channels" && channelSubView !== "stream" && (
           <div className="session-bar">
             <label htmlFor="session-select" className="visually-hidden">
               选择关注会话
@@ -2545,19 +2799,21 @@ export function App(): ReactElement {
           </div>
         )}
 
-        <nav className="segmented-nav" role="tablist" aria-label="侧边栏功能视图">
+        <nav className="segmented-nav" role="tablist" aria-label="个人分身三层主视图">
           <button
             type="button"
             role="tab"
             className="tab-btn"
-            aria-selected={tab === "today"}
+            aria-selected={tab === "agent"}
+            data-testid="tab-agent"
             onClick={() => {
-              setTab("today");
+              setTab("agent");
               setContextExpanded(false);
             }}
           >
-            <span>今日</span>
-            <span className="count-pill">{todayEvents.length}</span>
+            <span>分身</span>
+            <span className="count-pill">{agentBadgeCount}</span>
+            <span className="tab-kbd" aria-hidden="true">⌘1</span>
           </button>
           <button
             type="button"
@@ -2572,108 +2828,22 @@ export function App(): ReactElement {
           >
             <span>#频道</span>
             <span className="count-pill">{channelsBadgeCount}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘1</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === "agent"}
-            data-testid="tab-agent"
-            onClick={() => {
-              setTab("agent");
-              setContextExpanded(false);
-            }}
-          >
-            <span>智能体</span>
-            <span className="count-pill">
-              {agentChats.filter((c) => c.status === "running").length || agentChats.length}
-            </span>
             <span className="tab-kbd" aria-hidden="true">⌘2</span>
           </button>
           <button
             type="button"
             role="tab"
             className="tab-btn"
-            aria-selected={tab === "pulse"}
+            aria-selected={tab === "memory"}
+            data-testid="tab-memory"
             onClick={() => {
-              setTab("pulse");
+              setTab("memory");
               setContextExpanded(false);
             }}
           >
-            <span>主动简报</span>
-            <span className="count-pill">{proactiveItems.length}</span>
+            <span>记忆与资料</span>
+            <span className="count-pill">{memoryProfiles.length}</span>
             <span className="tab-kbd" aria-hidden="true">⌘3</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === "materials"}
-            onClick={() => {
-              setTab("materials");
-              setContextExpanded(false);
-            }}
-          >
-            <span>随手资料</span>
-            <span className="count-pill">{materials.length}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘4</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === "clusters"}
-            onClick={() => setTab("clusters")}
-          >
-            <span>话题聚类</span>
-            <span className="count-pill">{clusters.length}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘5</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === "deep"}
-            onClick={() => {
-              setTab("deep");
-              setContextExpanded(false);
-            }}
-          >
-            <span>粘贴深析</span>
-            <span className="count-pill">{entries.length}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘6</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === "todos"}
-            onClick={() => {
-              setTab("todos");
-              setContextExpanded(false);
-            }}
-          >
-            <span>行动待办</span>
-            <span className="count-pill">{todos.filter((t) => !t.completed).length}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘7</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={tab === "search"}
-            onClick={() => {
-              setTab("search");
-              setContextExpanded(false);
-              if (!searchResult) {
-                void handleRunHybridSearch();
-              }
-            }}
-          >
-            <span>混合检索</span>
-            <span className="count-pill">{totalIndexed}</span>
-            <span className="tab-kbd" aria-hidden="true">⌘8</span>
           </button>
         </nav>
       </header>
@@ -2769,13 +2939,7 @@ export function App(): ReactElement {
             </button>
           </div>
         </section>
-      ) : !activeSessionId &&
-        tab !== "channels" &&
-        tab !== "search" &&
-        tab !== "deep" &&
-        tab !== "agent" &&
-        tab !== "pulse" &&
-        tab !== "materials" ? (
+      ) : !activeSessionId && tab === "channels" && channelSubView !== "stream" ? (
         <section className="surface-card" data-testid="state-empty">
           <h2 className="card-title">尚未选择监听中的工作群</h2>
           <p className="body-copy">
@@ -2807,8 +2971,96 @@ export function App(): ReactElement {
       ) : (
         <main className={showContextDrawer ? "workspace-split" : "workspace-single"}>
           <div className="primary-column">
-            {tab === "today" && (
-              <section className="surface-card" data-testid="today-workspace">
+            {tab === "agent" && (
+              <div className="subview-bar">
+                <div className="pill-filter-bar" role="group" aria-label="分身主控台子视图">
+                  <button
+                    type="button"
+                    className="pill-filter-btn"
+                    data-testid="subtab-agent-inbox"
+                    aria-pressed={agentSubView === "inbox"}
+                    onClick={() => setAgentSubView("inbox")}
+                  >
+                    待拍板与动态（{agentTasks.length} 任务 · {todayEvents.length} 今日）
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-filter-btn"
+                    data-testid="subtab-agent-chat"
+                    aria-pressed={agentSubView === "chat"}
+                    onClick={() => setAgentSubView("chat")}
+                  >
+                    直接对话（{agentChats.length}）
+                  </button>
+                </div>
+                <span className="muted-copy">
+                  本机已挂载 {agentSkills.length} 项技能 · 严守不写微信红线，2 秒剪贴板回传
+                </span>
+              </div>
+            )}
+
+            {tab === "agent" && agentSubView === "inbox" && (
+              <>
+                <section className="surface-card" data-testid="agent-quick-command">
+                  <div className="card-header">
+                    <h2 className="card-title">吩咐你的微信分身</h2>
+                    <span className="muted-copy">
+                      自动带上相关人物与事项长期记忆、微信原话附件及匹配本机技能
+                    </span>
+                  </div>
+                  <form className="search-bar" onSubmit={(e) => void handleQuickCommandSubmit(e)}>
+                    <div className="search-input-wrap">
+                      <label htmlFor="quick-agent-cmd" className="visually-hidden">
+                        向分身交代任务
+                      </label>
+                      <input
+                        id="quick-agent-cmd"
+                        type="text"
+                        className="text-input"
+                        placeholder="例如：帮我核对微信里刚发来的合同条款 / 整理今天待回复的客户报价并拟好人话回复"
+                        value={quickCommand}
+                        onChange={(e) => setQuickCommand(e.target.value)}
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={busyAction === "quick-command" || !quickCommand.trim()}
+                    >
+                      <IconSendExternal size={16} />
+                      <span>{busyAction === "quick-command" ? "派发中" : "交给分身"}</span>
+                    </button>
+                  </form>
+                  {agentSkills.length > 0 && (
+                    <details className="entry-details">
+                      <summary className="entry-summary">
+                        <div className="skill-chip-strip">
+                          <span className="field-label">本机技能生态</span>
+                          {Object.entries(skillCategoryCounts).map(([cat, count]) => (
+                            <span key={cat} className="tag-badge tag-accent">
+                              {cat} · {count}
+                            </span>
+                          ))}
+                        </div>
+                      </summary>
+                      <div className="entry-body">
+                        <div className="skill-chip-strip">
+                          {agentSkills.slice(0, 24).map((skill) => (
+                            <span
+                              key={skill.skill_id}
+                              className="tag-badge"
+                              title={skill.description}
+                            >
+                              {skill.name}（{skill.category}）
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    </details>
+                  )}
+                </section>
+
+                <section className="surface-card" data-testid="today-workspace">
                 <div className="card-header">
                   <h2 className="card-title">今日需要关注</h2>
                   <span className="muted-copy">
@@ -2860,6 +3112,7 @@ export function App(): ReactElement {
                             onClick={() => {
                               setActiveSessionId(event.session_id);
                               setTab("channels");
+                              setChannelSubView("stream");
                             }}
                           >
                             查看来源
@@ -2876,9 +3129,10 @@ export function App(): ReactElement {
                     ))}
                   </div>
                 )}
-              </section>
+                </section>
+              </>
             )}
-            {tab === "agent" && (
+            {tab === "agent" && agentSubView === "chat" && (
               <section className="agent-workspace-grid" data-testid="agent-workspace">
                 <aside className="agent-chat-rail surface-card" aria-label="本机智能体会话">
                   <div className="card-header">
@@ -3031,16 +3285,40 @@ export function App(): ReactElement {
                       </div>
 
                       {agentContext.length > 0 && (
-                        <div className="agent-context-strip" aria-label="本轮随对话携带的微信上下文">
+                        <div className="agent-context-strip" aria-label="本轮随对话携带的微信上下文与长期记忆">
                           {agentContext.map((ref, idx) => (
                             <span
                               key={`ctx-${idx}-${ref.label}`}
-                              className={`tag-badge ${ref.path ? "tag-accent" : "tag-warning"}`}
+                              className={`tag-badge ${
+                                ref.kind === "memory" || ref.path ? "tag-accent" : "tag-warning"
+                              }`}
                               title={ref.detail}
                             >
-                              {ref.kind === "attachment" ? "文件" : "会话"}：{ref.label}
+                              {ref.kind === "memory"
+                                ? "长期记忆"
+                                : ref.kind === "workspace"
+                                  ? "工作区"
+                                  : ref.kind === "attachment"
+                                    ? "文件"
+                                    : "会话"}
+                              ：{ref.label}
                             </span>
                           ))}
+                          {activeSessionId && (
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              disabled={busyAction === "voice-session"}
+                              onClick={() =>
+                                void handleTranscribeSessionVoices(
+                                  agentChats.find((c) => c.chat_id === activeChatId)?.session_id ||
+                                    activeSessionId,
+                                )
+                              }
+                            >
+                              {busyAction === "voice-session" ? "转写中" : "离线转写本会话语音"}
+                            </button>
+                          )}
                         </div>
                       )}
 
@@ -3117,6 +3395,47 @@ export function App(): ReactElement {
                                     : "（无内容）"}
                                 </p>
                               )}
+                              {turn.role === "agent" &&
+                                turn.status === "done" &&
+                                extractSuggestedReply(turn.content) && (
+                                  <div className="handoff-bar" data-testid="turn-handoff-bar">
+                                    <span className="field-label">2 秒回传微信（零自动代发）</span>
+                                    <p className="handoff-reply-preview">
+                                      {extractSuggestedReply(turn.content)}
+                                    </p>
+                                    <div className="handoff-actions">
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary btn-compact"
+                                        onClick={() =>
+                                          void handleStageAgentHandoff(
+                                            "copy_reply",
+                                            extractSuggestedReply(turn.content) ?? "",
+                                            undefined,
+                                            true,
+                                          )
+                                        }
+                                      >
+                                        <IconCopy size={16} />
+                                        <span>复制回复并切回微信</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-compact"
+                                        onClick={() =>
+                                          void handleStageAgentHandoff(
+                                            "copy_reply",
+                                            extractSuggestedReply(turn.content) ?? "",
+                                            undefined,
+                                            false,
+                                          )
+                                        }
+                                      >
+                                        仅复制建议回复
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               {turn.status === "needs_permission" && (
                                 <div className="agent-permission-bar">
                                   <span className="muted-copy">
@@ -3203,6 +3522,48 @@ export function App(): ReactElement {
               </section>
             )}
             {tab === "channels" && (
+              <div className="subview-bar">
+                <div className="pill-filter-bar" role="group" aria-label="频道与脉络子视图">
+                  <button
+                    type="button"
+                    className="pill-filter-btn"
+                    data-testid="subtab-channels-stream"
+                    aria-pressed={channelSubView === "stream"}
+                    onClick={() => {
+                      setChannelSubView("stream");
+                      setContextExpanded(false);
+                    }}
+                  >
+                    对话脉络（{channels.length}）
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-filter-btn"
+                    data-testid="subtab-channels-todos"
+                    aria-pressed={channelSubView === "todos"}
+                    onClick={() => {
+                      setChannelSubView("todos");
+                      setContextExpanded(false);
+                    }}
+                  >
+                    行动待办（{todos.filter((t) => !t.completed).length}）
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-filter-btn"
+                    data-testid="subtab-channels-clusters"
+                    aria-pressed={channelSubView === "clusters"}
+                    onClick={() => setChannelSubView("clusters")}
+                  >
+                    话题折叠（{clusters.length}）
+                  </button>
+                </div>
+                <span className="muted-copy">
+                  支持合并转发深层展开与微信语音本机离线转写
+                </span>
+              </div>
+            )}
+            {tab === "channels" && channelSubView === "stream" && (
               <section className="channel-workspace-grid" data-testid="channels-workspace">
                 <div className="channel-mobile-bar surface-card">
                   <div className="card-header">
@@ -3300,7 +3661,10 @@ export function App(): ReactElement {
                           value={activeSessionId}
                           onChange={(e) => {
                             void handleSelectSession(e.target.value);
-                            if (e.target.value) setTab("clusters");
+                            if (e.target.value) {
+                              setTab("channels");
+                              setChannelSubView("clusters");
+                            }
                           }}
                         >
                           <option value="">切换到单会话聚类视图...</option>
@@ -3553,7 +3917,10 @@ export function App(): ReactElement {
                           <button
                             type="button"
                             className="btn btn-compact"
-                            onClick={() => setTab("clusters")}
+                            onClick={() => {
+                              setTab("channels");
+                              setChannelSubView("clusters");
+                            }}
                           >
                             查看该会话单聊聚类
                           </button>
@@ -3636,7 +4003,8 @@ export function App(): ReactElement {
                             className="btn btn-compact"
                             onClick={() => {
                               setSearchChannelId(activeChannel.channel_id);
-                              setTab("search");
+                              setTab("memory");
+                              setMemorySubView("search");
                               if (searchQuery.trim()) {
                                 void handleRunHybridSearch(undefined, activeChannel.channel_id);
                               }
@@ -3930,8 +4298,22 @@ export function App(): ReactElement {
                                     <span className="mono muted-copy">
                                       {formatClock(msg.timestamp)}
                                     </span>
-                                    <p className="body-copy">{msg.display_text}</p>
+                                    <p className="body-copy msg-prewrap">{msg.display_text}</p>
                                   </div>
+                                  {msg.degradation === "voice_untranscribed" && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-compact"
+                                      disabled={busyAction === `voice-${msg.message_id}`}
+                                      onClick={() =>
+                                        void handleTranscribeVoiceMessage(msg.message_id)
+                                      }
+                                    >
+                                      {busyAction === `voice-${msg.message_id}`
+                                        ? "转写中"
+                                        : "本机离线转写"}
+                                    </button>
+                                  )}
                                   {idx >= 1 && !isFamilySpan && (
                                     <button
                                       type="button"
@@ -4038,7 +4420,7 @@ export function App(): ReactElement {
               </section>
             )}
 
-            {tab === "pulse" && (
+            {tab === "agent" && agentSubView === "inbox" && (
               <>
                 <section className="surface-card" data-testid="proactive-brief-panel">
                   <div className="card-header">
@@ -4190,6 +4572,92 @@ export function App(): ReactElement {
                           {task.result && (
                             <p className="body-copy agent-task-result">{task.result}</p>
                           )}
+                          {(task.status === "needs_confirmation" || task.status === "done") &&
+                            task.result.trim().length > 0 && (
+                              <div className="handoff-bar" data-testid="task-handoff-bar">
+                                <span className="field-label">
+                                  2 秒回传微信（严守零自动代发红线）
+                                </span>
+                                {extractSuggestedReply(task.result) && (
+                                  <p className="handoff-reply-preview">
+                                    {extractSuggestedReply(task.result)}
+                                  </p>
+                                )}
+                                <div className="handoff-actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary btn-compact"
+                                    onClick={() =>
+                                      void handleStageAgentHandoff(
+                                        "copy_reply",
+                                        extractSuggestedReply(task.result) ?? task.result.trim(),
+                                        undefined,
+                                        true,
+                                      )
+                                    }
+                                  >
+                                    <IconCopy size={16} />
+                                    <span>复制回复并切回微信</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-compact"
+                                    onClick={() => void handleCopyTaskReply(task)}
+                                  >
+                                    仅复制回复
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-compact"
+                                    onClick={() => void handleLoadTaskDeliverables(task.task_id)}
+                                  >
+                                    <IconFolder size={16} />
+                                    <span>检测产出文件</span>
+                                  </button>
+                                </div>
+                                {(taskDeliverables[task.task_id]?.artifact_paths?.length ?? 0) >
+                                  0 && (
+                                  <div className="handoff-actions">
+                                    {taskDeliverables[task.task_id].artifact_paths.map((fp) => {
+                                      const base = fp.split("/").pop() ?? fp;
+                                      return (
+                                        <span key={fp} className="handoff-actions">
+                                          <button
+                                            type="button"
+                                            className="btn btn-primary btn-compact"
+                                            title={fp}
+                                            onClick={() =>
+                                              void handleStageAgentHandoff(
+                                                "clipboard_file",
+                                                undefined,
+                                                fp,
+                                                true,
+                                              )
+                                            }
+                                          >
+                                            装填文件：{base}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="btn btn-compact"
+                                            onClick={() =>
+                                              void handleStageAgentHandoff(
+                                                "reveal_finder",
+                                                undefined,
+                                                fp,
+                                                false,
+                                              )
+                                            }
+                                          >
+                                            访达定位
+                                          </button>
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           <div className="topbar-row">
                             {task.status === "proposed" && (
                               <>
@@ -4516,7 +4984,353 @@ export function App(): ReactElement {
               </>
             )}
 
-            {tab === "materials" && (
+            {tab === "memory" && (
+              <div className="subview-bar">
+                <div className="pill-filter-bar" role="group" aria-label="记忆与资料子视图">
+                  <button
+                    type="button"
+                    className="pill-filter-btn"
+                    data-testid="subtab-memory-profiles"
+                    aria-pressed={memorySubView === "profiles"}
+                    onClick={() => setMemorySubView("profiles")}
+                  >
+                    人物与事项记忆（{memoryProfiles.length}）
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-filter-btn"
+                    data-testid="subtab-memory-materials"
+                    aria-pressed={memorySubView === "materials"}
+                    onClick={() => setMemorySubView("materials")}
+                  >
+                    随手资料（{materials.length}）
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-filter-btn"
+                    data-testid="subtab-memory-deep"
+                    aria-pressed={memorySubView === "deep"}
+                    onClick={() => setMemorySubView("deep")}
+                  >
+                    粘贴深析（{entries.length}）
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-filter-btn"
+                    data-testid="subtab-memory-search"
+                    aria-pressed={memorySubView === "search"}
+                    onClick={() => {
+                      setMemorySubView("search");
+                      if (!searchResult) {
+                        void handleRunHybridSearch();
+                      }
+                    }}
+                  >
+                    全局检索（{totalIndexed}）
+                  </button>
+                </div>
+                <span className="muted-copy">
+                  跨会话沉淀长期记忆，家人至亲档案自动锁定仅驻留本机
+                </span>
+              </div>
+            )}
+
+            {tab === "memory" && memorySubView === "profiles" && (
+              <>
+                <section className="surface-card" data-testid="memory-profiles-panel">
+                  <div className="card-header">
+                    <h2 className="card-title">人物与事项长期记忆档案</h2>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-compact"
+                      disabled={busyAction === "memory-synth"}
+                      onClick={() => void handleSynthesizeMemories()}
+                    >
+                      <IconRefresh size={16} />
+                      <span>
+                        {busyAction === "memory-synth" ? "合成中" : "从微信脉络刷新记忆"}
+                      </span>
+                    </button>
+                  </div>
+                  <p className="muted-copy">
+                    为重要联系人与活跃事项持续记录身份、历史承诺、偏好禁忌与关联目录；分身每次出手都会自动携带这些长期记忆。
+                  </p>
+                  <div className="pill-filter-bar" role="group" aria-label="按记忆类型筛选">
+                    {(
+                      [
+                        ["all", "全部"],
+                        ["person", "人物画像"],
+                        ["matter", "事项档案"],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className="pill-filter-btn"
+                        aria-pressed={memoryKindFilter === key}
+                        onClick={() => setMemoryKindFilter(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="search-bar">
+                    <div className="search-input-wrap">
+                      <label htmlFor="memory-search-input" className="visually-hidden">
+                        检索长期记忆
+                      </label>
+                      <input
+                        id="memory-search-input"
+                        type="text"
+                        className="text-input"
+                        placeholder="搜索人名、客户、承诺、金额或人工备注..."
+                        value={memoryQuery}
+                        onChange={(e) => setMemoryQuery(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <details className="entry-details">
+                    <summary className="entry-summary">
+                      <span className="field-label">手动新建人物或事项记忆档案</span>
+                    </summary>
+                    <form
+                      className="form-stack entry-body"
+                      onSubmit={(e) => void handleCreateMemoryProfile(e)}
+                    >
+                      <div className="inline-form-grid">
+                        <div className="field-group">
+                          <label htmlFor="new-mem-kind" className="field-label">
+                            档案类型
+                          </label>
+                          <div className="select-wrap">
+                            <select
+                              id="new-mem-kind"
+                              className="select-control"
+                              value={newMemKind}
+                              onChange={(e) =>
+                                setNewMemKind(e.target.value as MemoryEntityKind)
+                              }
+                            >
+                              <option value="person">人物画像</option>
+                              <option value="matter">事项档案</option>
+                            </select>
+                            <IconChevronDown size={16} className="select-chevron" />
+                          </div>
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="new-mem-title" className="field-label">
+                            名称
+                          </label>
+                          <input
+                            id="new-mem-title"
+                            type="text"
+                            required
+                            className="text-input"
+                            placeholder="例如：老陈 / 9-11月财税申报"
+                            value={newMemTitle}
+                            onChange={(e) => setNewMemTitle(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <div className="inline-form-grid">
+                        <div className="field-group">
+                          <label htmlFor="new-mem-sub" className="field-label">
+                            身份或主题标签
+                          </label>
+                          <input
+                            id="new-mem-sub"
+                            type="text"
+                            className="text-input"
+                            placeholder="例如：法务合作方 / 个人事务"
+                            value={newMemSubtitle}
+                            onChange={(e) => setNewMemSubtitle(e.target.value)}
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="new-mem-notes" className="field-label">
+                            永久备注与偏好禁忌（分身必循）
+                          </label>
+                          <input
+                            id="new-mem-notes"
+                            type="text"
+                            className="text-input"
+                            placeholder="例如：报价必须拆开广告费与服务费"
+                            value={newMemNotes}
+                            onChange={(e) => setNewMemNotes(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <div className="field-group">
+                        <label htmlFor="new-mem-summary" className="field-label">
+                          核心摘要
+                        </label>
+                        <input
+                          id="new-mem-summary"
+                          type="text"
+                          className="text-input"
+                          placeholder="一句话概括对方背景或当前事项进展"
+                          value={newMemSummary}
+                          onChange={(e) => setNewMemSummary(e.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <button
+                          type="submit"
+                          className="btn btn-primary btn-compact"
+                          disabled={busyAction === "memory-create" || !newMemTitle.trim()}
+                        >
+                          <IconPlus size={16} />
+                          <span>{busyAction === "memory-create" ? "保存中" : "存入长期记忆"}</span>
+                        </button>
+                      </div>
+                    </form>
+                  </details>
+                </section>
+
+                {filteredMemoryProfiles.length === 0 ? (
+                  <section className="surface-card">
+                    <h3 className="card-title">暂无匹配的长期记忆档案</h3>
+                    <p className="body-copy">
+                      点击上方「从微信脉络刷新记忆」，自动从白名单会话、联系人与台账中合成人物与事项档案。
+                    </p>
+                  </section>
+                ) : (
+                  <div className="memory-grid">
+                    {filteredMemoryProfiles.map((prof) => {
+                      const isFamily = prof.circle === "family_inner";
+                      const noteValue =
+                        memoryNoteDrafts[prof.memory_id] !== undefined
+                          ? memoryNoteDrafts[prof.memory_id]
+                          : prof.manual_notes;
+                      return (
+                        <article
+                          key={prof.memory_id}
+                          className={`memory-card ${prof.pinned ? "memory-card-pinned" : ""} ${
+                            isFamily ? "memory-card-family" : ""
+                          }`}
+                          data-testid="memory-profile-card"
+                        >
+                          <div className="card-header">
+                            <div className="topbar-row">
+                              <span className="tag-badge tag-accent">
+                                {prof.kind === "person" ? "人物" : "事项"}
+                              </span>
+                              <h3 className="card-title">{prof.title}</h3>
+                              {prof.subtitle && (
+                                <span className="muted-copy">{prof.subtitle}</span>
+                              )}
+                            </div>
+                            <div className="topbar-row">
+                              <span className={`tag-badge ${isFamily ? "tag-warning" : ""}`}>
+                                {isFamily
+                                  ? "家人至亲·本机隐私锁"
+                                  : CIRCLE_META[prof.circle].badge}
+                              </span>
+                              {prof.pinned && <span className="tag-badge tag-accent">已置顶</span>}
+                            </div>
+                          </div>
+
+                          {prof.summary && <p className="body-copy">{prof.summary}</p>}
+
+                          {prof.key_facts.length > 0 && (
+                            <ul className="decision-box" aria-label="核心定版事实">
+                              {prof.key_facts.slice(0, 4).map((fact, idx) => (
+                                <li key={`${prof.memory_id}-f-${idx}`} className="decision-item">
+                                  <span className="status-dot" aria-hidden="true" />
+                                  <span>{fact}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+
+                          {prof.commitments.length > 0 && (
+                            <div className="anchor-chip-list">
+                              <span className="field-label">承诺与节点：</span>
+                              {prof.commitments.slice(0, 4).map((cm, idx) => (
+                                <span key={`${prof.memory_id}-c-${idx}`} className="tag-badge">
+                                  {cm}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {(prof.workspace_path || prof.recent_files.length > 0) && (
+                            <div className="anchor-chip-list">
+                              {prof.workspace_path && (
+                                <span className="mono tag-badge tag-accent" title={prof.workspace_path}>
+                                  工作区：{prof.workspace_path.split("/").pop()}
+                                </span>
+                              )}
+                              {prof.recent_files.slice(0, 4).map((rf) => (
+                                <span key={`${prof.memory_id}-rf-${rf}`} className="tag-badge">
+                                  文件：{rf}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="memory-notes-row">
+                            <label
+                              htmlFor={`mem-note-${prof.memory_id}`}
+                              className="visually-hidden"
+                            >
+                              编辑人工永久备注
+                            </label>
+                            <input
+                              id={`mem-note-${prof.memory_id}`}
+                              type="text"
+                              className="text-input memory-notes-input"
+                              placeholder="添加永久备注、忌讳或偏好（自动刷新永不覆盖）"
+                              value={noteValue}
+                              onChange={(e) =>
+                                setMemoryNoteDrafts((prev) => ({
+                                  ...prev,
+                                  [prof.memory_id]: e.target.value,
+                                }))
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              disabled={busyAction === `memory-save-${prof.memory_id}`}
+                              onClick={() => void handleSaveMemoryNote(prof)}
+                            >
+                              保存备注
+                            </button>
+                          </div>
+
+                          <div className="card-footer">
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-compact"
+                              onClick={() => void handleStartAgentWithMemory(prof)}
+                            >
+                              带着此记忆吩咐分身
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              onClick={() => void handleSaveMemoryNote(prof, !prof.pinned)}
+                            >
+                              {prof.pinned ? "取消置顶" : "置顶"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-compact danger-text"
+                              onClick={() => void handleDeleteMemoryProfile(prof.memory_id)}
+                            >
+                              删除
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+
+            {tab === "memory" && memorySubView === "materials" && (
               <>
                 <section className="surface-card" data-testid="materials-vault-panel">
                   <div className="card-header">
@@ -4750,7 +5564,7 @@ export function App(): ReactElement {
               </>
             )}
 
-            {tab === "clusters" && (
+            {tab === "channels" && channelSubView === "clusters" && (
               <>
                 <div className="card-header">
                   <h2 className="card-title">过去 24 小时话题聚类卡片流</h2>
@@ -4826,7 +5640,8 @@ export function App(): ReactElement {
                             type="button"
                             className="btn btn-compact"
                             onClick={() => {
-                              setTab("todos");
+                              setTab("channels");
+                              setChannelSubView("todos");
                               setContextExpanded(false);
                             }}
                           >
@@ -4840,7 +5655,7 @@ export function App(): ReactElement {
               </>
             )}
 
-            {tab === "deep" && (
+            {tab === "memory" && memorySubView === "deep" && (
               <>
                 <form
                   ref={pasteFormRef}
@@ -5218,6 +6033,16 @@ export function App(): ReactElement {
                             </button>
                             <button
                               type="button"
+                              className="btn btn-compact"
+                              disabled={busyAction === `promote-mem-${entry.id}`}
+                              onClick={() => void handlePromoteEntryToMemory(entry.id)}
+                            >
+                              {busyAction === `promote-mem-${entry.id}`
+                                ? "沉淀中"
+                                : "沉淀至长期记忆"}
+                            </button>
+                            <button
+                              type="button"
                               className="btn btn-compact danger-text"
                               onClick={() => void handleDeleteEntry(entry.id)}
                             >
@@ -5232,7 +6057,7 @@ export function App(): ReactElement {
               </>
             )}
 
-            {tab === "todos" && (
+            {tab === "channels" && channelSubView === "todos" && (
               <>
                 <div className="card-header">
                   <h2 className="card-title">提取的行动项与客情承诺</h2>
@@ -5356,7 +6181,7 @@ export function App(): ReactElement {
               </>
             )}
 
-            {tab === "search" && (
+            {tab === "memory" && memorySubView === "search" && (
               <section className="surface-card">
                 <div className="card-header">
                   <h2 className="card-title">跨群自然语言与关键词混合检索</h2>

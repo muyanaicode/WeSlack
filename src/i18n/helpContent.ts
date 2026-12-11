@@ -15,12 +15,12 @@ export interface HelpBundle {
 export const HELP_BUNDLES: Record<"zh" | "en", HelpBundle> = {
   zh: {
     heading: "自助使用与故障恢复手册",
-    intro: "本侧边栏严格遵守只读零打扰与群聊白名单隔离原则，未勾选白名单的会话绝不读取正文。",
+    intro: "WeSlack 是长在微信旁边的本地优先个人智能体分身，严格遵守不写微信、不劫持进程与白名单隔离原则，未授权会话绝不读取正文。",
     quickSteps: [
-      "点击顶栏「导入本地会话」可同步最近群聊列表，在设置中勾选白名单后即可按需读取消息。",
-      "在「粘贴深析」标签页直接粘贴微信报价群、语音转文字或手机备忘录，一键提取定版事实、拍板依据、阻塞根因与冲突风险，并保存至本机检索。",
-      "在「设置」中按需切换本机离线处理、自有 API Key 或 WeSlack Cloud 托管网关，顶栏会实时标明数据是否离开本机以及具体发往的主机名。",
-      "切换到「行动待办」可勾选、编辑或删除自动检出的报价与时间节点事项，并一键推送到飞书多维表格或 Notion。"
+      "在「分身（⌘1）」查看待你拍板的自主执行成果、今日关键动态与直接对话；智能体干完活后可一键复制建议回复或装填产出文件到剪贴板，切回微信直接粘贴发送。",
+      "在「#频道（⌘2）」按客户与事项自动拆清跨群对话脉络，支持合并转发深层展开、微信语音本机离线转写、行动待办推送飞书或 Notion 与 24 小时话题折叠。",
+      "在「记忆与资料（⌘3）」维护人物与事项长期记忆档案（家人至亲默认启用本机隐私锁）、随手资料弹药库、粘贴深析台账，或在任意页面按 ⌘K 发起全局混合检索。",
+      "在「设置」中按需切换本机离线处理、自有 API Key 或 WeSlack Cloud 托管网关，顶栏会实时标明数据是否离开本机以及具体发往的主机名。"
     ],
     errorsHeading: "结构化错误码自愈速查",
     articles: [
@@ -53,12 +53,12 @@ export const HELP_BUNDLES: Record<"zh" | "en", HelpBundle> = {
   },
   en: {
     heading: "Self-Service Guide & Recovery",
-    intro: "WeSlack enforces strict read-only access and opt-in group whitelisting. Unauthorized chats are never indexed.",
+    intro: "WeSlack is a local-first Personal Agent built alongside WeChat. It enforces strict read-only access and opt-in whitelisting; unauthorized chats are never indexed.",
     quickSteps: [
-      "Click Import Local Chats in the top bar to list recent groups, then authorize target work groups in Settings.",
-      "Open Paste & Deep Ledger to paste any chat log, voice transcript, or memo and extract concrete facts, quote versions, decisions, blockers, risks, and copy-only reply drafts.",
-      "Switch between Local offline processing, Bring Your Own API Key, or WeSlack Cloud in Settings; the top bar always states whether text stays local or goes to a named host.",
-      "Switch to Action Items to check off, edit, or push extracted quotes and deadlines to Feishu Bitable or Notion."
+      "Open Agent (⌘1) to review completed deliverables awaiting confirmation, today's urgent events, and live local agent chats, then copy replies or stage output files to your clipboard for instant paste in WeChat.",
+      "Open #Channels (⌘2) to inspect cross-group threads with deep-unpacked merged forwards, local offline voice transcription, action items synced to Feishu or Notion, and 24-hour topic clusters.",
+      "Open Memory & Vault (⌘3) to manage persistent Person & Matter memory profiles (with local privacy lock for family), quick-send materials, paste deep ledgers, or press ⌘K anywhere for hybrid search.",
+      "Switch between Local offline processing, Bring Your Own API Key, or WeSlack Cloud in Settings; the top bar always states whether text stays local or goes to a named host."
     ],
     errorsHeading: "Self-Healing Error Reference",
     articles: [

@@ -1899,3 +1899,89 @@ dialog.modal-sheet::backdrop {
   gap: var(--space-1-5);
   flex-wrap: wrap;
 }
+
+/* ---- Personal Agent 三层主控台与长期记忆卡片（100% Token 驱动） ---- */
+.subview-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-block: var(--space-1);
+}
+
+.handoff-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-accent);
+  background-color: var(--color-accent-soft);
+  min-inline-size: 0;
+}
+
+.handoff-reply-preview {
+  margin: var(--space-0);
+  font-size: var(--font-size-xs);
+  color: var(--color-text);
+  line-height: var(--line-height-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.handoff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+}
+
+.memory-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--layout-single-max)), 1fr));
+  gap: var(--space-3);
+}
+
+.memory-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-lg);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface);
+  min-inline-size: 0;
+}
+
+.memory-card-pinned {
+  border-color: var(--color-accent);
+}
+
+.memory-card-family {
+  border-color: var(--color-warning);
+}
+
+.memory-notes-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+}
+
+.memory-notes-input {
+  flex: 1 1 var(--select-min-basis);
+  min-inline-size: 0;
+}
+
+.msg-prewrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.skill-chip-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+}
