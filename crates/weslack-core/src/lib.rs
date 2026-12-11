@@ -11,17 +11,22 @@ pub mod deep_analysis;
 pub mod degrade;
 pub mod demo_seed;
 pub mod error;
+pub mod handoff;
 pub mod mcp_bridge;
+pub mod memory;
 pub mod models;
 pub mod proactive;
 pub mod provider_config;
 pub mod rpc;
 pub mod security;
+pub mod skills_registry;
 pub mod storage;
 pub mod temporal;
 pub mod events;
 pub mod vault_adapter;
 pub mod wechat_media;
+pub mod wechat_voice;
+pub mod wechat_xml;
 pub mod window_tracker;
 pub mod workspace_binding;
 
@@ -184,7 +189,8 @@ mod tests {
                 "get_chat_history",
                 "search_messages",
                 "get_contacts",
-                "get_new_messages"
+                "get_new_messages",
+                "get_memory_profiles"
             ]
         );
 

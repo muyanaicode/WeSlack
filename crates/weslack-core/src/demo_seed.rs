@@ -302,6 +302,7 @@ pub fn seed_demo_workspace(store: &mut HybridStore) -> Result<usize> {
     }
 
     let _ = crate::channels::rebuild_virtual_channels(store)?;
+    let _ = crate::memory::synthesize_memories(store, now_ts)?;
 
     Ok(inserted)
 }

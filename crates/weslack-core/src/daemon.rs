@@ -362,6 +362,7 @@ pub fn run_daemon_tick(
         }
         if cdc_synced_messages > 0 {
             let _ = crate::channels::rebuild_virtual_channels(&mut store);
+            let _ = crate::memory::synthesize_memories(&store, now_ts);
         }
     }
 

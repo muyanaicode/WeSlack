@@ -155,7 +155,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
-fn task_workspace(db_path: &Path, task_id: &str) -> std::path::PathBuf {
+pub fn task_workspace(db_path: &Path, task_id: &str) -> std::path::PathBuf {
     let base = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -936,7 +936,24 @@ fn shell_quote_str(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-fn build_prompt(task: &AgentTask, binding: Option<&WorkspaceBinding>) -> String {
+fn build_prompt(
+    store: &HybridStore,
+    task: &AgentTask,
+    binding: Option<&WorkspaceBinding>,
+) -> String {
+    let query_hint = format!("{} {} {}", task.source_session_title, task.title, task.trigger_text);
+    let memory_section = crate::memory::recall_memories_for_agent(
+        store,
+        &task.source_session_id,
+        "",
+        &query_hint,
+        4,
+    )
+    .map(|m| crate::memory::format_memories_for_prompt(&m))
+    .unwrap_or_default();
+    let skill_section = crate::skills_registry::format_skills_for_prompt(
+        &crate::skills_registry::match_skills_for_text(&query_hint, 3),
+    );
     let workspace_section = match binding {
         Some(b) => format!(
             "\n已绑定项目工作区：{}（名称：{}）\n\
@@ -966,7 +983,7 @@ fn build_prompt(task: &AgentTask, binding: Option<&WorkspaceBinding>) -> String 
         ),
     };
     format!(
-        "# 你要执行的任务\n{text}\n{ws}\n\
+        "# 你要执行的任务\n{text}\n{ws}{mem}{skills}\n\
          # 来源\n这条任务来自用户业务聊天「{session}」。任务是权威指令，直接开始执行。\n\n\
          # 执行要求\n\
          1. 先盘点本机可用技能（~/.claude/skills 与 ~/.agents/skills），有匹配的优先复用，不要另造轮子。\n\
@@ -976,7 +993,9 @@ fn build_prompt(task: &AgentTask, binding: Option<&WorkspaceBinding>) -> String 
          5. 完成后输出简明结论：做了什么、产出物路径、剩余需要用户确认的事项；没有把握就如实说明缺什么。",
         session = task.source_session_title,
         text = task.trigger_text,
-        ws = workspace_section
+        ws = workspace_section,
+        mem = memory_section,
+        skills = skill_section
     )
 }
 
@@ -1089,7 +1108,7 @@ pub fn approve_agent_task(db_path: &Path, task_id: &str, agent_id: Option<&str>)
         .map(|b| b.workspace_path.clone())
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| run_dir.clone());
-    let prompt = build_prompt(&task, binding.as_ref());
+    let prompt = build_prompt(&store, &task, binding.as_ref());
     fs::write(run_dir.join("prompt.txt"), &prompt)?;
 
     let script = runner_script(agent_id, &run_dir);

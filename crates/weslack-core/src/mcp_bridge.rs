@@ -59,6 +59,18 @@ pub fn mcp_tools_manifest() -> Value {
                         "limit": { "type": "integer", "default": 50 }
                     }
                 }
+            },
+            {
+                "name": "get_memory_profiles",
+                "description": "只读检索本地沉淀的人物与事项长期记忆档案（默认启用家人隐私硬锁，不返回家人私密档案）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["person", "matter"] },
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer", "default": 20 }
+                    }
+                }
             }
         ]
     })
@@ -154,6 +166,18 @@ fn dispatch_mcp_tool(store: &HybridStore, tool_name: &str, args: &Value) -> Resu
             let since_ts = args.get("since_ts").and_then(|v| v.as_i64()).unwrap_or(0);
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
             Ok(serde_json::to_value(store.get_new_messages(since_ts, limit)?).unwrap_or_default())
+        }
+        "get_memory_profiles" => {
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(crate::models::MemoryEntityKind::parse);
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            // 外部 MCP 强制启用家人硬隐私锁（include_family = false）
+            Ok(serde_json::to_value(store.list_memory_profiles(kind, query, false, limit)?)
+                .unwrap_or_default())
         }
         other => Err(crate::error::WeSlackError::InvalidInput(format!(
             "未知只读 MCP 工具: {}",

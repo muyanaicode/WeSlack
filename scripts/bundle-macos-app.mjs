@@ -140,6 +140,8 @@ const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>WeSlack 仅在本机离线转写您显式授权会话中的微信语音消息，音频绝不上传服务器。</string>
 </dict>
 </plist>
 `;

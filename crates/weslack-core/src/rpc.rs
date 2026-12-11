@@ -131,6 +131,10 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 None => Vec::new(),
             };
             let last_channel_op = store.latest_channel_bind_op().ok().flatten();
+            let memory_profiles = store
+                .list_memory_profiles(None, "", true, 80)
+                .unwrap_or_default();
+            let agent_skills = crate::skills_registry::discover_local_skills();
             Ok(json!({
                 "sessions": sessions,
                 "contacts": contacts,
@@ -153,6 +157,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "proactive_rev": proactive_rev,
                 "agent_tasks": store.list_agent_tasks(30).unwrap_or_default(),
                 "agent_chats": store.list_agent_chats(40).unwrap_or_default(),
+                "memory_profiles": memory_profiles,
+                "agent_skills": agent_skills,
                 "snap": snap,
                 "vault_status": vault_status,
                 "total_indexed": store.total_whitelisted_messages()?
@@ -1810,6 +1816,224 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "count": items.len(),
                 "items": items
             }))
+        }
+        "transcribe_voice_message" => {
+            let message_id = req_str(params, "message_id")?;
+            let (record, message) =
+                crate::wechat_voice::transcribe_voice_message(&store, &message_id)?;
+            Ok(json!({
+                "record": record,
+                "message": message
+            }))
+        }
+        "transcribe_session_voices" => {
+            let sid = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+            let records = crate::wechat_voice::transcribe_session_voices(&store, sid, limit)?;
+            Ok(json!({
+                "transcribed": records.len(),
+                "records": records
+            }))
+        }
+        "list_memories" => {
+            let kind = params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty() && *s != "all")
+                .map(crate::models::MemoryEntityKind::parse);
+            let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let include_family = params
+                .get("include_family")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
+            let memories = store.list_memory_profiles(kind, query, include_family, limit)?;
+            Ok(json!({ "memories": memories }))
+        }
+        "synthesize_memories" => {
+            let now_ts = chrono::Utc::now().timestamp();
+            let written = crate::memory::synthesize_memories(&store, now_ts)?;
+            let memories = store.list_memory_profiles(None, "", true, 80)?;
+            Ok(json!({
+                "synthesized": written,
+                "memories": memories
+            }))
+        }
+        "upsert_memory" => {
+            let title = req_str(params, "title")?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let kind = params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(crate::models::MemoryEntityKind::parse)
+                .unwrap_or(crate::models::MemoryEntityKind::Person);
+            let memory_id = params
+                .get("memory_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("mem-{}-{}", kind.as_str(), now_ts));
+            let existing = store.get_memory_profile(&memory_id)?;
+            let circle = params
+                .get("circle")
+                .and_then(|v| v.as_str())
+                .map(CircleTier::from_str_lossy)
+                .or_else(|| existing.as_ref().map(|e| e.circle))
+                .unwrap_or(CircleTier::CustomerDelivery);
+            let parse_str_list = |key: &str, fallback: Vec<String>| -> Vec<String> {
+                if let Some(arr) = params.get(key).and_then(|v| v.as_array()) {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                        .collect()
+                } else if let Some(s) = params.get(key).and_then(|v| v.as_str()) {
+                    s.lines()
+                        .flat_map(|l| l.split('；'))
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                } else {
+                    fallback
+                }
+            };
+            let prev = existing.unwrap_or(crate::models::MemoryProfile {
+                memory_id: memory_id.clone(),
+                kind,
+                title: title.clone(),
+                subtitle: String::new(),
+                circle,
+                summary: String::new(),
+                key_facts: Vec::new(),
+                commitments: Vec::new(),
+                preferences: Vec::new(),
+                linked_session_ids: Vec::new(),
+                linked_channel_id: None,
+                workspace_path: None,
+                recent_files: Vec::new(),
+                pinned: false,
+                manual_notes: String::new(),
+                source_count: 1,
+                updated_ts: now_ts,
+            });
+            let profile = crate::models::MemoryProfile {
+                memory_id,
+                kind,
+                title,
+                subtitle: params
+                    .get("subtitle")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or(prev.subtitle),
+                circle,
+                summary: params
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or(prev.summary),
+                key_facts: parse_str_list("key_facts", prev.key_facts),
+                commitments: parse_str_list("commitments", prev.commitments),
+                preferences: parse_str_list("preferences", prev.preferences),
+                linked_session_ids: parse_str_list("linked_session_ids", prev.linked_session_ids),
+                linked_channel_id: params
+                    .get("linked_channel_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or(prev.linked_channel_id),
+                workspace_path: params
+                    .get("workspace_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or(prev.workspace_path),
+                recent_files: parse_str_list("recent_files", prev.recent_files),
+                pinned: params.get("pinned").and_then(|v| v.as_bool()).unwrap_or(prev.pinned),
+                manual_notes: params
+                    .get("manual_notes")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or(prev.manual_notes),
+                source_count: prev.source_count.max(1),
+                updated_ts: now_ts,
+            };
+            let saved = store.upsert_memory_profile(&profile, false)?;
+            let memories = store.list_memory_profiles(None, "", true, 80)?;
+            Ok(json!({
+                "memory": saved,
+                "memories": memories
+            }))
+        }
+        "delete_memory" => {
+            let memory_id = req_str(params, "memory_id")?;
+            let deleted = store.delete_memory_profile(&memory_id)?;
+            let memories = store.list_memory_profiles(None, "", true, 80)?;
+            Ok(json!({
+                "deleted": deleted,
+                "memories": memories
+            }))
+        }
+        "promote_entry_to_memory" => {
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| WeSlackError::InvalidInput("缺少深析台账 id".to_string()))?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let memory = crate::memory::promote_analysis_entry_to_memory(&store, id, now_ts)?;
+            let memories = store.list_memory_profiles(None, "", true, 80)?;
+            Ok(json!({
+                "memory": memory,
+                "memories": memories
+            }))
+        }
+        "agent_skills" => {
+            let skills = crate::skills_registry::discover_local_skills();
+            Ok(json!({ "skills": skills }))
+        }
+        "agent_extract_deliverables" => {
+            let task_id = params
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (text, run_dir, ws_dir) = if let Some(tid) = task_id {
+                let task = store
+                    .get_agent_task(tid)?
+                    .ok_or_else(|| WeSlackError::InvalidInput(format!("任务 {} 不存在", tid)))?;
+                let rd = crate::agent_tasks::task_workspace(db_path, tid);
+                let ws = crate::workspace_binding::find_binding_for_session(
+                    &task.source_session_id,
+                    &task.source_session_title,
+                )
+                .map(|b| b.workspace_path);
+                (task.result, Some(rd), ws)
+            } else {
+                let raw_text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                (raw_text.to_string(), None, None)
+            };
+            let deliverables = crate::handoff::extract_deliverables(
+                &text,
+                run_dir.as_deref(),
+                ws_dir.as_deref(),
+            );
+            Ok(json!({ "deliverables": deliverables }))
+        }
+        "agent_handoff_stage" => {
+            let mode = params
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("copy_reply");
+            let text = params.get("text").and_then(|v| v.as_str());
+            let file_path = params.get("file_path").and_then(|v| v.as_str());
+            let activate_wechat = params
+                .get("activate_wechat")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let staged = crate::handoff::stage_agent_handoff(mode, text, file_path, activate_wechat)?;
+            Ok(json!({ "staged": staged }))
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),
     }

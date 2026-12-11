@@ -1,0 +1,591 @@
+//! 微信语音本机离线只读提取、SILK v3 解码与端侧离线转写。
+//!
+//! 严守安全红线：
+//! - 仅读取已授权白名单会话在 `wechat-local-vault` 解密明文库 `media_*.db` 中的 `VoiceInfo` 字节；
+//! - 绝不附加微信进程、不读内存、不写微信库、不上传语音音频至云端；
+//! - 解码后的 WAV 缓存以 `0700` 目录 / `0600` 文件权限仅驻留本机私有目录。
+
+use crate::error::{Result, WeSlackError};
+use crate::models::{NormalizedMessage, VoiceTranscriptRecord};
+use crate::security::{ensure_secure_data_dir, write_secure_file};
+use crate::storage::HybridStore;
+use crate::vault_adapter::resolve_decrypted_vault_dir;
+use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn sha256_short(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+    )
+}
+
+/// 将单声道 16-bit LE PCM 字节流封装为标准 44 字节 RIFF/WAVE 文件（纯 Rust，零外部依赖）。
+pub fn wrap_s16le_pcm_as_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate
+        .saturating_mul(channels as u32)
+        .saturating_mul((bits_per_sample / 8) as u32);
+    let block_align = channels.saturating_mul(bits_per_sample / 8);
+    let data_len = pcm.len() as u32;
+    let riff_len = 36u32.saturating_add(data_len);
+
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // AudioFormat = 1 (PCM)
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+/// 从 WAV 文件头估算时长（毫秒）。
+pub fn estimate_wav_duration_ms(wav_bytes: &[u8]) -> u64 {
+    if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return 0;
+    }
+    let byte_rate = u32::from_le_bytes([
+        wav_bytes[28],
+        wav_bytes[29],
+        wav_bytes[30],
+        wav_bytes[31],
+    ]);
+    if byte_rate == 0 {
+        return 0;
+    }
+    let payload_len = wav_bytes.len().saturating_sub(44) as u64;
+    payload_len.saturating_mul(1000) / (byte_rate as u64)
+}
+
+fn parse_local_id_from_message_id(message_id: &str) -> Option<i64> {
+    message_id.rsplit('-').next()?.trim().parse::<i64>().ok()
+}
+
+/// 从 `decrypted_dir/message/media_*.db` 只读提取指定会话与消息的原始语音音频字节。
+pub fn load_voice_blob(
+    decrypted_dir: &Path,
+    session_id: &str,
+    message_id: &str,
+    timestamp: i64,
+) -> Result<Vec<u8>> {
+    let msg_dir = decrypted_dir.join("message");
+    if !msg_dir.is_dir() {
+        return Err(WeSlackError::VaultUnavailable(format!(
+            "未找到本机语音明文目录：{}",
+            msg_dir.display()
+        )));
+    }
+    let mut media_dbs: Vec<PathBuf> = fs::read_dir(&msg_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("media_") && n.ends_with(".db"))
+                .unwrap_or(false)
+        })
+        .collect();
+    media_dbs.sort();
+
+    if media_dbs.is_empty() {
+        return Err(WeSlackError::VaultUnavailable(
+            "本机明文库中未找到 media_*.db 语音数据库".to_string(),
+        ));
+    }
+
+    let parsed_local_id = parse_local_id_from_message_id(message_id);
+
+    for db_path in media_dbs {
+        let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            continue;
+        };
+        let chat_name_id: Option<i64> = conn
+            .query_row(
+                "SELECT rowid FROM Name2Id WHERE user_name = ?1 LIMIT 1",
+                [session_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(cid) = chat_name_id else {
+            continue;
+        };
+
+        // 1. 优先按 (chat_name_id, local_id) 精确匹配并按 data_index 拼接分片
+        if let Some(lid) = parsed_local_id {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT voice_data FROM VoiceInfo
+                 WHERE chat_name_id = ?1 AND local_id = ?2
+                 ORDER BY CAST(data_index AS INTEGER) ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![cid, lid], |r| r.get::<_, Vec<u8>>(0)) {
+                    let mut combined = Vec::new();
+                    for chunk in rows.flatten() {
+                        combined.extend_from_slice(&chunk);
+                    }
+                    if !combined.is_empty() {
+                        return Ok(combined);
+                    }
+                }
+            }
+        }
+
+        // 2. 回退按时间戳 ±3 秒匹配最近同一条语音
+        if timestamp > 0 {
+            let matched_lid: Option<i64> = conn
+                .query_row(
+                    "SELECT local_id FROM VoiceInfo
+                     WHERE chat_name_id = ?1 AND ABS(create_time - ?2) <= 3
+                     ORDER BY ABS(create_time - ?2) ASC
+                     LIMIT 1",
+                    rusqlite::params![cid, timestamp],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(lid) = matched_lid {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT voice_data FROM VoiceInfo
+                     WHERE chat_name_id = ?1 AND local_id = ?2
+                     ORDER BY CAST(data_index AS INTEGER) ASC",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map(rusqlite::params![cid, lid], |r| r.get::<_, Vec<u8>>(0))
+                    {
+                        let mut combined = Vec::new();
+                        for chunk in rows.flatten() {
+                            combined.extend_from_slice(&chunk);
+                        }
+                        if !combined.is_empty() {
+                            return Ok(combined);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(WeSlackError::InvalidInput(format!(
+        "在本地 media_*.db 中未找到语音消息 {} 对应的音频数据（可能尚未在微信客户端下载播放）",
+        message_id
+    )))
+}
+
+fn is_silk_v3(blob: &[u8]) -> bool {
+    blob.starts_with(b"\x02#!SILK_V3") || blob.starts_with(b"#!SILK_V3")
+}
+
+/// 将语音原始字节（WAV / 腾讯 SILK v3 / AMR）解码为本机 `0600` PCM WAV 文件，返回估算时长（毫秒）。
+pub fn decode_blob_to_wav(blob: &[u8], out_wav: &Path) -> Result<u64> {
+    if let Some(parent) = out_wav.parent() {
+        ensure_secure_data_dir(parent)?;
+    }
+    if blob.len() >= 12 && &blob[0..4] == b"RIFF" && &blob[8..12] == b"WAVE" {
+        write_secure_file(out_wav, blob)?;
+        return Ok(estimate_wav_duration_ms(blob));
+    }
+
+    let tmp_stem = out_wav.with_extension("tmp_in");
+    write_secure_file(&tmp_stem, blob)?;
+
+    if is_silk_v3(blob) {
+        let result = decode_silk_file_to_wav(&tmp_stem, out_wav);
+        let _ = fs::remove_file(&tmp_stem);
+        return result;
+    }
+
+    // AMR / 其他容器回退到本机 ffmpeg
+    let ffmpeg_bins = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"];
+    for bin in ffmpeg_bins {
+        if let Ok(status) = Command::new(bin)
+            .args([
+                "-nostdin",
+                "-y",
+                "-i",
+                &tmp_stem.to_string_lossy(),
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                &out_wav.to_string_lossy(),
+            ])
+            .status()
+        {
+            if status.success() && out_wav.is_file() {
+                let _ = fs::remove_file(&tmp_stem);
+                let wav_bytes = fs::read(out_wav)?;
+                write_secure_file(out_wav, &wav_bytes)?;
+                return Ok(estimate_wav_duration_ms(&wav_bytes));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_stem);
+    Err(WeSlackError::StorageIo(
+        "无法解码该微信语音格式（未找到可用的本机解码器）".to_string(),
+    ))
+}
+
+fn decode_silk_file_to_wav(silk_path: &Path, out_wav: &Path) -> Result<u64> {
+    // 1. 显式环境变量覆盖（测试与自定义解码器）
+    if let Ok(custom) = std::env::var("WESLACK_SILK_DECODER") {
+        let bin = custom.trim();
+        if !bin.is_empty() {
+            let status = Command::new(bin)
+                .arg(silk_path)
+                .arg(out_wav)
+                .status()
+                .map_err(|e| WeSlackError::StorageIo(format!("启动自定义 SILK 解码器失败: {}", e)))?;
+            if status.success() && out_wav.is_file() {
+                let bytes = fs::read(out_wav)?;
+                write_secure_file(out_wav, &bytes)?;
+                return Ok(estimate_wav_duration_ms(&bytes));
+            }
+        }
+    }
+
+    // 2. 本机 ~/.weslack/bin/silk-to-wav
+    if let Ok(home) = std::env::var("HOME") {
+        let local_bin = PathBuf::from(&home).join(".weslack/bin/silk-to-wav");
+        if local_bin.is_file() {
+            if let Ok(status) = Command::new(&local_bin).arg(silk_path).arg(out_wav).status() {
+                if status.success() && out_wav.is_file() {
+                    let bytes = fs::read(out_wav)?;
+                    write_secure_file(out_wav, &bytes)?;
+                    return Ok(estimate_wav_duration_ms(&bytes));
+                }
+            }
+        }
+    }
+
+    // 3. Python pilk 解码为 24000Hz s16le PCM，再由 Rust 封装标准 44 字节 RIFF/WAVE 头
+    let pcm_path = out_wav.with_extension("tmp_pcm");
+    let mut py_candidates = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        py_candidates.push(
+            PathBuf::from(&home)
+                .join(".local/share/wechat-local-vault/venv/bin/python")
+                .to_string_lossy()
+                .to_string(),
+        );
+    }
+    py_candidates.push("/opt/homebrew/bin/python3".to_string());
+    py_candidates.push("python3".to_string());
+
+    for py in py_candidates {
+        if py.starts_with('/') && !Path::new(&py).is_file() {
+            continue;
+        }
+        let Ok(output) = Command::new(&py)
+            .args([
+                "-c",
+                "import sys, pilk; pilk.decode(sys.argv[1], sys.argv[2], pcm_rate=24000)",
+                &silk_path.to_string_lossy(),
+                &pcm_path.to_string_lossy(),
+            ])
+            .output()
+        else {
+            continue;
+        };
+        if output.status.success() && pcm_path.is_file() {
+            let pcm = fs::read(&pcm_path)?;
+            let _ = fs::remove_file(&pcm_path);
+            if !pcm.is_empty() {
+                let wav = wrap_s16le_pcm_as_wav(&pcm, 24000, 1);
+                write_secure_file(out_wav, &wav)?;
+                return Ok(estimate_wav_duration_ms(&wav));
+            }
+        }
+    }
+    let _ = fs::remove_file(&pcm_path);
+
+    Err(WeSlackError::VaultUnavailable(
+        "未检测到本机 SILK v3 语音解码器（可在 wechat-local-vault 虚拟环境中安装 pilk 或配置 WESLACK_SILK_DECODER）"
+            .to_string(),
+    ))
+}
+
+fn find_local_ggml_model() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("WESLACK_WHISPER_MODEL") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let dir = PathBuf::from(home).join(".weslack/models");
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let mut models: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("ggml-") && n.ends_with(".bin"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            models.sort();
+            if let Some(first) = models.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+    None
+}
+
+/// 100% 本机离线语音转文字（绝不将音频上传至任何外部服务器）。
+pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
+    // 1. 显式环境变量覆盖（测试与自定义离线引擎）
+    if let Ok(custom) = std::env::var("WESLACK_VOICE_ASR_CMD") {
+        let bin = custom.trim();
+        if !bin.is_empty() {
+            let output = Command::new(bin)
+                .arg(wav_path)
+                .output()
+                .map_err(|e| WeSlackError::StorageIo(format!("启动本机语音转写命令失败: {}", e)))?;
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !text.is_empty() {
+                    return Ok((text, "custom-local-asr".to_string()));
+                }
+            } else {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(WeSlackError::StorageIo(format!("本机语音转写失败: {}", err)));
+            }
+        }
+    }
+
+    // 2. whisper.cpp (whisper-cli) + 本地 ggml 模型（Apple Silicon Metal 极速推理）
+    if let Some(model_path) = find_local_ggml_model() {
+        for bin in ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli", "whisper-cli"] {
+            if bin.starts_with('/') && !Path::new(bin).is_file() {
+                continue;
+            }
+            if let Ok(output) = Command::new(bin)
+                .args([
+                    "-m",
+                    &model_path.to_string_lossy(),
+                    "-l",
+                    "zh",
+                    "-nt",
+                    "-np",
+                    "-f",
+                    &wav_path.to_string_lossy(),
+                ])
+                .output()
+            {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !text.is_empty() {
+                        return Ok((text, "whisper-cpp-local".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. macOS 原生端侧 SFSpeechRecognizer 辅助工具（若已编译安装至 ~/.weslack/bin/weslack-asr-macos）
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        let mac_asr = PathBuf::from(home).join(".weslack/bin/weslack-asr-macos");
+        if mac_asr.is_file() {
+            if let Ok(output) = Command::new(&mac_asr).arg(wav_path).arg("zh-CN").output() {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !text.is_empty() {
+                        return Ok((text, "macos-ondevice-speech".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 本机已安装的 openai-whisper CLI（纯本地执行，不上传音频）
+    for bin in ["/opt/homebrew/bin/whisper", "/usr/local/bin/whisper", "whisper"] {
+        if bin.starts_with('/') && !Path::new(bin).is_file() {
+            continue;
+        }
+        let Some(out_dir) = wav_path.parent() else {
+            continue;
+        };
+        if let Ok(output) = Command::new(bin)
+            .args([
+                &wav_path.to_string_lossy(),
+                "--model",
+                "small",
+                "--language",
+                "zh",
+                "--fp16",
+                "False",
+                "--output_format",
+                "txt",
+                "--output_dir",
+                &out_dir.to_string_lossy(),
+            ])
+            .output()
+        {
+            if output.status.success() {
+                let txt_path = wav_path.with_extension("txt");
+                if let Ok(raw) = fs::read_to_string(&txt_path) {
+                    let _ = fs::remove_file(&txt_path);
+                    let text = raw
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !text.is_empty() {
+                        return Ok((text, "openai-whisper-local".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    Err(WeSlackError::VaultUnavailable(
+        "未检测到可用的本机离线语音识别引擎（支持 whisper-cli、本机 whisper、macOS 端侧语音识别或 WESLACK_VOICE_ASR_CMD）"
+            .to_string(),
+    ))
+}
+
+/// 探测本机是否具备快速离线转写能力（避免在无模型环境下阻塞对话上下文拼装）。
+pub fn has_fast_offline_asr() -> bool {
+    if std::env::var("WESLACK_VOICE_ASR_CMD")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if find_local_ggml_model().is_some()
+        && (Path::new("/opt/homebrew/bin/whisper-cli").is_file()
+            || Path::new("/usr/local/bin/whisper-cli").is_file())
+    {
+        return true;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if PathBuf::from(home).join(".weslack/bin/weslack-asr-macos").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 对单条已授权白名单会话的语音消息执行本机离线提取、解码、转写与检索索引回写。
+pub fn transcribe_voice_message(
+    store: &HybridStore,
+    message_id: &str,
+) -> Result<(VoiceTranscriptRecord, NormalizedMessage)> {
+    let msg = store
+        .get_message_by_id(message_id)?
+        .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到消息 {}", message_id)))?;
+
+    let session = store
+        .get_session(&msg.session_id)?
+        .ok_or_else(|| WeSlackError::SessionNotWhitelisted(msg.session_id.clone()))?;
+    if !session.whitelisted || session.blacklisted {
+        return Err(WeSlackError::SessionNotWhitelisted(msg.session_id.clone()));
+    }
+
+    // 幂等复用既有转写结果
+    if let Some(existing) = store.get_voice_transcript(message_id)? {
+        if !existing.transcript.trim().is_empty() {
+            let refreshed = store.get_message_by_id(message_id)?.unwrap_or(msg);
+            return Ok((existing, refreshed));
+        }
+    }
+
+    let dec_dir = resolve_decrypted_vault_dir(None).ok_or_else(|| {
+        WeSlackError::VaultUnavailable("未找到本机 wechat-local-vault 解密目录".to_string())
+    })?;
+
+    let blob = load_voice_blob(&dec_dir, &msg.session_id, &msg.message_id, msg.timestamp)?;
+
+    let voice_dir = store
+        .db_path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("media/voice");
+    ensure_secure_data_dir(&voice_dir)?;
+    let wav_path = voice_dir.join(format!("{}.wav", sha256_short(&msg.message_id)));
+    let duration_ms = decode_blob_to_wav(&blob, &wav_path)?;
+
+    let (transcript, engine) = run_offline_asr(&wav_path)?;
+    let rec = VoiceTranscriptRecord {
+        message_id: msg.message_id.clone(),
+        session_id: msg.session_id.clone(),
+        duration_ms,
+        wav_path: wav_path.to_string_lossy().to_string(),
+        transcript,
+        engine,
+        created_ts: now_secs(),
+    };
+    store.upsert_voice_transcript(&rec)?;
+    let updated_msg = store.get_message_by_id(message_id)?.unwrap_or(msg);
+    Ok((rec, updated_msg))
+}
+
+/// 批量转写指定白名单会话（或全库白名单）中尚未转写的最近语音消息。
+pub fn transcribe_session_voices(
+    store: &HybridStore,
+    session_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<VoiceTranscriptRecord>> {
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        let session = store
+            .get_session(sid)?
+            .ok_or_else(|| WeSlackError::SessionNotWhitelisted(sid.to_string()))?;
+        if !session.whitelisted || session.blacklisted {
+            return Err(WeSlackError::SessionNotWhitelisted(sid.to_string()));
+        }
+    }
+    let pending = store.list_untranscribed_voice_messages(session_id, limit.clamp(1, 20))?;
+    let mut done = Vec::new();
+    for msg in pending {
+        if let Ok((rec, _)) = transcribe_voice_message(store, &msg.message_id) {
+            done.push(rec);
+        }
+    }
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_pcm_as_valid_wav_and_estimates_duration() {
+        // 0.5 秒 24000Hz 单声道 16-bit PCM = 24000 字节
+        let pcm = vec![0u8; 24000];
+        let wav = wrap_s16le_pcm_as_wav(&pcm, 24000, 1);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + 24000);
+        assert_eq!(estimate_wav_duration_ms(&wav), 500);
+    }
+}

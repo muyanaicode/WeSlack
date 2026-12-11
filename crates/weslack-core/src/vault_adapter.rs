@@ -1,8 +1,11 @@
 use crate::error::{Result, WeSlackError};
 use crate::models::{ContactEntry, RawChatMessage, VaultDatabaseItem, VaultStatusReport};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub fn default_wechat_vault_bin() -> PathBuf {
     if let Ok(custom) = std::env::var("WESLACK_VAULT_BIN") {
@@ -313,6 +316,7 @@ impl WechatVaultAdapter {
             .unwrap_or(&empty);
 
         let mut out = Vec::with_capacity(msgs.len());
+        let mut rich_targets: Vec<(usize, String, i64, u64)> = Vec::new();
         for m in msgs {
             let local_id = m
                 .get("local_id")
@@ -346,6 +350,14 @@ impl WechatVaultAdapter {
             let ts = m.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
 
             let msg_type = classify_vault_msg_type(base_type, sub_type, &content);
+            let idx = out.len();
+            if base_type == 49
+                && (matches!(sub_type, 19 | 24 | 57) || content.contains("聊天记录"))
+            {
+                if let Ok(lid) = local_id.parse::<i64>() {
+                    rich_targets.push((idx, db_tag.to_string(), lid, sub_type));
+                }
+            }
             out.push(RawChatMessage {
                 message_id: format!("vault-{}-{}-{}", session_id, db_tag, local_id),
                 session_id: session_id.clone(),
@@ -361,7 +373,72 @@ impl WechatVaultAdapter {
                 source_channel: "wechat_vault".to_string(),
             });
         }
+        if !rich_targets.is_empty() && self.windows_snapshot_dir.is_none() {
+            self.enrich_rich_messages_from_decrypted_db(&session_id, &rich_targets, &mut out);
+        }
         Ok(out)
+    }
+
+    /// 只读补全 `base_type == 49` 的合并转发 `<recorditem>` 与引用 `<refermsg>` 原始 XML。
+    /// 直接从已解密明文库 `decrypted_dir/message/<db_tag>` 只读查询，不触碰微信进程或 WCDB。
+    fn enrich_rich_messages_from_decrypted_db(
+        &self,
+        session_id: &str,
+        targets: &[(usize, String, i64, u64)],
+        out: &mut [RawChatMessage],
+    ) {
+        let Some(dec_dir) = resolve_decrypted_vault_dir(self.decrypted_dir_override.as_deref()) else {
+            return;
+        };
+        let table = format!("Msg_{}", crate::wechat_media::md5_hex(session_id.as_bytes()));
+        let mut by_db: HashMap<&str, Vec<(usize, i64, u64)>> = HashMap::new();
+        for (idx, db_tag, local_id, sub_type) in targets {
+            by_db.entry(db_tag.as_str()).or_default().push((*idx, *local_id, *sub_type));
+        }
+        for (db_tag, items) in by_db {
+            let db_path = dec_dir.join("message").join(db_tag);
+            if !db_path.is_file() {
+                continue;
+            }
+            let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+                continue;
+            };
+            let sql = format!(
+                "SELECT message_content, compress_content FROM [{}] WHERE local_id = ?1 LIMIT 1",
+                table
+            );
+            let Ok(mut stmt) = conn.prepare(&sql) else {
+                continue;
+            };
+            for (idx, local_id, sub_type) in items {
+                let row: std::result::Result<(Option<rusqlite::types::Value>, Option<rusqlite::types::Value>), _> =
+                    stmt.query_row([local_id], |r| Ok((r.get(0)?, r.get(1)?)));
+                let Ok((mc, cc)) = row else {
+                    continue;
+                };
+                let raw_xml = decode_sqlite_maybe_zstd(mc.as_ref())
+                    .or_else(|| decode_sqlite_maybe_zstd(cc.as_ref()));
+                let Some(mut xml) = raw_xml else {
+                    continue;
+                };
+                if let Some(msg_pos) = xml.find("<msg") {
+                    xml = xml[msg_pos..].trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
+                }
+                if xml.contains("<recorditem") || matches!(sub_type, 19 | 24) {
+                    if crate::wechat_xml::parse_merged_forward_xml(&xml).is_some() {
+                        out[idx].msg_type = "forward".to_string();
+                        out[idx].content = xml;
+                    }
+                } else if xml.contains("<refermsg") || sub_type == 57 {
+                    if let Some((outer, sender, preview)) = crate::wechat_xml::parse_quote_xml(&xml) {
+                        out[idx].msg_type = "quote".to_string();
+                        out[idx].content = outer;
+                        out[idx].quoted_sender = Some(sender);
+                        out[idx].quoted_preview = Some(preview);
+                    }
+                }
+            }
+        }
     }
 
     pub fn fetch_contacts(&self, query: Option<&str>, limit: usize) -> Result<Vec<ContactEntry>> {
@@ -432,6 +509,99 @@ fn classify_vault_msg_type(base_type: u64, sub_type: u64, content: &str) -> Stri
         }
         _ => "text".to_string(),
     }
+}
+
+/// 解析本机已解密 wechat-local-vault 目录（仅只读访问，绝不触碰微信原始加密库）。
+pub fn resolve_decrypted_vault_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = override_dir.filter(|p| p.is_dir()) {
+        return Some(dir.to_path_buf());
+    }
+    if let Ok(env_dir) = std::env::var("WESLACK_VAULT_DECRYPTED_DIR") {
+        let p = expand_tilde(env_dir.trim());
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let cfg_path = PathBuf::from(&home).join(".config/wechat-local-vault.json");
+        if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(dec) = val.get("decrypted_dir").and_then(|v| v.as_str()) {
+                    let p = expand_tilde(dec.trim());
+                    if p.is_dir() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        let default_dir =
+            PathBuf::from(&home).join("Library/Application Support/wechat-local-vault/decrypted/current");
+        if default_dir.is_dir() {
+            return Some(default_dir);
+        }
+    }
+    None
+}
+
+fn decode_sqlite_maybe_zstd(val: Option<&rusqlite::types::Value>) -> Option<String> {
+    match val? {
+        rusqlite::types::Value::Text(s) if !s.trim().is_empty() => Some(s.clone()),
+        rusqlite::types::Value::Blob(bytes) if !bytes.is_empty() => {
+            if bytes.len() >= 4 && bytes[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+                decompress_zstd_bytes(bytes).map(|d| String::from_utf8_lossy(&d).to_string())
+            } else {
+                Some(String::from_utf8_lossy(bytes).to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn decompress_zstd_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    let zstd_candidates = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "zstd"];
+    for bin in zstd_candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(["-d", "-q", "-c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(data);
+            }
+            if let Ok(output) = child.wait_with_output() {
+                if output.status.success() && !output.stdout.is_empty() {
+                    return Some(output.stdout);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let py = PathBuf::from(home).join(".local/share/wechat-local-vault/venv/bin/python");
+        if py.is_file() {
+            if let Ok(mut child) = Command::new(py)
+                .args([
+                    "-c",
+                    "import sys,zstandard; sys.stdout.buffer.write(zstandard.ZstdDecompressor().decompress(sys.stdin.buffer.read(), max_output_size=2000000))",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(data);
+                }
+                if let Ok(output) = child.wait_with_output() {
+                    if output.status.success() && !output.stdout.is_empty() {
+                        return Some(output.stdout);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn expand_tilde(path_str: &str) -> PathBuf {

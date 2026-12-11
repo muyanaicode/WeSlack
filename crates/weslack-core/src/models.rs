@@ -1115,3 +1115,92 @@ pub struct AgentChat {
     pub created_ts: i64,
     pub updated_ts: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceTranscriptRecord {
+    pub message_id: String,
+    pub session_id: String,
+    pub duration_ms: u64,
+    pub wav_path: String,
+    pub transcript: String,
+    pub engine: String,
+    pub created_ts: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryEntityKind {
+    Person,
+    Matter,
+}
+
+impl MemoryEntityKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Matter => "matter",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "matter" | "project" | "topic" => Self::Matter,
+            _ => Self::Person,
+        }
+    }
+}
+
+/// 持久「人物 & 事项」长期记忆档案（本地优先，家人圈层启用本机硬隐私锁）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryProfile {
+    pub memory_id: String,
+    pub kind: MemoryEntityKind,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub circle: CircleTier,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub key_facts: Vec<String>,
+    #[serde(default)]
+    pub commitments: Vec<String>,
+    #[serde(default)]
+    pub preferences: Vec<String>,
+    #[serde(default)]
+    pub linked_session_ids: Vec<String>,
+    #[serde(default)]
+    pub linked_channel_id: Option<String>,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub recent_files: Vec<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub manual_notes: String,
+    #[serde(default)]
+    pub source_count: usize,
+    pub updated_ts: i64,
+}
+
+/// 本机已发现的智能体技能摘要（只读扫描 SKILL.md，不暴露敏感内容）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSkillSummary {
+    pub skill_id: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub skill_md_path: String,
+}
+
+/// 从智能体执行输出中抽取的 2 秒微信回传包（纯人话建议回复 + 本地产出文件 + 人工确认提示）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentDeliverables {
+    pub suggested_reply: String,
+    #[serde(default)]
+    pub artifact_paths: Vec<String>,
+    #[serde(default)]
+    pub confirmation_note: Option<String>,
+}

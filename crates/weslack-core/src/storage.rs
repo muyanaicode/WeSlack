@@ -6,10 +6,10 @@ use crate::models::{
     AppSettings, CandidateChannelHint, ChannelAnchor,
     ChannelBindOp, ChannelKind, ChatSession, CircleTier, ContactEntry, DeepBreakdown,
     DegradationKind, HybridSearchHit, HybridSearchResponse, MaterialAsset, MaterialKind,
-    MessageSpan, NormalizedMessage, ProactiveItem, ProactiveKind, ProactivePriority,
-    ProactiveSettings, ProactiveStatus, ProposedChannelDraft, RawChatMessage, SessionRoutingMode,
-    ThreadClusterCard, TodoCategory, VirtualChannel, VisibilityLane, WatchSubscription,
-    TRIAGE_INBOX_CHANNEL_ID,
+    MemoryEntityKind, MemoryProfile, MessageSpan, NormalizedMessage, ProactiveItem, ProactiveKind,
+    ProactivePriority, ProactiveSettings, ProactiveStatus, ProposedChannelDraft, RawChatMessage,
+    SessionRoutingMode, ThreadClusterCard, TodoCategory, VirtualChannel, VisibilityLane,
+    VoiceTranscriptRecord, WatchSubscription, TRIAGE_INBOX_CHANNEL_ID,
 };
 use crate::security::{ensure_secure_data_dir, write_secure_file};
 use jieba_rs::Jieba;
@@ -459,7 +459,41 @@ impl HybridStore {
                 UNIQUE(chat_id, seq)
             );
             CREATE INDEX IF NOT EXISTS idx_agent_chat_turns_chat
-                ON agent_chat_turns(chat_id, seq ASC);",
+                ON agent_chat_turns(chat_id, seq ASC);
+
+            CREATE TABLE IF NOT EXISTS voice_transcripts (
+                message_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                wav_path TEXT NOT NULL DEFAULT '',
+                transcript TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                created_ts INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_voice_transcripts_session
+                ON voice_transcripts(session_id, created_ts DESC);
+
+            CREATE TABLE IF NOT EXISTS memory_profiles (
+                memory_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                subtitle TEXT NOT NULL DEFAULT '',
+                circle TEXT NOT NULL DEFAULT 'customer_delivery',
+                summary TEXT NOT NULL DEFAULT '',
+                key_facts_json TEXT NOT NULL DEFAULT '[]',
+                commitments_json TEXT NOT NULL DEFAULT '[]',
+                preferences_json TEXT NOT NULL DEFAULT '[]',
+                linked_session_ids_json TEXT NOT NULL DEFAULT '[]',
+                linked_channel_id TEXT,
+                workspace_path TEXT,
+                recent_files_json TEXT NOT NULL DEFAULT '[]',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                manual_notes TEXT NOT NULL DEFAULT '',
+                source_count INTEGER NOT NULL DEFAULT 0,
+                updated_ts INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_profiles_kind_updated
+                ON memory_profiles(kind, pinned DESC, updated_ts DESC);",
         )?;
 
         self.ensure_session_columns()?;
@@ -3504,6 +3538,338 @@ impl HybridStore {
         )?;
         Ok(())
     }
+
+    pub fn get_message_by_id(&self, message_id: &str) -> Result<Option<NormalizedMessage>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT message_id, session_id, session_title, sender_id, sender_name,
+                        timestamp, msg_type, display_text, segmented_terms, degradation, source_channel
+                 FROM messages WHERE message_id = ?1 LIMIT 1",
+                params![message_id],
+                map_message_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_voice_transcript(&self, message_id: &str) -> Result<Option<VoiceTranscriptRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT message_id, session_id, duration_ms, wav_path, transcript, engine, created_ts
+                 FROM voice_transcripts WHERE message_id = ?1 LIMIT 1",
+                params![message_id],
+                |r| {
+                    Ok(VoiceTranscriptRecord {
+                        message_id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        duration_ms: r.get::<_, i64>(2)? as u64,
+                        wav_path: r.get(3)?,
+                        transcript: r.get(4)?,
+                        engine: r.get(5)?,
+                        created_ts: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_voice_transcript(&self, rec: &VoiceTranscriptRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO voice_transcripts(message_id, session_id, duration_ms, wav_path, transcript, engine, created_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(message_id) DO UPDATE SET
+                duration_ms = excluded.duration_ms,
+                wav_path = excluded.wav_path,
+                transcript = excluded.transcript,
+                engine = excluded.engine,
+                created_ts = excluded.created_ts",
+            params![
+                rec.message_id,
+                rec.session_id,
+                rec.duration_ms as i64,
+                rec.wav_path,
+                rec.transcript,
+                rec.engine,
+                rec.created_ts
+            ],
+        )?;
+
+        let existing: Option<(i64, String, String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT rowid, segmented_terms, display_text, sender_name, session_title
+                 FROM messages WHERE message_id = ?1 LIMIT 1",
+                params![rec.message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        if let Some((rowid, old_seg, old_disp, sender_name, session_title)) = existing {
+            let new_disp = format!("[语音转文字] {}", rec.transcript.trim());
+            let new_seg = segment_for_fts(&new_disp);
+            let dim = self.locked_embedding_dim().unwrap_or(64);
+            let emb = encode_f32_blob(&compute_local_embedding(&new_disp, dim));
+            let _ = self.conn.execute(
+                "INSERT INTO messages_fts(messages_fts, rowid, segmented_terms, display_text, sender_name, session_title)
+                 VALUES ('delete', ?1, ?2, ?3, ?4, ?5)",
+                params![rowid, old_seg, old_disp, sender_name, session_title],
+            );
+            self.conn.execute(
+                "UPDATE messages
+                 SET display_text = ?2, segmented_terms = ?3, degradation = 'none', embedding_blob = ?4
+                 WHERE rowid = ?1",
+                params![rowid, new_disp, new_seg, emb],
+            )?;
+            self.conn.execute(
+                "INSERT INTO messages_fts(rowid, segmented_terms, display_text, sender_name, session_title)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![rowid, new_seg, new_disp, sender_name, session_title],
+            )?;
+            let _ = self.bump_proactive_rev();
+        }
+        Ok(())
+    }
+
+    pub fn list_untranscribed_voice_messages(
+        &self,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NormalizedMessage>> {
+        let lim = limit.clamp(1, 50) as i64;
+        let mut out = Vec::new();
+        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.message_id, m.session_id, m.session_title, m.sender_id, m.sender_name,
+                        m.timestamp, m.msg_type, m.display_text, m.segmented_terms, m.degradation, m.source_channel
+                 FROM messages m
+                 JOIN sessions s ON s.session_id = m.session_id
+                 WHERE s.whitelisted = 1 AND s.blacklisted = 0
+                   AND m.session_id = ?1
+                   AND m.msg_type IN ('voice', 'audio')
+                   AND m.degradation = 'voice_untranscribed'
+                 ORDER BY m.timestamp DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![sid, lim], map_message_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.message_id, m.session_id, m.session_title, m.sender_id, m.sender_name,
+                        m.timestamp, m.msg_type, m.display_text, m.segmented_terms, m.degradation, m.source_channel
+                 FROM messages m
+                 JOIN sessions s ON s.session_id = m.session_id
+                 WHERE s.whitelisted = 1 AND s.blacklisted = 0
+                   AND m.msg_type IN ('voice', 'audio')
+                   AND m.degradation = 'voice_untranscribed'
+                 ORDER BY m.timestamp DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], map_message_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_memory_profile(&self, memory_id: &str) -> Result<Option<MemoryProfile>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT memory_id, kind, title, subtitle, circle, summary,
+                        key_facts_json, commitments_json, preferences_json,
+                        linked_session_ids_json, linked_channel_id, workspace_path,
+                        recent_files_json, pinned, manual_notes, source_count, updated_ts
+                 FROM memory_profiles WHERE memory_id = ?1 LIMIT 1",
+                params![memory_id],
+                map_memory_profile_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_memory_profile(
+        &self,
+        incoming: &MemoryProfile,
+        preserve_manual: bool,
+    ) -> Result<MemoryProfile> {
+        let mut merged = incoming.clone();
+        if preserve_manual {
+            if let Some(prev) = self.get_memory_profile(&incoming.memory_id)? {
+                merged.pinned = prev.pinned || incoming.pinned;
+                if !prev.manual_notes.trim().is_empty() && incoming.manual_notes.trim().is_empty() {
+                    merged.manual_notes = prev.manual_notes;
+                }
+                for pref in prev.preferences {
+                    if !pref.trim().is_empty() && !merged.preferences.iter().any(|p| p == &pref) {
+                        merged.preferences.push(pref);
+                    }
+                }
+                for fact in prev.key_facts {
+                    if !fact.trim().is_empty()
+                        && merged.key_facts.len() < 16
+                        && !merged.key_facts.iter().any(|f| f == &fact)
+                    {
+                        merged.key_facts.push(fact);
+                    }
+                }
+                if prev.circle == CircleTier::FamilyInner {
+                    merged.circle = CircleTier::FamilyInner;
+                }
+            }
+        }
+
+        let key_facts_json = serde_json::to_string(&merged.key_facts).unwrap_or_else(|_| "[]".into());
+        let commitments_json =
+            serde_json::to_string(&merged.commitments).unwrap_or_else(|_| "[]".into());
+        let preferences_json =
+            serde_json::to_string(&merged.preferences).unwrap_or_else(|_| "[]".into());
+        let sessions_json =
+            serde_json::to_string(&merged.linked_session_ids).unwrap_or_else(|_| "[]".into());
+        let files_json =
+            serde_json::to_string(&merged.recent_files).unwrap_or_else(|_| "[]".into());
+
+        self.conn.execute(
+            "INSERT INTO memory_profiles(
+                memory_id, kind, title, subtitle, circle, summary,
+                key_facts_json, commitments_json, preferences_json,
+                linked_session_ids_json, linked_channel_id, workspace_path,
+                recent_files_json, pinned, manual_notes, source_count, updated_ts
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(memory_id) DO UPDATE SET
+                kind = excluded.kind,
+                title = excluded.title,
+                subtitle = excluded.subtitle,
+                circle = excluded.circle,
+                summary = excluded.summary,
+                key_facts_json = excluded.key_facts_json,
+                commitments_json = excluded.commitments_json,
+                preferences_json = excluded.preferences_json,
+                linked_session_ids_json = excluded.linked_session_ids_json,
+                linked_channel_id = excluded.linked_channel_id,
+                workspace_path = excluded.workspace_path,
+                recent_files_json = excluded.recent_files_json,
+                pinned = excluded.pinned,
+                manual_notes = excluded.manual_notes,
+                source_count = excluded.source_count,
+                updated_ts = excluded.updated_ts",
+            params![
+                merged.memory_id,
+                merged.kind.as_str(),
+                merged.title,
+                merged.subtitle,
+                merged.circle.as_str(),
+                merged.summary,
+                key_facts_json,
+                commitments_json,
+                preferences_json,
+                sessions_json,
+                merged.linked_channel_id,
+                merged.workspace_path,
+                files_json,
+                i32::from(merged.pinned),
+                merged.manual_notes,
+                merged.source_count as i64,
+                merged.updated_ts
+            ],
+        )?;
+        Ok(merged)
+    }
+
+    pub fn list_memory_profiles(
+        &self,
+        kind: Option<MemoryEntityKind>,
+        query: &str,
+        include_family: bool,
+        limit: usize,
+    ) -> Result<Vec<MemoryProfile>> {
+        let lim = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT memory_id, kind, title, subtitle, circle, summary,
+                    key_facts_json, commitments_json, preferences_json,
+                    linked_session_ids_json, linked_channel_id, workspace_path,
+                    recent_files_json, pinned, manual_notes, source_count, updated_ts
+             FROM memory_profiles
+             ORDER BY pinned DESC, updated_ts DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim * 3], map_memory_profile_row)?;
+        let q = query.trim().to_lowercase();
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        let mut out = Vec::new();
+        for row in rows {
+            let item = row?;
+            if !include_family && item.circle == CircleTier::FamilyInner {
+                continue;
+            }
+            if let Some(k) = kind {
+                if item.kind != k {
+                    continue;
+                }
+            }
+            if !terms.is_empty() {
+                let haystack = format!(
+                    "{} {} {} {} {} {} {}",
+                    item.title,
+                    item.subtitle,
+                    item.summary,
+                    item.manual_notes,
+                    item.key_facts.join(" "),
+                    item.commitments.join(" "),
+                    item.preferences.join(" ")
+                )
+                .to_lowercase();
+                if !terms.iter().all(|t| haystack.contains(t)) {
+                    continue;
+                }
+            }
+            out.push(item);
+            if out.len() >= limit.clamp(1, 200) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_memory_profile(&self, memory_id: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM memory_profiles WHERE memory_id = ?1",
+            params![memory_id],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+fn map_memory_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryProfile> {
+    let kind_raw: String = r.get(1)?;
+    let circle_raw: String = r.get(4)?;
+    let key_facts_raw: String = r.get(6)?;
+    let commitments_raw: String = r.get(7)?;
+    let preferences_raw: String = r.get(8)?;
+    let sessions_raw: String = r.get(9)?;
+    let files_raw: String = r.get(12)?;
+    Ok(MemoryProfile {
+        memory_id: r.get(0)?,
+        kind: MemoryEntityKind::parse(&kind_raw),
+        title: r.get(2)?,
+        subtitle: r.get(3)?,
+        circle: CircleTier::from_str_lossy(&circle_raw),
+        summary: r.get(5)?,
+        key_facts: serde_json::from_str(&key_facts_raw).unwrap_or_default(),
+        commitments: serde_json::from_str(&commitments_raw).unwrap_or_default(),
+        preferences: serde_json::from_str(&preferences_raw).unwrap_or_default(),
+        linked_session_ids: serde_json::from_str(&sessions_raw).unwrap_or_default(),
+        linked_channel_id: r.get(10)?,
+        workspace_path: r.get(11)?,
+        recent_files: serde_json::from_str(&files_raw).unwrap_or_default(),
+        pinned: r.get::<_, i64>(13)? != 0,
+        manual_notes: r.get(14)?,
+        source_count: r.get::<_, i64>(15)? as usize,
+        updated_ts: r.get(16)?,
+    })
 }
 
 fn map_agent_chat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentChat> {

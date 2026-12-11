@@ -133,6 +133,20 @@ fn message_file_names(text: &str) -> Vec<String> {
             out.push(trimmed.to_string());
         }
     }
+    // 兼容合并转发展开后的 `[附件: xxx.docx]` 标记
+    let mut rest = text;
+    while let Some(pos) = rest.find("[附件:") {
+        let after = &rest[pos + "[附件:".len()..];
+        if let Some(end) = after.find(']') {
+            let name = after[..end].trim();
+            if name.contains('.') && !out.iter().any(|e| e == name) {
+                out.push(name.to_string());
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
     for token in text.split_whitespace() {
         if token.contains('.') {
             let lower = token.to_lowercase();
@@ -178,8 +192,30 @@ pub fn build_context_refs(
     } else if session_id.is_empty() {
         Vec::new()
     } else {
+        // 若本机已具备快速离线 ASR，静默补转最近至多 2 条未转写语音，让智能体直接读到语音正文
+        if crate::wechat_voice::has_fast_offline_asr() {
+            let _ = crate::wechat_voice::transcribe_session_voices(store, Some(session_id), 2);
+        }
         store.get_recent_session_messages(session_id, CONTEXT_MESSAGE_LIMIT)?
     };
+    let channel_hint = span.map(|s| s.channel_id.as_str()).unwrap_or("");
+    if let Ok(memories) =
+        crate::memory::recall_memories_for_agent(store, session_id, channel_hint, &session_title, 4)
+    {
+        for mem in memories {
+            let kind_tag = match mem.kind {
+                crate::models::MemoryEntityKind::Person => "人物记忆",
+                crate::models::MemoryEntityKind::Matter => "事项记忆",
+            };
+            refs.push(AgentContextRef {
+                kind: "memory".to_string(),
+                label: format!("{} · {}", kind_tag, mem.title),
+                detail: mem.summary.clone(),
+                path: mem.workspace_path.clone(),
+                message_id: None,
+            });
+        }
+    }
     if !session_id.is_empty() {
         if let Some(binding) =
             crate::workspace_binding::find_binding_for_session(session_id, &session_title)
