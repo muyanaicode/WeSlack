@@ -2,6 +2,14 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-13 · 2026 中国生态 Personal Agent 全面开发（微信六类富卡片 / 离线 OCR&ASR / 中国模型预设与 7 路 ACP / 人设冲突与简报 / 企微钉钉与 .ics）
+
+- **全模态微信感知与端侧离线引擎**：升级 `wechat_xml.rs` / `degrade.rs` / `vault_adapter.rs` / `storage.rs`，支持小程序、公众号链接、视频号、转账、位置、名片六类富卡片只读解包与 Zstd 补全；新增微信收藏夹（`favorite.db`）导入随手资料库与白名单联系人朋友圈（`sns.db`，`FamilyInner` 隐私硬锁）；新增 Apple Vision 端侧图片 OCR（`scripts/macos-ocr.swift` + `wechat_ocr.rs`，已编译安装 `~/.weslack/bin/weslack-ocr-macos` 与 `weslack-asr-macos` 并实机识图冒烟通过）及 `sherpa-onnx` SenseVoice / `mlx_whisper` / `whisper-cli` / `weslack-asr-macos` 离线语音链路。
+- **中国大模型生态、7 路本地 ACP 与长期记忆进化**：新增 `provider_config.rs` 2026 中国与本机回环大模型一键预设（DeepSeek / 通义千问 / Kimi / 豆包 / 智谱 GLM / 硅基流动 / LM Studio / llama.cpp / Magpie），修复 `deep_analysis.rs` `local` 槽位 OpenAI 协议回环推理与 `agent_tasks.rs` 动态 `python3` 解析，扩展至 7 路本地 ACP 执行器（`claude`/`kimi`/`opencode`/`agy`/`qwen`/`codex`/`gemini`）；新增主理人分身人设（`PersonalAgentPersona` 自动注入 ACP 与任务）、长期记忆多版本报价/日期冲突预警（`detect_fact_conflicts`）、朋友圈动态聚合与「今日分身简报」（零家人私密泄露）。
+- **中国职场回流与三层界面升级**：新增企业微信（`wecom`）与钉钉（`dingtalk`）机器人连接器（严守 `FamilyInner` 硬锁）、RFC 5545 本地 `.ics` 日历导出、`bundle_handoff` 2 秒组合回传与 `agent_task_complete` 自动消警；升级三层界面（`src/App.tsx` / `src/types.ts` / `src/styles/app.css`）及双语帮助与 `ADR-006`/`README.md`，接入 10 个新 RPC 与 2 套独立集成测试（`china_ecosystem_2026.rs` + `china-ecosystem-2026.test.mjs`，零改动既有测试文件）。
+- **门禁与实测**：`cargo test --workspace --offline`（含新增 6 项集成测试全绿）& `cargo check`（Tauri）0 警告、`npm test`（`lint-invariants` 0 违规 + 13/13 + 5/5 Node E2E）& `npm run build` PASS、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings、`ego-browser` 四视口（`1440/1280/768/375`）18/18 项 `anyOverflowX = false` / `consoleErrorCount = 0`；已产出新版 `src-tauri/target/release/bundle/macos/WeSlack.app`（因 `weslack-codesign.keychain-db` 锁定未覆盖 `/Applications/WeSlack.app`）。
+- **下一步**：解锁 `weslack-codesign.keychain-db` 后执行 `npm run bundle:macos -- --skip-build --install` 保留签名覆盖安装并重启 `io.weslack.app`；可选安装 `sherpa-onnx` SenseVoice 模型或配置 DeepSeek/千问/企微/钉钉 Webhook 立即实跑。
+
 ## 2026-12-11 · 强绑定微信的 Personal Agent 全量升级（三层主界面 / 合并转发深解包 / 离线语音转写 / 长期记忆 / 技能生态 / 2 秒回传）
 
 - **定位与蓝图沉淀**：新增 `docs/ADR/ADR-006-personal-agent.md`，重塑 `README.md`、`AGENTS.md`、`package.json`、`src/catalog/plans.json` 及双语帮助文档为「强绑定微信的本地优先 Personal Agent（Perceive → Remember → Act → Handoff 四步闭环）」，并修复失效文档链接。

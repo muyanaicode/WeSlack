@@ -6,17 +6,22 @@ WeSlack 的本质是**长在微信旁边的本地优先 Personal Agent（个人�
 
 ## 四步核心飞轮（Perceive → Remember → Act → Handoff）
 
-1. **Perceive（全模态只读感知）**：
-   - 文字、引用回复（`<refermsg>` 深解包）、合并转发记录（`<recorditem>` 多层嵌套 `<dataitem>` 展开）、原生 V2 高清图只读解密（`wechat_media.rs`）、微信 `[文件]` 自动安全入箱，以及微信语音离线解码转写（`media_*.db` `VoiceInfo` SILK v3 → `0600` PCM WAV → 端侧离线 ASR `wechat_voice.rs`）。
-   - 全部入口强制白名单 `opt-in` 校验（`ERR_SESSION_NOT_WHITELISTED`）。
-2. **Remember（人物 & 事项长期记忆 + 隐私硬隔离）**：
-   - `memory.rs` 为重要联系人与活跃事项维护持久档案（身份角色、关键定版事实、未兑现承诺、偏好禁忌、关联本地工作区与文件），人工备注（`manual_notes`）与置顶状态在自动增量合成中永久保留。
-   - `CircleTier::FamilyInner` 启用本机硬隐私锁：绝不注入非家庭商业会话的智能体上下文，绝不经外部 MCP 或 Webhook/云洞察外发。
-3. **Act（本机常驻 ACP 智能体 + 技能生态挂载）**：
-   - 通过标准 ACP 常驻会话与后台任务轨驱动本机执行器（Claude Code / Kimi / Codex / Gemini）。
-   - `skills_registry.rs` 自动只读发现本机技能目录（财税账套、合同文档、日程会议、交付建站、调研浏览器），并结合绑定项目工作区与长期记忆按需注入提示词；涉及签约、付款、申报、对外发送等不可逆动作一律停在 `NEEDS_CONFIRMATION`。
-4. **Handoff（零封号风险的 2 秒回传闭环）**：
-   - `handoff.rs` 抽取纯人话 `【建议群回复】`/`【建议回复】` 与产出文件，通过系统剪贴板（`pbcopy` / macOS `POSIX file`）与 `open -a WeChat` 实现 2 秒回传，人只需在微信按 `⌘V` 回车发送，零模拟按键、零封号风险。
+1. **Perceive（2026 微信全生态全模态只读感知）**：
+   - 文字、引用回复（`<refermsg>` 深解包）、合并转发记录（`<recorditem>` 多层嵌套 `<dataitem>` 展开）、微信小程序 / 公众号文章链接 / 视频号 / 微信转账备注 / 地理位置 / 名片推荐六类富卡片解析（`wechat_xml.rs`）。
+   - 原生 V2 高清图只读解密（`wechat_media.rs`）+ 100% 端侧离线图片文字识别（`wechat_ocr.rs` + `scripts/macos-ocr.swift` Apple Vision `VNRecognizeTextRequest` / Tesseract）、微信 `[文件]` 自动安全入箱、微信语音离线解码转写（`media_*.db` `VoiceInfo` SILK v3 → `0600` PCM WAV → 2026 端侧引擎链 SenseVoice `sherpa-onnx-offline` / `mlx_whisper` / `whisper-cli` / `macos-asr.swift` / `whisper`）。
+   - 只读接入微信收藏夹（`favorite.db` → 随手资料弹药库）与白名单非家人联系人朋友圈动态信号（`sns.db` → 人脉破冰提示）。
+   - 全部入口强制白名单 `opt-in` 校验（`ERR_SESSION_NOT_WHITELISTED`）与 `FamilyInner` 本机隐私硬锁。
+2. **Remember（分身主理人人设 + 人物 & 事项长期记忆 + 口径冲突预警）**：
+   - `PersonalAgentPersona` 持久化主理人身份、微信回复语气与不可越界红线，自动注入每次 ACP 对话与后台派单。
+   - `memory.rs` 为重要联系人与活跃事项维护持久档案（身份角色、关键定版事实、未兑现承诺、多版本金额/日期口径冲突预警 `detect_fact_conflicts`、非家人朋友圈动态、关联本地工作区与文件），人工备注（`manual_notes`）与置顶状态在自动增量合成中永久保留；支持一键生成脱敏「今日分身晨晚报」。
+   - `CircleTier::FamilyInner` 启用本机硬隐私锁：绝不注入非家庭商业会话的智能体上下文，绝不经外部 MCP、简报或 IM Webhook 外发。
+3. **Act（2026 中国大模型预设 + 七大本机 ACP/CLI 执行器 + 技能生态挂载）**：
+   - `provider_config.rs` 内置 DeepSeek、阿里云百炼通义千问、Moonshot Kimi、火山方舟豆包、智谱 GLM、硅基流动一键预设，以及 LM Studio / llama.cpp / vLLM / Magpie 本机 OpenAI 兼容回环协议支持（零密钥回传前端）。
+   - 统一纳管 Claude Code、Kimi Code、OpenCode、Antigravity CLI (`agy`)、Qwen Code、Codex、Gemini CLI 七大本机常驻 ACP 与后台自主执行器，动态解析 `python3` 以 argv 无损直传长任务书。
+   - `skills_registry.rs` 自动只读发现本机技能目录并按需注入提示词；涉及签约、付款、申报、对外发送等不可逆动作一律停在 `NEEDS_CONFIRMATION`。
+4. **Handoff（2 秒组合回传微信 + 中国办公生态大满贯）**：
+   - `handoff.rs` 支持纯人话建议回复复制、产出文件 `POSIX file` 装填、组合回传（`bundle_handoff`：复制回复 + 访达定位文件 + 唤起微信）与任务回传完成闭环（`agent_task_complete` 自动消警），零模拟按键、零封号风险。
+   - `connectors.rs` 与 `handoff.rs` 打通飞书、企业微信群机器人（`wecom`）、钉钉机器人（`dingtalk`）、Notion 及本地标准 RFC 5545 `.ics` 日历日程导出。
 
 ## 产品界面与商业化边界
 

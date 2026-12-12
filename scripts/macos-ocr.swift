@@ -11,31 +11,48 @@ guard args.count >= 2 else {
 }
 
 let imageURL = URL(fileURLWithPath: args[1])
-guard let nsImage = NSImage(contentsOf: imageURL) else {
+guard FileManager.default.fileExists(atPath: imageURL.path) else {
     fputs("Failed to load image: \(imageURL.path)\n", stderr)
     exit(3)
 }
 
-var proposedRect = CGRect(origin: .zero, size: nsImage.size)
-guard let cgImage = nsImage.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
-    fputs("Failed to extract CGImage: \(imageURL.path)\n", stderr)
-    exit(4)
+func runVision(cpuOnly: Bool) throws -> [VNRecognizedTextObservation] {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = true
+    request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    request.usesCPUOnly = cpuOnly
+
+    do {
+        let urlHandler = VNImageRequestHandler(url: imageURL, options: [:])
+        try urlHandler.perform([request])
+        return request.results ?? []
+    } catch {
+        guard let nsImage = NSImage(contentsOf: imageURL) else {
+            throw error
+        }
+        var proposedRect = CGRect(origin: .zero, size: nsImage.size)
+        guard let cgImage = nsImage.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+            throw error
+        }
+        let cgHandler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        try cgHandler.perform([request])
+        return request.results ?? []
+    }
 }
 
-let request = VNRecognizeTextRequest()
-request.recognitionLevel = .accurate
-request.usesLanguageCorrection = true
-request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-
-let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+let observations: [VNRecognizedTextObservation]
 do {
-    try handler.perform([request])
+    observations = try runVision(cpuOnly: false)
 } catch {
-    fputs("Vision OCR failed: \(error.localizedDescription)\n", stderr)
-    exit(5)
+    do {
+        observations = try runVision(cpuOnly: true)
+    } catch {
+        fputs("Vision OCR failed: \(error.localizedDescription)\n", stderr)
+        exit(5)
+    }
 }
 
-let observations = request.results ?? []
 var lines: [String] = []
 for obs in observations {
     if let candidate = obs.topCandidates(1).first {

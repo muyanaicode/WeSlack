@@ -258,6 +258,8 @@ export interface AppSettings {
   embedding_dim: number;
   feishu_webhook_url: string;
   notion_webhook_url: string;
+  wecom_webhook_url?: string;
+  dingtalk_webhook_url?: string;
   always_on_top: boolean;
   auto_snap_wechat: boolean;
   current_user_aliases: string[];
@@ -491,6 +493,8 @@ export interface BootstrapPayload {
   todos: ActionTodo[];
   settings: AppSettings;
   provider_settings: PublicProviderSettings;
+  provider_presets?: ProviderPresetItem[];
+  agent_persona?: PersonalAgentPersona;
   entries: AnalysisEntry[];
   proactive_items?: ProactiveItem[];
   subscriptions?: WatchSubscription[];
@@ -584,8 +588,62 @@ export interface MemoryProfile {
   recent_files: string[];
   pinned: boolean;
   manual_notes: string;
+  conflict_alerts?: string[];
+  recent_moments?: string[];
   source_count: number;
   updated_ts: number;
+}
+
+export interface ImageOcrRecord {
+  message_id: string;
+  session_id: string;
+  image_path: string;
+  extracted_text: string;
+  engine: string;
+  created_ts: number;
+}
+
+export interface ContactMomentItem {
+  tid: string;
+  contact_id: string;
+  contact_name: string;
+  circle: CircleTier;
+  timestamp: number;
+  time_str: string;
+  content: string;
+  links: string[];
+}
+
+export interface ProviderPresetItem {
+  preset_id: string;
+  slot: ProviderSlotId;
+  label: string;
+  region_tag: string;
+  provider_type: ProviderProtocol;
+  base_url: string;
+  default_model: string;
+  recommended_models: string[];
+  env_var_hint: string;
+}
+
+export interface PersonalAgentPersona {
+  owner_name: string;
+  role_title: string;
+  organization: string;
+  reply_style: string;
+  taboo_redlines: string;
+  focus_priorities: string;
+  updated_ts: number;
+}
+
+export interface PersonalBriefReport {
+  generated_at: string;
+  headline: string;
+  pending_confirmations: string[];
+  urgent_commitments: string[];
+  relationship_signals: string[];
+  conflict_warnings: string[];
+  markdown_digest: string;
 }
 
 export interface AgentSkillSummary {

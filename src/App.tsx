@@ -47,10 +47,12 @@ import type {
   ChatSession,
   CircleTier,
   CloudCatalog,
+  ContactMomentItem,
   CrmQuoteDeliveryReceipt,
   DaemonRuntimeStatus,
   DegradationKind,
   HybridSearchResponse,
+  ImageOcrRecord,
   MaterialAsset,
   MaterialKind,
   MaterialStageResult,
@@ -58,9 +60,13 @@ import type {
   MemoryProfile,
   MessageSpan,
   NormalizedMessage,
+  PersonalAgentPersona,
+  PersonalBriefReport,
   ProactiveItem,
   ProactiveKind,
   ProactiveSettings,
+  ProviderPresetItem,
+  ProviderProtocol,
   ProviderSlotId,
   PublicProviderSettings,
   SelfHealingError,
@@ -148,6 +154,7 @@ interface ProviderDraftState {
   providers: Record<
     ProviderSlotId,
     {
+      type: ProviderProtocol;
       base_url: string;
       model: string;
       api_key_env: string;
@@ -164,19 +171,32 @@ interface ProviderDraftState {
   };
 }
 
+function richCardBadgeLabel(displayText: string): string | null {
+  if (displayText.startsWith("[小程序")) return "微信小程序";
+  if (displayText.startsWith("[公众号链接") || displayText.startsWith("[链接]")) return "公众号 / 链接";
+  if (displayText.startsWith("[视频号")) return "微信视频号";
+  if (displayText.startsWith("[微信转账")) return "微信转账";
+  if (displayText.startsWith("[位置]")) return "位置信息";
+  if (displayText.startsWith("[名片推荐]")) return "名片推荐";
+  if (displayText.startsWith("[图片文字]")) return "端侧图文字";
+  if (displayText.startsWith("[合并转发展开")) return "合并转发已展开";
+  if (displayText.startsWith("[语音转文字]")) return "端侧语音转写";
+  return null;
+}
+
 const PROVIDER_META: Record<
   ProviderSlotId,
   { title: string; hint: string; urlPlaceholder: string; modelPlaceholder: string }
 > = {
   local: {
     title: "本机离线处理（默认推荐）",
-    hint: "留空地址即运行内置确定性规则引擎，数据不出本机；也可填本机回环推理地址（如 http://127.0.0.1:11434）。",
-    urlPlaceholder: "留空使用内置规则引擎，或填 http://127.0.0.1:11434",
+    hint: "留空地址即运行内置确定性规则引擎，数据不出本机；也支持 LM Studio、llama.cpp、vLLM、Magpie 等本机回环端点。",
+    urlPlaceholder: "留空使用内置规则引擎，或填 http://127.0.0.1:1234/v1",
     modelPlaceholder: "local-rule-v2",
   },
   byok: {
     title: "自有模型接口（BYO-Key）",
-    hint: "支持 DeepSeek、通义千问、OpenRouter、Together、vLLM、LM Studio 等任意 OpenAI 兼容接口；出站前自动脱敏手机号、卡号与密钥。",
+    hint: "内置 DeepSeek、阿里云百炼通义千问、Moonshot Kimi、火山方舟豆包、智谱 GLM、硅基流动等中国主流模型一键预设；出站前自动脱敏手机号、卡号与密钥。",
     urlPlaceholder: "https://api.deepseek.com/v1",
     modelPlaceholder: "deepseek-chat",
   },
@@ -193,6 +213,7 @@ function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState {
     active: ps.active,
     providers: {
       local: {
+        type: ps.providers.local.provider_type ?? "ollama",
         base_url: ps.providers.local.base_url,
         model: ps.providers.local.model,
         api_key_env: ps.providers.local.api_key_env,
@@ -200,6 +221,7 @@ function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState {
         clear_key: false,
       },
       byok: {
+        type: ps.providers.byok.provider_type ?? "openai",
         base_url: ps.providers.byok.base_url,
         model: ps.providers.byok.model,
         api_key_env: ps.providers.byok.api_key_env,
@@ -207,6 +229,7 @@ function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState {
         clear_key: false,
       },
       cloud: {
+        type: ps.providers.cloud.provider_type ?? "openai",
         base_url: ps.providers.cloud.base_url,
         model: ps.providers.cloud.model,
         api_key_env: ps.providers.cloud.api_key_env,
@@ -418,6 +441,17 @@ export function App(): ReactElement {
   const [newMemSubtitle, setNewMemSubtitle] = useState<string>("");
   const [newMemSummary, setNewMemSummary] = useState<string>("");
   const [newMemNotes, setNewMemNotes] = useState<string>("");
+  const [providerPresets, setProviderPresets] = useState<ProviderPresetItem[]>([]);
+  const [agentPersona, setAgentPersona] = useState<PersonalAgentPersona>({
+    owner_name: "我",
+    role_title: "业务负责人",
+    organization: "",
+    reply_style: "简练直接、自然真人微信口吻、先给结论再列关键点、绝不用客服套话",
+    taboo_redlines: "涉及报价折扣、合同签署、税务申报、付款转账一律停在待确认步，绝不擅自承诺",
+    focus_priorities: "高优客户交付、商机跟进、重要承诺不漏单",
+    updated_ts: 0,
+  });
+  const [personalBrief, setPersonalBrief] = useState<PersonalBriefReport | null>(null);
   const [settingsSessionQuery, setSettingsSessionQuery] = useState("");
   const [subscriptions, setSubscriptions] = useState<WatchSubscription[]>([]);
   const [materials, setMaterials] = useState<MaterialAsset[]>([]);
@@ -602,6 +636,10 @@ export function App(): ReactElement {
     setSettings(d.settings);
     setProviderSettings(d.provider_settings);
     setProviderDraft(toProviderDraft(d.provider_settings));
+    setProviderPresets(d.provider_presets ?? []);
+    if (d.agent_persona) {
+      setAgentPersona(d.agent_persona);
+    }
     setEntries(d.entries ?? []);
     if ((d.entries ?? []).length > 0) {
       setExpandedEntryId(d.entries[0].id);
@@ -1201,7 +1239,12 @@ export function App(): ReactElement {
   };
 
   const handleStageAgentHandoff = async (
-    mode: "copy_reply" | "clipboard_file" | "reveal_finder" | "activate_wechat",
+    mode:
+      | "copy_reply"
+      | "clipboard_file"
+      | "reveal_finder"
+      | "activate_wechat"
+      | "bundle_handoff",
     text?: string,
     filePath?: string,
     activateWechat = false,
@@ -1794,11 +1837,18 @@ export function App(): ReactElement {
     setTodos((prev) => prev.filter((t) => t.todo_id !== todoId));
   };
 
-  const handlePushTodo = async (todoId: string, target: "feishu" | "notion") => {
+  const handlePushTodo = async (
+    todoId: string,
+    target: "feishu" | "notion" | "wecom" | "dingtalk",
+  ) => {
     const hasConfiguredUrl =
       target === "feishu"
         ? Boolean(settings?.feishu_webhook_url.trim())
-        : Boolean(settings?.notion_webhook_url.trim());
+        : target === "notion"
+          ? Boolean(settings?.notion_webhook_url.trim())
+          : target === "wecom"
+            ? Boolean(settings?.wecom_webhook_url?.trim())
+            : Boolean(settings?.dingtalk_webhook_url?.trim());
 
     setBusyAction(`push-${todoId}-${target}`);
     const res = await callBackendRpc<{ receipt: WebhookReceipt; todo: ActionTodo }>(
@@ -1818,6 +1868,178 @@ export function App(): ReactElement {
     setErrorState(null);
     setLastReceipt(res.data.receipt);
     setTodos((prev) => prev.map((t) => (t.todo_id === todoId ? res.data.todo : t)));
+  };
+
+  const handleExportTodoIcs = async (todoId: string) => {
+    setBusyAction(`ics-${todoId}`);
+    const res = await callBackendRpc<{
+      calendar: { ics_path: string; title: string; hint: string };
+    }>("export_todo_ics", { todo_id: todoId, open_in_finder: true });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setNoticeBanner(`${res.data.calendar.hint}（${res.data.calendar.ics_path}）`);
+  };
+
+  const handleSavePersona = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setBusyAction("save-persona");
+    const res = await callBackendRpc<{ persona: PersonalAgentPersona }>("save_agent_persona", {
+      persona: agentPersona,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setAgentPersona(res.data.persona);
+    setNoticeBanner("分身主理人设定与回复边界已保存，将在后续每次对话与自主执行中自动遵循。");
+  };
+
+  const handleGeneratePersonalBrief = async () => {
+    setBusyAction("personal-brief");
+    const res = await callBackendRpc<{ brief: PersonalBriefReport }>(
+      "generate_personal_brief",
+      {},
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setPersonalBrief(res.data.brief);
+    setNoticeBanner("已生成今日分身简报（已自动过滤家人私密圈层）。");
+  };
+
+  const handlePushPersonalBrief = async (target: "feishu" | "wecom" | "dingtalk") => {
+    const hasUrl =
+      target === "feishu"
+        ? Boolean(settings?.feishu_webhook_url.trim())
+        : target === "wecom"
+          ? Boolean(settings?.wecom_webhook_url?.trim())
+          : Boolean(settings?.dingtalk_webhook_url?.trim());
+    setBusyAction(`brief-push-${target}`);
+    const res = await callBackendRpc<{
+      brief: PersonalBriefReport;
+      receipt: WebhookReceipt;
+    }>("push_personal_brief", { target, dry_run: !hasUrl });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setPersonalBrief(res.data.brief);
+    setLastReceipt(res.data.receipt);
+  };
+
+  const handleCompleteAgentTask = async (taskId: string) => {
+    setBusyAction(`agent-complete-${taskId}`);
+    const res = await callBackendRpc<{
+      task: AgentTask;
+      tasks: AgentTask[];
+      proactive_items?: ProactiveItem[];
+    }>("agent_task_complete", { task_id: taskId });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setAgentTasks(res.data.tasks);
+    if (res.data.proactive_items) {
+      setProactiveItems(res.data.proactive_items);
+    }
+    setNoticeBanner("已标记该分身成果完成并同步消警对应会话提醒。");
+  };
+
+  const handleExtractImageText = async (messageId: string) => {
+    setBusyAction(`ocr-${messageId}`);
+    const res = await callBackendRpc<{ record: ImageOcrRecord; message: NormalizedMessage }>(
+      "extract_image_text",
+      { message_id: messageId },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setChannelSpans((prev) =>
+      prev.map((sp) => ({
+        ...sp,
+        messages: sp.messages.map((m) =>
+          m.message_id === messageId ? res.data.message : m,
+        ),
+      })),
+    );
+    setNoticeBanner(`端侧离线识图完成（${res.data.record.engine}），图中文字已同步写入检索库。`);
+  };
+
+  const handleSyncWechatFavorites = async () => {
+    setBusyAction("sync-favorites");
+    const res = await callBackendRpc<{ imported: number; materials: MaterialAsset[] }>(
+      "sync_wechat_favorites",
+      { limit: 30 },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setMaterials(res.data.materials);
+    setNoticeBanner(
+      res.data.imported > 0
+        ? `已从微信收藏夹只读导入 ${res.data.imported} 份资料至随手弹药库。`
+        : "本机微信收藏夹暂未发现可导入的新增文字或文章条目。",
+    );
+  };
+
+  const handleSyncContactMoments = async (sessionId: string) => {
+    setBusyAction(`moments-${sessionId}`);
+    const res = await callBackendRpc<{
+      synced: number;
+      moments: ContactMomentItem[];
+      memories: MemoryProfile[];
+    }>("sync_contact_moments", { session_id: sessionId, limit: 6 });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setMemoryProfiles(res.data.memories);
+    setNoticeBanner(
+      res.data.synced > 0
+        ? `已刷新该联系人近期 ${res.data.synced} 条朋友圈动态（仅限已授权非家人会话）。`
+        : "暂未在本机朋友圈快照中检索到该联系人近期动态。",
+    );
+  };
+
+  const applyProviderPreset = (preset: ProviderPresetItem) => {
+    if (!providerDraft) return;
+    const slot = preset.slot;
+    const current = providerDraft.providers[slot];
+    setProviderDraft({
+      ...providerDraft,
+      active: slot,
+      providers: {
+        ...providerDraft.providers,
+        [slot]: {
+          ...current,
+          type: preset.provider_type,
+          base_url: preset.base_url,
+          model: preset.default_model,
+          api_key_env: preset.env_var_hint || current.api_key_env,
+        },
+      },
+    });
   };
 
   const handleRunHybridSearch = async (e?: FormEvent, overrideChannelId?: string) => {
@@ -3004,10 +3226,24 @@ export function App(): ReactElement {
                 <section className="surface-card" data-testid="agent-quick-command">
                   <div className="card-header">
                     <h2 className="card-title">吩咐你的微信分身</h2>
-                    <span className="muted-copy">
-                      自动带上相关人物与事项长期记忆、微信原话附件及匹配本机技能
-                    </span>
+                    <div className="topbar-row">
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        data-testid="generate-personal-brief-btn"
+                        disabled={busyAction === "personal-brief"}
+                        onClick={() => void handleGeneratePersonalBrief()}
+                      >
+                        <IconRefresh size={16} />
+                        <span>
+                          {busyAction === "personal-brief" ? "生成中" : "生成今日分身简报"}
+                        </span>
+                      </button>
+                    </div>
                   </div>
+                  <p className="muted-copy">
+                    自动带上主理人风格设定、相关人物与事项长期记忆、微信原话附件及匹配本机技能
+                  </p>
                   <form className="search-bar" onSubmit={(e) => void handleQuickCommandSubmit(e)}>
                     <div className="search-input-wrap">
                       <label htmlFor="quick-agent-cmd" className="visually-hidden">
@@ -3031,6 +3267,137 @@ export function App(): ReactElement {
                       <span>{busyAction === "quick-command" ? "派发中" : "交给分身"}</span>
                     </button>
                   </form>
+                  <details className="entry-details" data-testid="agent-persona-panel">
+                    <summary className="entry-summary">
+                      <div className="skill-chip-strip">
+                        <span className="field-label">分身主理人设定与回复风格</span>
+                        <span className="tag-badge tag-accent">
+                          {agentPersona.owner_name || "我"} · {agentPersona.role_title || "主理人"}
+                        </span>
+                      </div>
+                    </summary>
+                    <form
+                      className="form-stack entry-body"
+                      onSubmit={(e) => void handleSavePersona(e)}
+                    >
+                      <div className="inline-form-grid">
+                        <div className="field-group">
+                          <label htmlFor="persona-owner-name" className="field-label">
+                            主理人称呼
+                          </label>
+                          <input
+                            id="persona-owner-name"
+                            type="text"
+                            className="text-input"
+                            value={agentPersona.owner_name}
+                            onChange={(e) =>
+                              setAgentPersona({ ...agentPersona, owner_name: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="persona-role-title" className="field-label">
+                            身份角色
+                          </label>
+                          <input
+                            id="persona-role-title"
+                            type="text"
+                            className="text-input"
+                            value={agentPersona.role_title}
+                            onChange={(e) =>
+                              setAgentPersona({ ...agentPersona, role_title: e.target.value })
+                            }
+                          />
+                        </div>
+                      </div>
+                      <div className="field-group">
+                        <label htmlFor="persona-reply-style" className="field-label">
+                          微信回复语气偏好（分身拟稿自动遵循）
+                        </label>
+                        <input
+                          id="persona-reply-style"
+                          type="text"
+                          className="text-input"
+                          value={agentPersona.reply_style}
+                          onChange={(e) =>
+                            setAgentPersona({ ...agentPersona, reply_style: e.target.value })
+                          }
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label htmlFor="persona-taboo-redlines" className="field-label">
+                          不可越界红线（必停在人工确认步）
+                        </label>
+                        <input
+                          id="persona-taboo-redlines"
+                          type="text"
+                          className="text-input"
+                          value={agentPersona.taboo_redlines}
+                          onChange={(e) =>
+                            setAgentPersona({ ...agentPersona, taboo_redlines: e.target.value })
+                          }
+                        />
+                      </div>
+                      <div className="topbar-row">
+                        <button
+                          type="submit"
+                          className="btn btn-primary btn-compact"
+                          disabled={busyAction === "save-persona"}
+                        >
+                          {busyAction === "save-persona" ? "保存中" : "保存分身设定"}
+                        </button>
+                      </div>
+                    </form>
+                  </details>
+                  {personalBrief && (
+                    <div className="brief-card" data-testid="personal-brief-card">
+                      <div className="card-header">
+                        <span className="field-label">{personalBrief.headline}</span>
+                        <div className="handoff-actions">
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            onClick={() =>
+                              void handleStageAgentHandoff(
+                                "copy_reply",
+                                personalBrief.markdown_digest,
+                                undefined,
+                                false,
+                              )
+                            }
+                          >
+                            <IconCopy size={16} />
+                            <span>复制简报</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busyAction === "brief-push-feishu"}
+                            onClick={() => void handlePushPersonalBrief("feishu")}
+                          >
+                            推飞书
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busyAction === "brief-push-wecom"}
+                            onClick={() => void handlePushPersonalBrief("wecom")}
+                          >
+                            推企微
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busyAction === "brief-push-dingtalk"}
+                            onClick={() => void handlePushPersonalBrief("dingtalk")}
+                          >
+                            推钉钉
+                          </button>
+                        </div>
+                      </div>
+                      <pre className="raw-pre">{personalBrief.markdown_digest}</pre>
+                    </div>
+                  )}
                   {agentSkills.length > 0 && (
                     <details className="entry-details">
                       <summary className="entry-summary">
@@ -4291,43 +4658,65 @@ export function App(): ReactElement {
                             </ul>
                           ) : (
                             <div className="span-msg-list">
-                              {span.messages.map((msg, idx) => (
-                                <div key={msg.message_id} className="span-msg-row">
-                                  <div className="span-msg-body">
-                                    <span className="field-label">{msg.sender_name}</span>{" "}
-                                    <span className="mono muted-copy">
-                                      {formatClock(msg.timestamp)}
-                                    </span>
-                                    <p className="body-copy msg-prewrap">{msg.display_text}</p>
+                              {span.messages.map((msg, idx) => {
+                                const richBadge = richCardBadgeLabel(msg.display_text);
+                                return (
+                                  <div key={msg.message_id} className="span-msg-row">
+                                    <div className="span-msg-body">
+                                      <span className="field-label">{msg.sender_name}</span>{" "}
+                                      <span className="mono muted-copy">
+                                        {formatClock(msg.timestamp)}
+                                      </span>
+                                      {richBadge && (
+                                        <>
+                                          {" "}
+                                          <span className="tag-badge tag-accent">{richBadge}</span>
+                                        </>
+                                      )}
+                                      <p className="body-copy msg-prewrap">{msg.display_text}</p>
+                                    </div>
+                                    {msg.degradation === "voice_untranscribed" && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-compact"
+                                        disabled={busyAction === `voice-${msg.message_id}`}
+                                        onClick={() =>
+                                          void handleTranscribeVoiceMessage(msg.message_id)
+                                        }
+                                      >
+                                        {busyAction === `voice-${msg.message_id}`
+                                          ? "转写中"
+                                          : "本机离线转写"}
+                                      </button>
+                                    )}
+                                    {(msg.msg_type === "image" ||
+                                      msg.degradation === "image_encrypted") && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-compact"
+                                        disabled={busyAction === `ocr-${msg.message_id}`}
+                                        onClick={() => void handleExtractImageText(msg.message_id)}
+                                      >
+                                        {busyAction === `ocr-${msg.message_id}`
+                                          ? "识图中"
+                                          : "提取图中文字"}
+                                      </button>
+                                    )}
+                                    {idx >= 1 && !isFamilySpan && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-compact"
+                                        disabled={busyAction === `split-${msg.message_id}`}
+                                        onClick={() =>
+                                          void handleSplitSpan(span.span_id, msg.message_id)
+                                        }
+                                      >
+                                        从本句拆出话轮
+                                      </button>
+                                    )}
                                   </div>
-                                  {msg.degradation === "voice_untranscribed" && (
-                                    <button
-                                      type="button"
-                                      className="btn btn-compact"
-                                      disabled={busyAction === `voice-${msg.message_id}`}
-                                      onClick={() =>
-                                        void handleTranscribeVoiceMessage(msg.message_id)
-                                      }
-                                    >
-                                      {busyAction === `voice-${msg.message_id}`
-                                        ? "转写中"
-                                        : "本机离线转写"}
-                                    </button>
-                                  )}
-                                  {idx >= 1 && !isFamilySpan && (
-                                    <button
-                                      type="button"
-                                      className="btn btn-compact"
-                                      disabled={busyAction === `split-${msg.message_id}`}
-                                      onClick={() =>
-                                        void handleSplitSpan(span.span_id, msg.message_id)
-                                      }
-                                    >
-                                      从本句拆出话轮
-                                    </button>
-                                  )}
-                                </div>
-                              ))}
+                                );
+                              })}
                             </div>
                           )}
 
@@ -4614,10 +5003,36 @@ export function App(): ReactElement {
                                     <IconFolder size={16} />
                                     <span>检测产出文件</span>
                                   </button>
+                                  {task.status === "needs_confirmation" && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-compact"
+                                      disabled={busyAction === `agent-complete-${task.task_id}`}
+                                      onClick={() => void handleCompleteAgentTask(task.task_id)}
+                                    >
+                                      {busyAction === `agent-complete-${task.task_id}`
+                                        ? "更新中"
+                                        : "已回传并标记完成"}
+                                    </button>
+                                  )}
                                 </div>
                                 {(taskDeliverables[task.task_id]?.artifact_paths?.length ?? 0) >
                                   0 && (
                                   <div className="handoff-actions">
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary btn-compact"
+                                      onClick={() =>
+                                        void handleStageAgentHandoff(
+                                          "bundle_handoff",
+                                          extractSuggestedReply(task.result) ?? task.result.trim(),
+                                          taskDeliverables[task.task_id].artifact_paths[0],
+                                          true,
+                                        )
+                                      }
+                                    >
+                                      组合回传（复制回复并定位文件）
+                                    </button>
                                     {taskDeliverables[task.task_id].artifact_paths.map((fp) => {
                                       const base = fp.split("/").pop() ?? fp;
                                       return (
@@ -5269,6 +5684,26 @@ export function App(): ReactElement {
                             </div>
                           )}
 
+                          {(prof.conflict_alerts?.length ?? 0) > 0 && (
+                            <div className="warning-note" role="alert">
+                              {prof.conflict_alerts?.join("；")}
+                            </div>
+                          )}
+
+                          {!isFamily && (prof.recent_moments?.length ?? 0) > 0 && (
+                            <div className="section-block">
+                              <span className="field-label">近期朋友圈动态（破冰参考）</span>
+                              <ul className="decision-box">
+                                {prof.recent_moments?.slice(0, 3).map((mom, idx) => (
+                                  <li key={`${prof.memory_id}-mom-${idx}`} className="decision-item">
+                                    <span className="status-dot" aria-hidden="true" />
+                                    <span>{mom}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
                           <div className="memory-notes-row">
                             <label
                               htmlFor={`mem-note-${prof.memory_id}`}
@@ -5307,6 +5742,24 @@ export function App(): ReactElement {
                             >
                               带着此记忆吩咐分身
                             </button>
+                            {!isFamily &&
+                              prof.kind === "person" &&
+                              prof.linked_session_ids.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="btn btn-compact"
+                                  disabled={
+                                    busyAction === `moments-${prof.linked_session_ids[0]}`
+                                  }
+                                  onClick={() =>
+                                    void handleSyncContactMoments(prof.linked_session_ids[0])
+                                  }
+                                >
+                                  {busyAction === `moments-${prof.linked_session_ids[0]}`
+                                    ? "同步中"
+                                    : "刷新朋友圈动态"}
+                                </button>
+                              )}
                             <button
                               type="button"
                               className="btn btn-compact"
@@ -5335,7 +5788,21 @@ export function App(): ReactElement {
                 <section className="surface-card" data-testid="materials-vault-panel">
                   <div className="card-header">
                     <h2 className="card-title">随手资料弹药库（秒找秒发）</h2>
-                    <span className="mono muted-copy">已索引 {materials.length} 份资料</span>
+                    <div className="topbar-row">
+                      <span className="mono muted-copy">已索引 {materials.length} 份资料</span>
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        data-testid="sync-favorites-btn"
+                        disabled={busyAction === "sync-favorites"}
+                        onClick={() => void handleSyncWechatFavorites()}
+                      >
+                        <IconRefresh size={16} />
+                        <span>
+                          {busyAction === "sync-favorites" ? "导入中" : "一键导入微信收藏夹"}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                   <p className="muted-copy">
                     需要发公司介绍、案例 PDF、报价说明或标准话术时，输入关键词秒找，支持一键装填系统剪贴板直接粘贴发送。
@@ -6138,7 +6605,23 @@ export function App(): ReactElement {
                           disabled={busyAction === `push-${todo.todo_id}-feishu`}
                         >
                           <IconSendExternal size={16} />
-                          <span>推送飞书多维表格</span>
+                          <span>推送飞书</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-compact"
+                          onClick={() => void handlePushTodo(todo.todo_id, "wecom")}
+                          disabled={busyAction === `push-${todo.todo_id}-wecom`}
+                        >
+                          <span>推送企微</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-compact"
+                          onClick={() => void handlePushTodo(todo.todo_id, "dingtalk")}
+                          disabled={busyAction === `push-${todo.todo_id}-dingtalk`}
+                        >
+                          <span>推送钉钉</span>
                         </button>
                         <button
                           type="button"
@@ -6148,6 +6631,14 @@ export function App(): ReactElement {
                         >
                           <IconSendExternal size={16} />
                           <span>推送 Notion</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-compact"
+                          onClick={() => void handleExportTodoIcs(todo.todo_id)}
+                          disabled={busyAction === `ics-${todo.todo_id}`}
+                        >
+                          <span>{busyAction === `ics-${todo.todo_id}` ? "导出中" : "加入日历"}</span>
                         </button>
                         <button
                           type="button"
@@ -6449,6 +6940,58 @@ export function App(): ReactElement {
                         <span>{meta.title}</span>
                       </label>
                       <span className="field-hint">{meta.hint}</span>
+
+                      {providerPresets.filter((p) => p.slot === slotId).length > 0 && (
+                        <div className="preset-chip-strip" data-testid={`presets-${slotId}`}>
+                          <span className="field-label">一键预设：</span>
+                          {providerPresets
+                            .filter((p) => p.slot === slotId)
+                            .map((preset) => (
+                              <button
+                                key={preset.preset_id}
+                                type="button"
+                                className="btn btn-compact"
+                                title={`${preset.base_url || "内置规则引擎"} · ${preset.default_model}`}
+                                onClick={() => applyProviderPreset(preset)}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                        </div>
+                      )}
+
+                      {slotId === "local" && (
+                        <div className="field-group">
+                          <label htmlFor="prov-proto-local" className="field-label">
+                            本机回环接口协议
+                          </label>
+                          <div className="select-wrap">
+                            <select
+                              id="prov-proto-local"
+                              className="select-control"
+                              value={draft.type}
+                              onChange={(e) =>
+                                setProviderDraft({
+                                  ...providerDraft,
+                                  providers: {
+                                    ...providerDraft.providers,
+                                    local: {
+                                      ...draft,
+                                      type: e.target.value as ProviderProtocol,
+                                    },
+                                  },
+                                })
+                              }
+                            >
+                              <option value="ollama">本机原生接口（/api/chat）</option>
+                              <option value="openai">
+                                OpenAI 兼容回环（LM Studio / llama.cpp / vLLM / Magpie）
+                              </option>
+                            </select>
+                            <IconChevronDown size={16} className="select-chevron" />
+                          </div>
+                        </div>
+                      )}
 
                       <div className="field-group">
                         <label htmlFor={`prov-url-${slotId}`} className="field-label">
@@ -6809,6 +7352,42 @@ export function App(): ReactElement {
                 <IconAlert size={16} />
                 <span>请输入合法的 https:// Notion 连接器地址，或留空使用预览模式。</span>
               </div>
+            </div>
+
+            <div className="field-group">
+              <label htmlFor="wecom-webhook-input" className="field-label">
+                企业微信群机器人 Webhook 地址（可选）
+              </label>
+              <span className="field-hint">
+                留空时点击「推送企微」或「推企微」执行本地载荷预览；填入 https://qyapi.weixin.qq.com/... 后执行真实投递。
+              </span>
+              <input
+                id="wecom-webhook-input"
+                type="url"
+                className="text-input"
+                placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+                value={settings.wecom_webhook_url ?? ""}
+                onChange={(e) => setSettings({ ...settings, wecom_webhook_url: e.target.value })}
+              />
+            </div>
+
+            <div className="field-group">
+              <label htmlFor="dingtalk-webhook-input" className="field-label">
+                钉钉自定义机器人 Webhook 地址（可选）
+              </label>
+              <span className="field-hint">
+                留空时点击「推送钉钉」或「推钉钉」执行本地载荷预览；填入 https://oapi.dingtalk.com/... 后执行真实投递。
+              </span>
+              <input
+                id="dingtalk-webhook-input"
+                type="url"
+                className="text-input"
+                placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
+                value={settings.dingtalk_webhook_url ?? ""}
+                onChange={(e) =>
+                  setSettings({ ...settings, dingtalk_webhook_url: e.target.value })
+                }
+              />
             </div>
 
             {proactiveSettings && (
