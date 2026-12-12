@@ -151,6 +151,16 @@ function resolveCodesignIdentity() {
   const explicit = (process.env.WESLACK_CODESIGN_IDENTITY || "").trim();
   if (explicit) return explicit;
   const preferred = "WeSlack Local Signer";
+  const localKeychain = join(homedir(), "Library", "Keychains", "weslack-codesign.keychain-db");
+  if (existsSync(localKeychain)) {
+    try {
+      execFileSync("/usr/bin/security", ["unlock-keychain", "-p", "", localKeychain], {
+        stdio: "ignore",
+      });
+    } catch {
+      // 钥匙串若被手动改过密码，留给 codesign 返回清晰报错
+    }
+  }
   try {
     const out = execFileSync("/usr/bin/security", ["find-identity", "-p", "codesigning"], {
       encoding: "utf8",

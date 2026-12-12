@@ -7,6 +7,10 @@ set -euo pipefail
 CERT_NAME="${WESLACK_CODESIGN_IDENTITY:-WeSlack Local Signer}"
 KEYCHAIN_PATH="$HOME/Library/Keychains/weslack-codesign.keychain-db"
 
+if [ -f "$KEYCHAIN_PATH" ]; then
+  security unlock-keychain -p "" "$KEYCHAIN_PATH" 2>/dev/null || true
+fi
+
 if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$CERT_NAME\""; then
   echo "[codesign] identity already ready: $CERT_NAME"
   exit 0
