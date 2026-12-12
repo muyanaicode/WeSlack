@@ -83,6 +83,20 @@ pub fn normalize_raw_message(raw: &RawChatMessage, segmented_terms: String) -> N
                 ("[图片消息·端侧未解密]".to_string(), DegradationKind::ImageEncrypted)
             }
         }
+        "miniprogram" | "article_link" | "video_channel" | "transfer" | "location"
+        | "contact_card" | "link_or_file" => {
+            if let Some(card) = crate::wechat_xml::parse_wechat_rich_card_xml(trimmed) {
+                (card.format_display(), DegradationKind::None)
+            } else {
+                let clean = strip_xml_noise(trimmed);
+                let fallback = if clean.is_empty() {
+                    "[微信生态卡片摘要]".to_string()
+                } else {
+                    clean
+                };
+                (fallback, DegradationKind::None)
+            }
+        }
         _ => {
             if trimmed.contains("<recorditem") {
                 if let Some(unpacked) = crate::wechat_xml::parse_merged_forward_xml(trimmed) {
@@ -116,6 +130,8 @@ pub fn normalize_raw_message(raw: &RawChatMessage, segmented_terms: String) -> N
                         DegradationKind::None,
                     )
                 }
+            } else if let Some(card) = crate::wechat_xml::parse_wechat_rich_card_xml(trimmed) {
+                (card.format_display(), DegradationKind::None)
             } else {
                 let clean = strip_xml_noise(trimmed);
                 let fallback = if clean.is_empty() {

@@ -1,5 +1,8 @@
 use crate::error::{Result, WeSlackError};
-use crate::models::{ContactEntry, RawChatMessage, VaultDatabaseItem, VaultStatusReport};
+use crate::models::{
+    CircleTier, ContactEntry, ContactMomentItem, RawChatMessage, VaultDatabaseItem,
+    VaultStatusReport,
+};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -351,9 +354,11 @@ impl WechatVaultAdapter {
 
             let msg_type = classify_vault_msg_type(base_type, sub_type, &content);
             let idx = out.len();
-            if base_type == 49
-                && (matches!(sub_type, 19 | 24 | 57) || content.contains("聊天记录"))
-            {
+            let needs_rich_xml = matches!(base_type, 42 | 48)
+                || (base_type == 49
+                    && (matches!(sub_type, 5 | 19 | 24 | 33 | 36 | 51 | 57 | 2000 | 2001)
+                        || content.contains("聊天记录")));
+            if needs_rich_xml {
                 if let Ok(lid) = local_id.parse::<i64>() {
                     rich_targets.push((idx, db_tag.to_string(), lid, sub_type));
                 }
@@ -436,6 +441,9 @@ impl WechatVaultAdapter {
                         out[idx].quoted_sender = Some(sender);
                         out[idx].quoted_preview = Some(preview);
                     }
+                } else if let Some(card) = crate::wechat_xml::parse_wechat_rich_card_xml(&xml) {
+                    out[idx].msg_type = card.card_kind;
+                    out[idx].content = xml;
                 }
             }
         }
@@ -483,6 +491,338 @@ impl WechatVaultAdapter {
             .filter(|c| !c.contact_id.is_empty())
             .collect())
     }
+
+    /// 只读读取本机微信收藏夹条目（优先 `wechat-vault favorites --format json`，离线/无 CLI 回退只读 `favorite/favorite.db`）。
+    pub fn fetch_favorites(&self, limit: usize, query: Option<&str>) -> Result<Vec<VaultFavoriteItem>> {
+        let lim = limit.clamp(1, 200);
+        if self.is_installed() && self.windows_snapshot_dir.is_none() {
+            let lim_str = lim.to_string();
+            let mut args = vec!["favorites", "--limit", &lim_str, "--format", "json"];
+            if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+                args.push("--query");
+                args.push(q);
+            }
+            if let Ok(raw) = self.run_vault(&args, false) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(arr) = val.get("favorites").and_then(|v| v.as_array()) {
+                        let items: Vec<VaultFavoriteItem> = arr
+                            .iter()
+                            .filter_map(|item| {
+                                let summary = item
+                                    .get("summary")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if summary.is_empty() {
+                                    return None;
+                                }
+                                Some(VaultFavoriteItem {
+                                    fav_id: item
+                                        .get("id")
+                                        .map(|v| v.to_string().trim_matches('"').to_string())
+                                        .unwrap_or_default(),
+                                    fav_type: item
+                                        .get("type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("收藏")
+                                        .to_string(),
+                                    time_str: item
+                                        .get("time")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    summary,
+                                    from_name: item
+                                        .get("from")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    source_chat: item
+                                        .get("source_chat")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                })
+                            })
+                            .collect();
+                        if !items.is_empty() {
+                            return Ok(items);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 只读直接解析 decrypted_dir/favorite/favorite.db（零写、支持离线与测试库）
+        let Some(dec_dir) = resolve_decrypted_vault_dir(self.decrypted_dir_override.as_deref()) else {
+            return Ok(Vec::new());
+        };
+        let fav_db = dec_dir.join("favorite/favorite.db");
+        if !fav_db.is_file() {
+            return Ok(Vec::new());
+        }
+        let Ok(conn) = Connection::open_with_flags(&fav_db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            return Ok(Vec::new());
+        };
+        let q_filter = query.map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT local_id, type, update_time, content, fromusr, realchatname
+             FROM fav_db_item ORDER BY update_time DESC LIMIT ?1",
+        ) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        if let Ok(rows) = stmt.query_map([lim as i64 * 2], |r| {
+            Ok((
+                r.get::<_, i64>(0).unwrap_or(0),
+                r.get::<_, i64>(1).unwrap_or(0),
+                r.get::<_, i64>(2).unwrap_or(0),
+                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (lid, ftype, ts, xml, from_usr, src_chat) = row;
+                let summary = parse_favorite_xml_summary(&xml, ftype);
+                if summary.is_empty() {
+                    continue;
+                }
+                if !q_filter.is_empty() && !summary.to_lowercase().contains(&q_filter) {
+                    continue;
+                }
+                let fav_type = match ftype {
+                    1 => "文字",
+                    2 => "图片",
+                    5 => "文章链接",
+                    19 => "聊天记录",
+                    20 => "视频号",
+                    _ => "微信收藏",
+                }
+                .to_string();
+                let time_str = chrono::DateTime::from_timestamp(ts, 0)
+                    .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                out.push(VaultFavoriteItem {
+                    fav_id: lid.to_string(),
+                    fav_type,
+                    time_str,
+                    summary,
+                    from_name: from_usr,
+                    source_chat: src_chat,
+                });
+                if out.len() >= lim {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 只读读取指定白名单联系人的近期朋友圈动态（仅在调用方通过白名单与非家人圈层门控后调用）。
+    pub fn fetch_contact_moments(
+        &self,
+        username: &str,
+        contact_name: &str,
+        circle: CircleTier,
+        limit: usize,
+    ) -> Result<Vec<ContactMomentItem>> {
+        let lim = limit.clamp(1, 30);
+        if self.is_installed() && self.windows_snapshot_dir.is_none() {
+            let lim_str = lim.to_string();
+            let args = vec![
+                "moments",
+                "--username",
+                username,
+                "--limit",
+                &lim_str,
+                "--format",
+                "json",
+            ];
+            if let Ok(raw) = self.run_vault(&args, false) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let arr = val
+                        .get("moments")
+                        .or_else(|| val.get("posts"))
+                        .and_then(|v| v.as_array());
+                    if let Some(posts) = arr {
+                        let mut out = Vec::new();
+                        for p in posts {
+                            let content = p
+                                .get("content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if content.is_empty() {
+                                continue;
+                            }
+                            let tid = p
+                                .get("tid")
+                                .map(|v| v.to_string().trim_matches('"').to_string())
+                                .unwrap_or_default();
+                            let ts = p.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let time_str = p
+                                .get("time")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let links: Vec<String> = p
+                                .get("links")
+                                .and_then(|v| v.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|x| x.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            out.push(ContactMomentItem {
+                                tid: if tid.is_empty() {
+                                    format!("sns-{}-{}", username, ts)
+                                } else {
+                                    tid
+                                },
+                                contact_id: username.to_string(),
+                                contact_name: contact_name.to_string(),
+                                circle,
+                                timestamp: ts,
+                                time_str,
+                                content,
+                                links,
+                            });
+                        }
+                        if !out.is_empty() {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 只读回退：解析 decrypted_dir/sns/sns.db 中的 SnsTimeLine
+        let Some(dec_dir) = resolve_decrypted_vault_dir(self.decrypted_dir_override.as_deref()) else {
+            return Ok(Vec::new());
+        };
+        let sns_db = dec_dir.join("sns/sns.db");
+        if !sns_db.is_file() {
+            return Ok(Vec::new());
+        }
+        let Ok(conn) = Connection::open_with_flags(&sns_db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            return Ok(Vec::new());
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT tid, user_name, content FROM SnsTimeLine WHERE user_name = ?1 LIMIT ?2",
+        ) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        if let Ok(rows) = stmt.query_map(rusqlite::params![username, lim as i64 * 2], |r| {
+            Ok((
+                r.get::<_, rusqlite::types::Value>(0)?,
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (tid_val, user, xml) = row;
+                let tid = match tid_val {
+                    rusqlite::types::Value::Text(s) => s,
+                    rusqlite::types::Value::Integer(i) => i.to_string(),
+                    _ => format!("sns-{}", out.len()),
+                };
+                let content = crate::wechat_xml::extract_tag_text(&xml, "contentDesc")
+                    .or_else(|| crate::wechat_xml::extract_tag_text(&xml, "title"))
+                    .unwrap_or_default();
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let ts = crate::wechat_xml::extract_tag_text(&xml, "createTime")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let time_str = if ts > 0 {
+                    chrono::DateTime::from_timestamp(ts, 0)
+                        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let mut links = Vec::new();
+                if let Some(u) = crate::wechat_xml::extract_tag_text(&xml, "contentUrl") {
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        links.push(u);
+                    }
+                }
+                out.push(ContactMomentItem {
+                    tid,
+                    contact_id: if user.is_empty() {
+                        username.to_string()
+                    } else {
+                        user
+                    },
+                    contact_name: contact_name.to_string(),
+                    circle,
+                    timestamp: ts,
+                    time_str,
+                    content,
+                    links,
+                });
+            }
+        }
+        out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        out.truncate(lim);
+        Ok(out)
+    }
+}
+
+fn parse_favorite_xml_summary(xml: &str, fav_type: i64) -> String {
+    if xml.trim().is_empty() {
+        return String::new();
+    }
+    if !xml.contains('<') {
+        return xml.trim().to_string();
+    }
+    match fav_type {
+        5 => {
+            let title = crate::wechat_xml::extract_tag_text(xml, "pagetitle")
+                .or_else(|| crate::wechat_xml::extract_tag_text(xml, "title"))
+                .unwrap_or_default();
+            let desc = crate::wechat_xml::extract_tag_text(xml, "pagedesc")
+                .or_else(|| crate::wechat_xml::extract_tag_text(xml, "desc"))
+                .unwrap_or_default();
+            if !title.is_empty() && !desc.is_empty() {
+                format!("{} — {}", title, desc)
+            } else if !title.is_empty() {
+                title
+            } else {
+                desc
+            }
+        }
+        20 => {
+            let nick = crate::wechat_xml::extract_tag_text(xml, "nickname").unwrap_or_default();
+            let desc = crate::wechat_xml::extract_tag_text(xml, "desc").unwrap_or_default();
+            if !nick.is_empty() && !desc.is_empty() {
+                format!("视频号 @{}：{}", nick, desc)
+            } else if !desc.is_empty() {
+                desc
+            } else {
+                nick
+            }
+        }
+        _ => crate::wechat_xml::extract_tag_text(xml, "desc")
+            .or_else(|| crate::wechat_xml::extract_tag_text(xml, "title"))
+            .unwrap_or_default(),
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VaultFavoriteItem {
+    pub fav_id: String,
+    pub fav_type: String,
+    pub time_str: String,
+    pub summary: String,
+    pub from_name: String,
+    pub source_chat: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -498,11 +838,21 @@ fn classify_vault_msg_type(base_type: u64, sub_type: u64, content: &str) -> Stri
     match base_type {
         3 => "image".to_string(),
         34 => "voice".to_string(),
+        42 => "contact_card".to_string(),
+        48 => "location".to_string(),
         49 => {
             if sub_type == 19 || sub_type == 24 || content.contains("聊天记录") {
                 "forward".to_string()
             } else if sub_type == 57 {
                 "quote".to_string()
+            } else if sub_type == 33 || sub_type == 36 {
+                "miniprogram".to_string()
+            } else if sub_type == 51 {
+                "video_channel".to_string()
+            } else if sub_type == 2000 || sub_type == 2001 {
+                "transfer".to_string()
+            } else if sub_type == 5 {
+                "article_link".to_string()
             } else {
                 "link_or_file".to_string()
             }

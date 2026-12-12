@@ -6,13 +6,17 @@
 
 use crate::error::Result;
 use crate::models::{
-    ChannelKind, CircleTier, MemoryEntityKind, MemoryProfile, TRIAGE_INBOX_CHANNEL_ID,
+    ChannelKind, CircleTier, MemoryEntityKind, MemoryProfile, PersonalAgentPersona,
+    PersonalBriefReport, ProactivePriority, TRIAGE_INBOX_CHANNEL_ID,
 };
 use crate::security::redact_sensitive_for_llm;
-use crate::storage::HybridStore;
+use crate::storage::{segment_for_fts, HybridStore};
 use crate::workspace_binding::find_binding_for_session;
+use regex::Regex;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::OnceLock;
 
 fn slug_hash(prefix: &str, seed: &str) -> String {
     let mut hasher = Sha256::new();
@@ -527,11 +531,18 @@ pub fn recall_memories_for_agent(
     };
 
     let all = store.list_memory_profiles(None, "", is_family_context, 120)?;
+    let now_ts = chrono::Utc::now().timestamp();
     let q_lower = query.trim().to_lowercase();
-    let q_terms: Vec<&str> = q_lower
+    let mut q_terms: Vec<String> = q_lower
         .split(|c: char| c.is_whitespace() || matches!(c, '，' | '。' | '、' | ',' | '.' | '？' | '?'))
         .filter(|t| t.chars().count() >= 2)
+        .map(str::to_string)
         .collect();
+    for seg in segment_for_fts(&q_lower).split_whitespace() {
+        if seg.chars().count() >= 2 && !q_terms.iter().any(|existing| existing == seg) {
+            q_terms.push(seg.to_string());
+        }
+    }
 
     let mut scored: Vec<(i32, MemoryProfile)> = Vec::new();
     for prof in all {
@@ -563,12 +574,15 @@ pub fn recall_memories_for_agent(
                 score += 60;
             }
             for term in &q_terms {
-                if hay.contains(term) {
+                if hay.contains(term.as_str()) {
                     score += 18;
                 }
             }
         }
         if score > 0 {
+            if now_ts.saturating_sub(prof.updated_ts) <= 7 * 24 * 3600 {
+                score += 12;
+            }
             scored.push((score, prof));
         }
     }
@@ -620,8 +634,280 @@ pub fn format_memories_for_prompt(profiles: &[MemoryProfile]) -> String {
         if let Some(ws) = p.workspace_path.as_deref().filter(|s| !s.trim().is_empty()) {
             out.push_str(&format!("  · 关联工作区：{}\n", ws));
         }
+        let conflicts = detect_fact_conflicts(&p.key_facts);
+        if !conflicts.is_empty() {
+            out.push_str(&format!(
+                "  · 口径变动预警：{}\n",
+                redact_sensitive_for_llm(&conflicts.join("；"))
+            ));
+        }
     }
     out
+}
+
+/// 将分身主理人自我人设档案格式化为只读身份设定段，注入每次智能体对话与派单。
+pub fn format_persona_for_prompt(persona: &PersonalAgentPersona) -> String {
+    let name = persona.owner_name.trim();
+    let role = persona.role_title.trim();
+    let org = persona.organization.trim();
+    let style = persona.reply_style.trim();
+    let taboos = persona.taboo_redlines.trim();
+    let focus = persona.focus_priorities.trim();
+    if name.is_empty() && role.is_empty() && style.is_empty() && taboos.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n## 主理人分身设定（回复风格与行为红线）\n");
+    if !name.is_empty() || !role.is_empty() || !org.is_empty() {
+        let mut parts = Vec::new();
+        if !name.is_empty() {
+            parts.push(name.to_string());
+        }
+        if !role.is_empty() {
+            parts.push(role.to_string());
+        }
+        if !org.is_empty() {
+            parts.push(org.to_string());
+        }
+        out.push_str(&format!("- 身份：{}\n", parts.join(" · ")));
+    }
+    if !style.is_empty() {
+        out.push_str(&format!("- 微信回复口吻：{}\n", style));
+    }
+    if !taboos.is_empty() {
+        out.push_str(&format!("- 绝对红线：{}\n", taboos));
+    }
+    if !focus.is_empty() {
+        out.push_str(&format!("- 当前高优重心：{}\n", focus));
+    }
+    out
+}
+
+/// 检测同一人物或事项的多个事实条目之间是否存在多版本金额或不同截止日期口径变动。
+pub fn detect_fact_conflicts(facts: &[String]) -> Vec<String> {
+    if facts.len() < 2 {
+        return Vec::new();
+    }
+    static AMOUNT_RE: OnceLock<Regex> = OnceLock::new();
+    let amount_re = AMOUNT_RE.get_or_init(|| {
+        Regex::new(r"(?:(?:¥|￥|RMB\s*|USD\s*|\$)\s*\d[\d,]*(?:\.\d+)?(?:\s*万)?|\d+(?:\.\d+)?\s*(?:万元|万|元))")
+            .unwrap_or_else(|_| Regex::new(r"¥\d+").unwrap_or_else(|_| unreachable!()))
+    });
+    static DATE_RE: OnceLock<Regex> = OnceLock::new();
+    let date_re = DATE_RE.get_or_init(|| {
+        Regex::new(r"(?:\d{1,2}月\d{1,2}[日号]|本月\d{1,2}[日号]|周[一二三四五六日天]\d{1,2}:\d{2})")
+            .unwrap_or_else(|_| Regex::new(r"\d+号").unwrap_or_else(|_| unreachable!()))
+    });
+
+    let mut amounts: BTreeSet<String> = BTreeSet::new();
+    let mut deadlines: BTreeSet<String> = BTreeSet::new();
+    for fact in facts {
+        for m in amount_re.find_iter(fact) {
+            let norm = m.as_str().split_whitespace().collect::<Vec<_>>().join("");
+            if !norm.is_empty() {
+                amounts.insert(norm);
+            }
+        }
+        for m in date_re.find_iter(fact) {
+            deadlines.insert(m.as_str().to_string());
+        }
+    }
+
+    let mut alerts = Vec::new();
+    if amounts.len() >= 2 {
+        let preview: Vec<String> = amounts.into_iter().take(4).collect();
+        alerts.push(format!(
+            "检测到多版本金额口径（{}），请核对最新定版",
+            preview.join(" / ")
+        ));
+    }
+    if deadlines.len() >= 2 {
+        let preview: Vec<String> = deadlines.into_iter().take(4).collect();
+        alerts.push(format!(
+            "检测到多处不同时间节点（{}），请确认最新排期",
+            preview.join(" / ")
+        ));
+    }
+    alerts
+}
+
+/// 收集指定非家人人物档案对应的近期朋友圈动态摘要（严守 FamilyInner 硬隐私锁）。
+pub fn collect_profile_recent_moments(store: &HybridStore, prof: &MemoryProfile) -> Vec<String> {
+    if prof.circle == CircleTier::FamilyInner || prof.kind != MemoryEntityKind::Person {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for sid in &prof.linked_session_ids {
+        if let Ok(items) = store.list_contact_moments(Some(sid), 3) {
+            for item in items {
+                if item.circle == CircleTier::FamilyInner {
+                    continue;
+                }
+                let line = if item.time_str.is_empty() {
+                    truncate_chars(&item.content, 80)
+                } else {
+                    format!("[{}] {}", item.time_str, truncate_chars(&item.content, 72))
+                };
+                if !out.iter().any(|x| x == &line) && out.len() < 4 {
+                    out.push(line);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 将长期记忆档案序列化为面向前端的 JSON，并动态附带口径变动提示与非家人朋友圈动态。
+pub fn enrich_memory_profile_json(store: &HybridStore, prof: &MemoryProfile) -> Value {
+    let mut val = serde_json::to_value(prof).unwrap_or_else(|_| json!({}));
+    let conflicts = detect_fact_conflicts(&prof.key_facts);
+    let moments = collect_profile_recent_moments(store, prof);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("conflict_alerts".to_string(), json!(conflicts));
+        obj.insert("recent_moments".to_string(), json!(moments));
+    }
+    val
+}
+
+/// 一键生成「今日分身晨晚报」（外发 markdown_digest 强制过滤全部 FamilyInner 条目，并做本地脱敏）。
+pub fn generate_personal_brief(store: &HybridStore) -> Result<PersonalBriefReport> {
+    let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+    let tasks = store.list_agent_tasks(40)?;
+    let sessions = store.list_sessions()?;
+    let family_sessions: HashSet<String> = sessions
+        .iter()
+        .filter(|s| s.circle == CircleTier::FamilyInner)
+        .map(|s| s.session_id.clone())
+        .collect();
+
+    let mut pending_confirmations = Vec::new();
+    for t in &tasks {
+        if family_sessions.contains(&t.source_session_id) {
+            continue;
+        }
+        if t.status == "needs_confirmation" {
+            let reply = crate::handoff::extract_suggested_reply(&t.result);
+            let line = if reply.is_empty() {
+                format!("【{}】{}（待你拍板）", t.source_session_title, t.title)
+            } else {
+                format!(
+                    "【{}】{} — 建议回复：{}",
+                    t.source_session_title,
+                    t.title,
+                    truncate_chars(&reply, 56)
+                )
+            };
+            pending_confirmations.push(redact_sensitive_for_llm(&line));
+        }
+    }
+
+    let proactive = store.list_proactive_items(None, false, 80)?;
+    let mut urgent_commitments = Vec::new();
+    let mut relationship_signals = Vec::new();
+    for item in &proactive {
+        if item.circle == CircleTier::FamilyInner || !item.status.is_open() {
+            continue;
+        }
+        if matches!(item.priority, ProactivePriority::P0Urgent | ProactivePriority::P1Important)
+            && urgent_commitments.len() < 8
+        {
+            urgent_commitments.push(redact_sensitive_for_llm(&format!(
+                "[{}] {}：{}",
+                item.session_title,
+                item.title,
+                truncate_chars(&item.summary, 64)
+            )));
+        } else if relationship_signals.len() < 6 {
+            relationship_signals.push(redact_sensitive_for_llm(&format!(
+                "[{}] {}",
+                item.session_title, item.title
+            )));
+        }
+    }
+
+    // 补充非家人联系人近期朋友圈破冰动态
+    if let Ok(moments) = store.list_contact_moments(None, 8) {
+        for m in moments {
+            if m.circle == CircleTier::FamilyInner {
+                continue;
+            }
+            if relationship_signals.len() >= 8 {
+                break;
+            }
+            relationship_signals.push(redact_sensitive_for_llm(&format!(
+                "[朋友圈动态·{}] {}",
+                m.contact_name,
+                truncate_chars(&m.content, 64)
+            )));
+        }
+    }
+
+    // 汇总非家人长期记忆中的口径冲突预警
+    let profiles = store.list_memory_profiles(None, "", false, 80)?;
+    let mut conflict_warnings = Vec::new();
+    for p in &profiles {
+        if p.circle == CircleTier::FamilyInner {
+            continue;
+        }
+        for alert in detect_fact_conflicts(&p.key_facts) {
+            if conflict_warnings.len() < 6 {
+                conflict_warnings.push(redact_sensitive_for_llm(&format!(
+                    "【{}】{}",
+                    p.title, alert
+                )));
+            }
+        }
+    }
+
+    let headline = format!(
+        "今日分身简报（{}）：{} 项待拍板成果 · {} 项高优承诺 · {} 条人脉动态 · {} 处口径预警",
+        now_str,
+        pending_confirmations.len(),
+        urgent_commitments.len(),
+        relationship_signals.len(),
+        conflict_warnings.len()
+    );
+
+    let mut md = format!("### {}\n", headline);
+    md.push_str("\n#### 1. 待你拍板的分身成果\n");
+    if pending_confirmations.is_empty() {
+        md.push_str("- 暂无待拍板任务\n");
+    } else {
+        for line in &pending_confirmations {
+            md.push_str(&format!("- {}\n", line));
+        }
+    }
+    md.push_str("\n#### 2. 高优承诺与未回客户\n");
+    if urgent_commitments.is_empty() {
+        md.push_str("- 暂无超期未回高优事项\n");
+    } else {
+        for line in &urgent_commitments {
+            md.push_str(&format!("- {}\n", line));
+        }
+    }
+    md.push_str("\n#### 3. 商机与人脉破冰信号\n");
+    if relationship_signals.is_empty() {
+        md.push_str("- 暂无新增人脉与朋友圈动态\n");
+    } else {
+        for line in &relationship_signals {
+            md.push_str(&format!("- {}\n", line));
+        }
+    }
+    if !conflict_warnings.is_empty() {
+        md.push_str("\n#### 4. 多版本口径变动预警\n");
+        for line in &conflict_warnings {
+            md.push_str(&format!("- {}\n", line));
+        }
+    }
+
+    Ok(PersonalBriefReport {
+        generated_at: now_str,
+        headline,
+        pending_confirmations,
+        urgent_commitments,
+        relationship_signals,
+        conflict_warnings,
+        markdown_digest: md,
+    })
 }
 
 /// 把一条粘贴深析台账沉淀为长期事项记忆档案。

@@ -34,9 +34,22 @@ pub const DEFAULT_AGENT: &str = "claude";
 /// 本机可接管的智能体执行器（id, 显示名, 可执行文件）。
 const EXECUTORS: &[(&str, &str, &str)] = &[
     ("claude", "Claude Code", "claude"),
-    ("kimi", "Kimi", "kimi"),
+    ("kimi", "Kimi Code", "kimi"),
+    ("opencode", "OpenCode", "opencode"),
+    ("agy", "Antigravity CLI", "agy"),
+    ("qwen", "Qwen Code", "qwen"),
     ("codex", "Codex", "codex"),
+    ("gemini", "Gemini CLI", "gemini"),
 ];
+
+fn resolve_python3_bin() -> &'static str {
+    for candidate in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
+        if Path::new(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "python3"
+}
 
 fn enriched_path_env() -> String {
     let current = std::env::var("PATH").unwrap_or_default();
@@ -45,6 +58,7 @@ fn enriched_path_env() -> String {
     if !home.is_empty() {
         extras.push(format!("{home}/.local/bin"));
         extras.push(format!("{home}/.kimi-code/bin"));
+        extras.push(format!("{home}/.opencode/bin"));
     }
     extras.push("/opt/homebrew/bin".to_string());
     extras.push("/usr/local/bin".to_string());
@@ -942,6 +956,10 @@ fn build_prompt(
     binding: Option<&WorkspaceBinding>,
 ) -> String {
     let query_hint = format!("{} {} {}", task.source_session_title, task.title, task.trigger_text);
+    let persona_section = store
+        .load_agent_persona()
+        .map(|p| crate::memory::format_persona_for_prompt(&p))
+        .unwrap_or_default();
     let memory_section = crate::memory::recall_memories_for_agent(
         store,
         &task.source_session_id,
@@ -983,7 +1001,7 @@ fn build_prompt(
         ),
     };
     format!(
-        "# 你要执行的任务\n{text}\n{ws}{mem}{skills}\n\
+        "# 你要执行的任务\n{text}\n{persona}{ws}{mem}{skills}\n\
          # 来源\n这条任务来自用户业务聊天「{session}」。任务是权威指令，直接开始执行。\n\n\
          # 执行要求\n\
          1. 先盘点本机可用技能（~/.claude/skills 与 ~/.agents/skills），有匹配的优先复用，不要另造轮子。\n\
@@ -993,6 +1011,7 @@ fn build_prompt(
          5. 完成后输出简明结论：做了什么、产出物路径、剩余需要用户确认的事项；没有把握就如实说明缺什么。",
         session = task.source_session_title,
         text = task.trigger_text,
+        persona = persona_section,
         ws = workspace_section,
         mem = memory_section,
         skills = skill_section
@@ -1012,6 +1031,23 @@ fn runner_script(agent_id: &str, run_dir: &Path) -> String {
         let home = std::env::var("HOME").unwrap_or_default();
         let candidates: Vec<String> = match agent_id {
             "kimi" => vec![format!("{home}/.kimi-code/bin/kimi")],
+            "opencode" => vec![
+                format!("{home}/.opencode/bin/opencode"),
+                format!("{home}/.local/bin/opencode"),
+                "/opt/homebrew/bin/opencode".to_string(),
+            ],
+            "agy" => vec![
+                format!("{home}/.local/bin/agy"),
+                "/opt/homebrew/bin/agy".to_string(),
+            ],
+            "qwen" => vec![
+                format!("{home}/.local/bin/qwen"),
+                "/opt/homebrew/bin/qwen".to_string(),
+            ],
+            "gemini" => vec![
+                format!("{home}/.local/bin/gemini"),
+                "/opt/homebrew/bin/gemini".to_string(),
+            ],
             "claude" => vec![
                 format!("{home}/.local/bin/claude"),
                 format!("{home}/.claude/local/claude"),
@@ -1028,6 +1064,7 @@ fn runner_script(agent_id: &str, run_dir: &Path) -> String {
             .find(|c| std::path::Path::new(c).is_file())
             .unwrap_or_else(|| bin.clone())
     };
+    let py = resolve_python3_bin();
     let prompt_q = shell_quote(&run_dir.join("prompt.txt"));
     let stderr_tmp = shell_quote(&run_dir.join("stderr.tmp"));
     let stderr_log = shell_quote(&run_dir.join("stderr.log"));
@@ -1036,27 +1073,55 @@ fn runner_script(agent_id: &str, run_dir: &Path) -> String {
         "kimi" => {
             let res_tmp = shell_quote(&run_dir.join("result.tmp"));
             let res_txt = shell_quote(&run_dir.join("result.txt"));
-            // bash 的 `-p "$(cat ...)"` 在 10KB 多字节 UTF-8 任务书上会截断（实测 10421→4949 字节），
-            // agent 收到半句话就回一句总结。`-p -` 又把 "-" 当字面量。
-            // 用 python 以 argv 数组 exec，完全绕开 shell 展开与长度限制；
-            // 两个可执行文件都写绝对路径，避免 runner 的 login shell PATH 与交互 shell 不一致。
             format!(
                 "{py} -c 'import os,sys; os.execvp(sys.argv[1], [sys.argv[1], \"-p\", open(sys.argv[2], encoding=\"utf-8\").read()])' '{bin_abs}' {prompt_q} \
                  > {res_tmp} 2> {stderr_tmp}; code=$?; \
                  mv {res_tmp} {res_txt}; mv {stderr_tmp} {stderr_log}; echo $code > {exit_code}",
-                py = "/usr/local/bin/python3",
+                py = py,
+                bin_abs = bin_abs
+            )
+        }
+        "opencode" => {
+            let res_tmp = shell_quote(&run_dir.join("result.tmp"));
+            let res_txt = shell_quote(&run_dir.join("result.txt"));
+            format!(
+                "{py} -c 'import os,sys; os.execvp(sys.argv[1], [sys.argv[1], \"--auto\", \"-p\", open(sys.argv[2], encoding=\"utf-8\").read()])' '{bin_abs}' {prompt_q} \
+                 > {res_tmp} 2> {stderr_tmp}; code=$?; \
+                 mv {res_tmp} {res_txt}; mv {stderr_tmp} {stderr_log}; echo $code > {exit_code}",
+                py = py,
+                bin_abs = bin_abs
+            )
+        }
+        "agy" => {
+            let res_tmp = shell_quote(&run_dir.join("result.tmp"));
+            let res_txt = shell_quote(&run_dir.join("result.txt"));
+            format!(
+                "{py} -c 'import os,sys; os.execvp(sys.argv[1], [sys.argv[1], \"-p\", open(sys.argv[2], encoding=\"utf-8\").read(), \"--mode\", \"accept-edits\"])' '{bin_abs}' {prompt_q} \
+                 > {res_tmp} 2> {stderr_tmp}; code=$?; \
+                 mv {res_tmp} {res_txt}; mv {stderr_tmp} {stderr_log}; echo $code > {exit_code}",
+                py = py,
+                bin_abs = bin_abs
+            )
+        }
+        "qwen" | "gemini" => {
+            let res_tmp = shell_quote(&run_dir.join("result.tmp"));
+            let res_txt = shell_quote(&run_dir.join("result.txt"));
+            format!(
+                "{py} -c 'import os,sys; os.execvp(sys.argv[1], [sys.argv[1], \"-p\", open(sys.argv[2], encoding=\"utf-8\").read(), \"-y\"])' '{bin_abs}' {prompt_q} \
+                 > {res_tmp} 2> {stderr_tmp}; code=$?; \
+                 mv {res_tmp} {res_txt}; mv {stderr_tmp} {stderr_log}; echo $code > {exit_code}",
+                py = py,
                 bin_abs = bin_abs
             )
         }
         "codex" => {
             let res_tmp = shell_quote(&run_dir.join("result.tmp"));
             let res_txt = shell_quote(&run_dir.join("result.txt"));
-            // 同 kimi：`"$(cat prompt)"` 在长任务书上会被截断，统一走 python argv。
             format!(
                 "{py} -c 'import os,sys; os.execvp(sys.argv[1], [sys.argv[1], \"exec\", open(sys.argv[2], encoding=\"utf-8\").read()])' '{bin_abs}' {prompt_q} \
                  > {res_tmp} 2> {stderr_tmp}; code=$?; \
                  mv {res_tmp} {res_txt}; mv {stderr_tmp} {stderr_log}; echo $code > {exit_code}",
-                py = "/usr/local/bin/python3",
+                py = py,
                 bin_abs = bin_abs
             )
         }
@@ -1067,7 +1132,7 @@ fn runner_script(agent_id: &str, run_dir: &Path) -> String {
                 "{py} -c 'import os,sys; os.execvp(sys.argv[1], [sys.argv[1], \"-p\", open(sys.argv[2], encoding=\"utf-8\").read(), \"--permission-mode\", \"acceptEdits\", \"--allowedTools\", \"Read,Edit,Write,Glob,Grep,Bash,WebFetch\", \"--output-format\", \"json\"])' '{bin_abs}' {prompt_q} \
                  > {res_tmp} 2> {stderr_tmp}; code=$?; \
                  mv {res_tmp} {res_json}; mv {stderr_tmp} {stderr_log}; echo $code > {exit_code}",
-                py = "/usr/local/bin/python3",
+                py = py,
                 bin_abs = bin_abs
             )
         }
@@ -1422,6 +1487,35 @@ pub fn auto_dispatch_bound_delivery_tasks(db_path: &Path) -> Result<Vec<AgentTas
 pub fn dismiss_agent_task(db_path: &Path, task_id: &str) -> Result<()> {
     let store = HybridStore::open(db_path)?;
     store.update_agent_task_status(task_id, STATUS_DISMISSED, None, None, now_secs())
+}
+
+/// 用户将建议回复与产出文件回传微信后，将任务标记为已完成，并自动消警该会话下的未闭环跟单提醒。
+pub fn complete_agent_task(db_path: &Path, task_id: &str) -> Result<AgentTask> {
+    let store = HybridStore::open(db_path)?;
+    let existing = store
+        .get_agent_task(task_id)?
+        .ok_or_else(|| WeSlackError::InvalidInput(format!("任务 {} 不存在", task_id)))?;
+    let now = now_secs();
+    store.update_agent_task_status(task_id, STATUS_DONE, None, None, now)?;
+    if !existing.source_session_id.trim().is_empty() {
+        if let Ok(items) = store.list_proactive_items(None, false, 120) {
+            for item in items {
+                if item.session_id == existing.source_session_id
+                    && item.kind == ProactiveKind::OrderOrService
+                    && item.status.is_open()
+                {
+                    let _ = store.update_proactive_item_status(
+                        &item.item_id,
+                        ProactiveStatus::AutoResolved,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    store
+        .get_agent_task(task_id)?
+        .ok_or_else(|| WeSlackError::StorageIo("任务完成态回读失败".to_string()))
 }
 
 #[cfg(test)]

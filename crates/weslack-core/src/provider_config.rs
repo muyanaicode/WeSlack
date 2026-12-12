@@ -8,8 +8,8 @@
 
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    AppSettings, ProviderProtocol, ProviderSlotId, PublicCrmConnectorSettings, PublicProviderMap,
-    PublicProviderSettings, PublicProviderSlot,
+    AppSettings, ProviderPresetItem, ProviderProtocol, ProviderSlotId, PublicCrmConnectorSettings,
+    PublicProviderMap, PublicProviderSettings, PublicProviderSlot,
 };
 use crate::security::{
     extract_url_host, is_loopback_url, resolve_provider_config_path, write_secure_file_atomic,
@@ -223,6 +223,17 @@ fn merge_saved_slot(dst: &mut StoredProviderSlot, src: Option<&Value>, allow_key
     let Some(obj) = src.and_then(|v| v.as_object()) else {
         return;
     };
+    if let Some(t) = obj
+        .get("type")
+        .or_else(|| obj.get("provider_type"))
+        .and_then(|x| x.as_str())
+    {
+        dst.provider_type = match t.trim().to_ascii_lowercase().as_str() {
+            "openai" => ProviderProtocol::Openai,
+            "ollama" => ProviderProtocol::Ollama,
+            _ => dst.provider_type,
+        };
+    }
     if let Some(v) = obj.get("base_url").and_then(|x| x.as_str()) {
         dst.base_url = v.trim().to_string();
     }
@@ -389,6 +400,17 @@ fn apply_slot_patch(
     let Some(obj) = incoming.and_then(|v| v.as_object()) else {
         return Ok(());
     };
+    if let Some(t) = obj
+        .get("type")
+        .or_else(|| obj.get("provider_type"))
+        .and_then(|x| x.as_str())
+    {
+        cur.provider_type = match t.trim().to_ascii_lowercase().as_str() {
+            "openai" => ProviderProtocol::Openai,
+            "ollama" => ProviderProtocol::Ollama,
+            _ => cur.provider_type,
+        };
+    }
     if let Some(v) = obj.get("base_url").and_then(|x| x.as_str()) {
         cur.base_url = v.trim().to_string();
     }
@@ -430,4 +452,130 @@ fn apply_slot_patch(
         }
     }
     Ok(())
+}
+
+/// 2026 中国及本机主流模型一键预设目录（只读元数据，绝不含密钥字段）。
+pub fn list_provider_presets() -> Vec<ProviderPresetItem> {
+    vec![
+        ProviderPresetItem {
+            preset_id: "local-rule".to_string(),
+            slot: ProviderSlotId::Local,
+            label: "内置确定性离线引擎".to_string(),
+            region_tag: "本机零网络".to_string(),
+            provider_type: ProviderProtocol::Ollama,
+            base_url: String::new(),
+            default_model: "local-rule-v2".to_string(),
+            recommended_models: vec!["local-rule-v2".to_string()],
+            env_var_hint: String::new(),
+        },
+        ProviderPresetItem {
+            preset_id: "local-lmstudio".to_string(),
+            slot: ProviderSlotId::Local,
+            label: "LM Studio 本机回环".to_string(),
+            region_tag: "本机回环".to_string(),
+            provider_type: ProviderProtocol::Openai,
+            base_url: "http://127.0.0.1:1234/v1".to_string(),
+            default_model: "qwen3-14b-instruct".to_string(),
+            recommended_models: vec!["qwen3-14b-instruct".to_string(), "qwen3-8b".to_string()],
+            env_var_hint: String::new(),
+        },
+        ProviderPresetItem {
+            preset_id: "local-llamacpp".to_string(),
+            slot: ProviderSlotId::Local,
+            label: "llama.cpp / vLLM 本机服务".to_string(),
+            region_tag: "本机回环".to_string(),
+            provider_type: ProviderProtocol::Openai,
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            default_model: "qwen3-8b".to_string(),
+            recommended_models: vec!["qwen3-8b".to_string(), "deepseek-r1-distill-qwen-14b".to_string()],
+            env_var_hint: String::new(),
+        },
+        ProviderPresetItem {
+            preset_id: "local-magpie".to_string(),
+            slot: ProviderSlotId::Local,
+            label: "Magpie 本机统一路由".to_string(),
+            region_tag: "本机回环".to_string(),
+            provider_type: ProviderProtocol::Openai,
+            base_url: "http://127.0.0.1:3425/v1".to_string(),
+            default_model: "auto".to_string(),
+            recommended_models: vec!["auto".to_string()],
+            env_var_hint: String::new(),
+        },
+        ProviderPresetItem {
+            preset_id: "cn-deepseek".to_string(),
+            slot: ProviderSlotId::Byok,
+            label: "DeepSeek 深度求索".to_string(),
+            region_tag: "中国直连".to_string(),
+            provider_type: ProviderProtocol::Openai,
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            default_model: "deepseek-chat".to_string(),
+            recommended_models: vec!["deepseek-chat".to_string(), "deepseek-reasoner".to_string()],
+            env_var_hint: "DEEPSEEK_API_KEY".to_string(),
+        },
+        ProviderPresetItem {
+            preset_id: "cn-qwen".to_string(),
+            slot: ProviderSlotId::Byok,
+            label: "阿里云百炼 · 通义千问".to_string(),
+            region_tag: "中国直连".to_string(),
+            provider_type: ProviderProtocol::Openai,
+            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
+            default_model: "qwen-plus".to_string(),
+            recommended_models: vec![
+                "qwen-plus".to_string(),
+                "qwen-max".to_string(),
+                "qwq-plus".to_string(),
+            ],
+            env_var_hint: "DASHSCOPE_API_KEY".to_string(),
+        },
+        ProviderPresetItem {
+            preset_id: "cn-kimi".to_string(),
+            slot: ProviderSlotId::Byok,
+            label: "Moonshot · Kimi".to_string(),
+            region_tag: "中国直连".to_string(),
+            provider_type: ProviderProtocol::Openai,
+            base_url: "https://api.moonshot.cn/v1".to_string(),
+            default_model: "kimi-k2.5".to_string(),
+            recommended_models: vec!["kimi-k2.5".to_string(), "moonshot-v1-128k".to_string()],
+            env_var_hint: "MOONSHOT_API_KEY".to_string(),
+        },
+        ProviderPresetItem {
+            preset_id: "cn-doubao".to_string(),
+            slot: ProviderSlotId::Byok,
+            label: "火山方舟 · 豆包".to_string(),
+            region_tag: "中国直连".to_string(),
+            provider_type: ProviderProtocol::Openai,
+            base_url: "https://ark.cn-beijing.volces.com/api/v3".to_string(),
+            default_model: "doubao-seed-1-6".to_string(),
+            recommended_models: vec![
+                "doubao-seed-1-6".to_string(),
+                "doubao-1-5-pro-32k".to_string(),
+            ],
+            env_var_hint: "ARK_API_KEY".to_string(),
+        },
+        ProviderPresetItem {
+            preset_id: "cn-glm".to_string(),
+            slot: ProviderSlotId::Byok,
+            label: "智谱开放平台 · GLM".to_string(),
+            region_tag: "中国直连".to_string(),
+            provider_type: ProviderProtocol::Openai,
+            base_url: "https://open.bigmodel.cn/api/paas/v4".to_string(),
+            default_model: "glm-4-plus".to_string(),
+            recommended_models: vec!["glm-4-plus".to_string(), "glm-4-air".to_string()],
+            env_var_hint: "ZHIPUAI_API_KEY".to_string(),
+        },
+        ProviderPresetItem {
+            preset_id: "cn-siliconflow".to_string(),
+            slot: ProviderSlotId::Byok,
+            label: "硅基流动 SiliconFlow".to_string(),
+            region_tag: "中国直连".to_string(),
+            provider_type: ProviderProtocol::Openai,
+            base_url: "https://api.siliconflow.cn/v1".to_string(),
+            default_model: "deepseek-ai/DeepSeek-V3".to_string(),
+            recommended_models: vec![
+                "deepseek-ai/DeepSeek-V3".to_string(),
+                "Qwen/Qwen3-32B".to_string(),
+            ],
+            env_var_hint: "SILICONFLOW_API_KEY".to_string(),
+        },
+    ]
 }

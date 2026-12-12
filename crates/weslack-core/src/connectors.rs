@@ -76,6 +76,85 @@ pub fn build_notion_todo_payload(todo: &ActionTodo) -> serde_json::Value {
     })
 }
 
+/// 构造企业微信群机器人 Markdown Webhook 载荷（本地脱敏）。
+pub fn build_wecom_todo_payload(todo: &ActionTodo) -> serde_json::Value {
+    let content = format!(
+        "### WeSlack 行动项同步 · {}\n> **事项**：{}\n> **节点**：{} | **金额**：{}\n> **责任人**：{} | **状态**：{}\n> **摘录**：{}",
+        redact_sensitive_for_llm(&todo.session_title),
+        redact_sensitive_for_llm(&todo.title),
+        todo.due_hint.as_deref().unwrap_or("待排期"),
+        todo.amount_hint.as_deref().unwrap_or("-"),
+        redact_sensitive_for_llm(&todo.owner_name),
+        if todo.completed { "已完成" } else { "待跟进" },
+        redact_sensitive_for_llm(&todo.source_excerpt)
+    );
+    serde_json::json!({
+        "weslack_schema": "wecom-bot-bridge/v1",
+        "msgtype": "markdown",
+        "markdown": {
+            "content": content
+        }
+    })
+}
+
+/// 构造钉钉自定义机器人 Markdown Webhook 载荷（本地脱敏）。
+pub fn build_dingtalk_todo_payload(todo: &ActionTodo) -> serde_json::Value {
+    let title = format!("WeSlack 行动项 · {}", redact_sensitive_for_llm(&todo.session_title));
+    let text = format!(
+        "### {}\n- **事项**：{}\n- **节点**：{}\n- **金额**：{}\n- **责任人**：{}\n- **摘录**：{}",
+        title,
+        redact_sensitive_for_llm(&todo.title),
+        todo.due_hint.as_deref().unwrap_or("待排期"),
+        todo.amount_hint.as_deref().unwrap_or("-"),
+        redact_sensitive_for_llm(&todo.owner_name),
+        redact_sensitive_for_llm(&todo.source_excerpt)
+    );
+    serde_json::json!({
+        "weslack_schema": "dingtalk-bot-bridge/v1",
+        "msgtype": "markdown",
+        "markdown": {
+            "title": title,
+            "text": text
+        }
+    })
+}
+
+/// 构造「今日分身晨晚报」推送载荷（支持飞书 / 企业微信 / 钉钉，出站前再次本地脱敏）。
+pub fn build_im_brief_payload(target: &str, headline: &str, brief_markdown: &str) -> serde_json::Value {
+    let safe_head = redact_sensitive_for_llm(headline);
+    let safe_md = redact_sensitive_for_llm(brief_markdown);
+    match target {
+        "wecom" => serde_json::json!({
+            "weslack_schema": "wecom-brief-bridge/v1",
+            "msgtype": "markdown",
+            "markdown": { "content": safe_md }
+        }),
+        "dingtalk" => serde_json::json!({
+            "weslack_schema": "dingtalk-brief-bridge/v1",
+            "msgtype": "markdown",
+            "markdown": {
+                "title": safe_head,
+                "text": safe_md
+            }
+        }),
+        _ => serde_json::json!({
+            "weslack_schema": "feishu-brief-bridge/v1",
+            "msg_type": "interactive",
+            "card": {
+                "header": {
+                    "title": { "tag": "plain_text", "content": safe_head }
+                },
+                "elements": [
+                    {
+                        "tag": "div",
+                        "text": { "tag": "lark_md", "content": safe_md }
+                    }
+                ]
+            }
+        }),
+    }
+}
+
 pub fn build_cluster_webhook_payload(target: &str, card: &ThreadClusterCard) -> serde_json::Value {
     serde_json::json!({
         "weslack_schema": "cluster-summary-bridge/v1",

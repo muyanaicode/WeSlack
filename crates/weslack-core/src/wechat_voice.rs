@@ -353,6 +353,75 @@ fn find_local_ggml_model() -> Option<PathBuf> {
     None
 }
 
+fn find_local_sherpa_sensevoice_dir() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("WESLACK_SHERPA_MODEL_DIR") {
+        let p = PathBuf::from(explicit.trim());
+        if p.join("tokens.txt").is_file()
+            && (p.join("model.int8.onnx").is_file() || p.join("model.onnx").is_file())
+        {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join(".weslack/models/sense-voice");
+        if p.join("tokens.txt").is_file()
+            && (p.join("model.int8.onnx").is_file() || p.join("model.onnx").is_file())
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_local_mlx_whisper_dir() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("WESLACK_MLX_WHISPER_MODEL") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join(".weslack/models/mlx-whisper");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_asr_helper() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let bin_dir = PathBuf::from(&home).join(".weslack/bin");
+    let helper = bin_dir.join("weslack-asr-macos");
+    if helper.is_file() {
+        return Some(helper);
+    }
+    let swiftc = Path::new("/usr/bin/swiftc");
+    if !swiftc.is_file() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("scripts/macos-asr.swift"));
+    }
+    candidates.push(PathBuf::from(&home).join("WeSlack/scripts/macos-asr.swift"));
+    let src = candidates.into_iter().find(|p| p.is_file())?;
+    let _ = ensure_secure_data_dir(&bin_dir);
+    let status = Command::new(swiftc)
+        .args(["-O"])
+        .arg(&src)
+        .args(["-o"])
+        .arg(&helper)
+        .status()
+        .ok()?;
+    if status.success() && helper.is_file() {
+        Some(helper)
+    } else {
+        None
+    }
+}
+
 /// 100% 本机离线语音转文字（绝不将音频上传至任何外部服务器）。
 pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
     // 1. 显式环境变量覆盖（测试与自定义离线引擎）
@@ -375,7 +444,99 @@ pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
         }
     }
 
-    // 2. whisper.cpp (whisper-cli) + 本地 ggml 模型（Apple Silicon Metal 极速推理）
+    // 2. 2026 中文端侧高精引擎：SenseVoice / Paraformer（sherpa-onnx-offline 本地 ONNX 离线推理）
+    if let Some(model_dir) = find_local_sherpa_sensevoice_dir() {
+        let model_file = if model_dir.join("model.int8.onnx").is_file() {
+            model_dir.join("model.int8.onnx")
+        } else {
+            model_dir.join("model.onnx")
+        };
+        let tokens_file = model_dir.join("tokens.txt");
+        for bin in [
+            "/opt/homebrew/bin/sherpa-onnx-offline",
+            "/usr/local/bin/sherpa-onnx-offline",
+            "sherpa-onnx-offline",
+        ] {
+            if bin.starts_with('/') && !Path::new(bin).is_file() {
+                continue;
+            }
+            if let Ok(output) = Command::new(bin)
+                .args([
+                    &format!("--tokens={}", tokens_file.to_string_lossy()),
+                    &format!("--sense-voice-model={}", model_file.to_string_lossy()),
+                    "--sense-voice-use-itn=1",
+                    &wav_path.to_string_lossy(),
+                ])
+                .output()
+            {
+                if output.status.success() {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    if let Some(text) = combined
+                        .lines()
+                        .rev()
+                        .map(str::trim)
+                        .find(|l| {
+                            !l.is_empty()
+                                && !l.starts_with('{')
+                                && !l.contains("Elapsed")
+                                && !l.contains("RTF")
+                                && !l.ends_with(".wav")
+                        })
+                    {
+                        return Ok((text.to_string(), "sherpa-sensevoice-local".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Apple Silicon MLX Whisper（本地缓存目录离线推理）
+    if let Some(mlx_dir) = find_local_mlx_whisper_dir() {
+        for bin in ["/opt/homebrew/bin/mlx_whisper", "/usr/local/bin/mlx_whisper", "mlx_whisper"] {
+            if bin.starts_with('/') && !Path::new(bin).is_file() {
+                continue;
+            }
+            let Some(out_dir) = wav_path.parent() else {
+                continue;
+            };
+            if let Ok(output) = Command::new(bin)
+                .args([
+                    &wav_path.to_string_lossy(),
+                    "--model",
+                    &mlx_dir.to_string_lossy(),
+                    "--language",
+                    "zh",
+                    "--output-format",
+                    "txt",
+                    "--output-dir",
+                    &out_dir.to_string_lossy(),
+                ])
+                .output()
+            {
+                if output.status.success() {
+                    let txt_path = wav_path.with_extension("txt");
+                    if let Ok(raw) = fs::read_to_string(&txt_path) {
+                        let _ = fs::remove_file(&txt_path);
+                        let text = raw
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !text.is_empty() {
+                            return Ok((text, "mlx-whisper-local".to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. whisper.cpp (whisper-cli) + 本地 ggml 模型（Apple Silicon Metal 极速推理）
     if let Some(model_path) = find_local_ggml_model() {
         for bin in ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli", "whisper-cli"] {
             if bin.starts_with('/') && !Path::new(bin).is_file() {
@@ -409,23 +570,20 @@ pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
         }
     }
 
-    // 3. macOS 原生端侧 SFSpeechRecognizer 辅助工具（若已编译安装至 ~/.weslack/bin/weslack-asr-macos）
+    // 5. macOS 原生端侧 SFSpeechRecognizer 辅助工具（按需编译安装至 ~/.weslack/bin/weslack-asr-macos）
     #[cfg(target_os = "macos")]
-    if let Ok(home) = std::env::var("HOME") {
-        let mac_asr = PathBuf::from(home).join(".weslack/bin/weslack-asr-macos");
-        if mac_asr.is_file() {
-            if let Ok(output) = Command::new(&mac_asr).arg(wav_path).arg("zh-CN").output() {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !text.is_empty() {
-                        return Ok((text, "macos-ondevice-speech".to_string()));
-                    }
+    if let Some(mac_asr) = ensure_macos_asr_helper() {
+        if let Ok(output) = Command::new(&mac_asr).arg(wav_path).arg("zh-CN").output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !text.is_empty() {
+                    return Ok((text, "macos-ondevice-speech".to_string()));
                 }
             }
         }
     }
 
-    // 4. 本机已安装的 openai-whisper CLI（纯本地执行，不上传音频）
+    // 6. 本机已安装的 openai-whisper CLI（纯本地执行，不上传音频）
     for bin in ["/opt/homebrew/bin/whisper", "/usr/local/bin/whisper", "whisper"] {
         if bin.starts_with('/') && !Path::new(bin).is_file() {
             continue;
@@ -468,7 +626,7 @@ pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
     }
 
     Err(WeSlackError::VaultUnavailable(
-        "未检测到可用的本机离线语音识别引擎（支持 whisper-cli、本机 whisper、macOS 端侧语音识别或 WESLACK_VOICE_ASR_CMD）"
+        "未检测到可用的本机离线语音识别引擎（支持 sherpa-onnx SenseVoice、mlx_whisper、whisper-cli、macOS 端侧语音识别或 WESLACK_VOICE_ASR_CMD）"
             .to_string(),
     ))
 }
@@ -478,6 +636,18 @@ pub fn has_fast_offline_asr() -> bool {
     if std::env::var("WESLACK_VOICE_ASR_CMD")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false)
+    {
+        return true;
+    }
+    if find_local_sherpa_sensevoice_dir().is_some()
+        && (Path::new("/opt/homebrew/bin/sherpa-onnx-offline").is_file()
+            || Path::new("/usr/local/bin/sherpa-onnx-offline").is_file())
+    {
+        return true;
+    }
+    if find_local_mlx_whisper_dir().is_some()
+        && (Path::new("/opt/homebrew/bin/mlx_whisper").is_file()
+            || Path::new("/usr/local/bin/mlx_whisper").is_file())
     {
         return true;
     }

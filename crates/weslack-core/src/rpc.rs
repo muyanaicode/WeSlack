@@ -2,8 +2,8 @@ use crate::agent_chat::{
     create_agent_chat, preview_agent_context, send_agent_chat_message,
 };
 use crate::agent_tasks::{
-    agent_executors, approve_agent_task, dismiss_agent_task, refresh_agent_tasks,
-    scan_actionable_events,
+    agent_executors, approve_agent_task, complete_agent_task, dismiss_agent_task,
+    refresh_agent_tasks, scan_actionable_events,
 };
 use crate::beeper_adapter::BeeperAdapter;
 use crate::channels::{
@@ -13,8 +13,9 @@ use crate::channels::{
 use crate::cloud_events;
 use crate::cognitive::analyze_session_messages;
 use crate::connectors::{
-    build_cluster_webhook_payload, build_crm_quote_event_payload, build_feishu_todo_payload,
-    build_notion_todo_payload, deliver_crm_quote_event, deliver_webhook_json,
+    build_cluster_webhook_payload, build_crm_quote_event_payload, build_dingtalk_todo_payload,
+    build_feishu_todo_payload, build_im_brief_payload, build_notion_todo_payload,
+    build_wecom_todo_payload, deliver_crm_quote_event, deliver_webhook_json,
 };
 use crate::daemon::{
     install_macos_app_launch_agent, install_macos_launch_agent, read_daemon_status, run_daemon_tick,
@@ -26,15 +27,16 @@ use crate::demo_seed::seed_demo_workspace;
 use crate::error::{Result, WeSlackError};
 use crate::models::{
     ActionTodo, AnalysisEntry, AnchorType, AppSettings, ChannelAnchor, ChannelKind, CircleTier,
-    ContactEntry, CrmQuoteSummary, MaterialAsset, MaterialKind, ProactiveSettings, ProactiveStatus,
-    RawChatMessage, SessionRoutingMode, TodoCategory, VirtualChannel, WatchSubscription,
-    TRIAGE_INBOX_CHANNEL_ID,
+    ContactEntry, CrmQuoteSummary, MaterialAsset, MaterialKind, PersonalAgentPersona,
+    ProactiveSettings, ProactiveStatus, RawChatMessage, SessionRoutingMode, TodoCategory,
+    VirtualChannel, WatchSubscription, TRIAGE_INBOX_CHANNEL_ID,
 };
 use crate::proactive::{
     create_manual_reminder, evaluate_session_proactive_events, stage_material_for_send,
 };
 use crate::provider_config::{
-    load_provider_config, resolve_crm_auth_credential, to_public_settings, update_provider_config,
+    list_provider_presets, load_provider_config, resolve_crm_auth_credential, to_public_settings,
+    update_provider_config,
 };
 use crate::storage::HybridStore;
 use crate::temporal::compute_snooze_until;
@@ -131,10 +133,15 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 None => Vec::new(),
             };
             let last_channel_op = store.latest_channel_bind_op().ok().flatten();
-            let memory_profiles = store
+            let memory_profiles: Vec<Value> = store
                 .list_memory_profiles(None, "", true, 80)
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .iter()
+                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
+                .collect();
             let agent_skills = crate::skills_registry::discover_local_skills();
+            let provider_presets = list_provider_presets();
+            let agent_persona = store.load_agent_persona().unwrap_or_default();
             Ok(json!({
                 "sessions": sessions,
                 "contacts": contacts,
@@ -148,6 +155,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "todos": todos,
                 "settings": settings,
                 "provider_settings": provider_settings,
+                "provider_presets": provider_presets,
+                "agent_persona": agent_persona,
                 "entries": entries,
                 "proactive_items": proactive_items,
                 "subscriptions": subscriptions,
@@ -256,6 +265,15 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let task_id = req_str(params, "task_id")?;
             dismiss_agent_task(db_path, &task_id)?;
             Ok(json!({ "tasks": store.list_agent_tasks(30)? }))
+        }
+        "agent_task_complete" => {
+            let task_id = req_str(params, "task_id")?;
+            let task = complete_agent_task(db_path, &task_id)?;
+            Ok(json!({
+                "task": task,
+                "tasks": store.list_agent_tasks(30)?,
+                "proactive_items": store.list_proactive_items(None, false, 60)?
+            }))
         }
         "agent_task_prune" => {
             let secs = params
@@ -482,6 +500,16 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     build_notion_todo_payload(&todo),
                     "Notion 数据库",
                 ),
+                "wecom" => (
+                    settings.wecom_webhook_url.clone(),
+                    build_wecom_todo_payload(&todo),
+                    "企业微信群机器人",
+                ),
+                "dingtalk" => (
+                    settings.dingtalk_webhook_url.clone(),
+                    build_dingtalk_todo_payload(&todo),
+                    "钉钉机器人",
+                ),
                 other => {
                     return Err(WeSlackError::InvalidInput(format!(
                         "不支持的目标连接器: {}",
@@ -520,15 +548,11 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .find(|c| c.cluster_id == cluster_id)
                 .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到聚类卡片 {}", cluster_id)))?;
             let settings = store.load_settings()?;
-            let url = if target == "notion" {
-                settings.notion_webhook_url
-            } else {
-                settings.feishu_webhook_url
-            };
-            let label = if target == "notion" {
-                "Notion 数据库"
-            } else {
-                "飞书多维表格"
+            let (url, label) = match target.as_str() {
+                "notion" => (settings.notion_webhook_url, "Notion 数据库"),
+                "wecom" => (settings.wecom_webhook_url, "企业微信群机器人"),
+                "dingtalk" => (settings.dingtalk_webhook_url, "钉钉机器人"),
+                _ => (settings.feishu_webhook_url, "飞书多维表格"),
             };
             let payload = build_cluster_webhook_payload(label, &card);
             if dry_run {
@@ -1850,13 +1874,21 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
-            let memories = store.list_memory_profiles(kind, query, include_family, limit)?;
+            let memories: Vec<Value> = store
+                .list_memory_profiles(kind, query, include_family, limit)?
+                .iter()
+                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
+                .collect();
             Ok(json!({ "memories": memories }))
         }
         "synthesize_memories" => {
             let now_ts = chrono::Utc::now().timestamp();
             let written = crate::memory::synthesize_memories(&store, now_ts)?;
-            let memories = store.list_memory_profiles(None, "", true, 80)?;
+            let memories: Vec<Value> = store
+                .list_memory_profiles(None, "", true, 80)?
+                .iter()
+                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
+                .collect();
             Ok(json!({
                 "synthesized": written,
                 "memories": memories
@@ -1961,16 +1993,24 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 updated_ts: now_ts,
             };
             let saved = store.upsert_memory_profile(&profile, false)?;
-            let memories = store.list_memory_profiles(None, "", true, 80)?;
+            let memories: Vec<Value> = store
+                .list_memory_profiles(None, "", true, 80)?
+                .iter()
+                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
+                .collect();
             Ok(json!({
-                "memory": saved,
+                "memory": crate::memory::enrich_memory_profile_json(&store, &saved),
                 "memories": memories
             }))
         }
         "delete_memory" => {
             let memory_id = req_str(params, "memory_id")?;
             let deleted = store.delete_memory_profile(&memory_id)?;
-            let memories = store.list_memory_profiles(None, "", true, 80)?;
+            let memories: Vec<Value> = store
+                .list_memory_profiles(None, "", true, 80)?
+                .iter()
+                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
+                .collect();
             Ok(json!({
                 "deleted": deleted,
                 "memories": memories
@@ -1983,9 +2023,13 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .ok_or_else(|| WeSlackError::InvalidInput("缺少深析台账 id".to_string()))?;
             let now_ts = chrono::Utc::now().timestamp();
             let memory = crate::memory::promote_analysis_entry_to_memory(&store, id, now_ts)?;
-            let memories = store.list_memory_profiles(None, "", true, 80)?;
+            let memories: Vec<Value> = store
+                .list_memory_profiles(None, "", true, 80)?
+                .iter()
+                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
+                .collect();
             Ok(json!({
-                "memory": memory,
+                "memory": crate::memory::enrich_memory_profile_json(&store, &memory),
                 "memories": memories
             }))
         }
@@ -2034,6 +2078,174 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .unwrap_or(false);
             let staged = crate::handoff::stage_agent_handoff(mode, text, file_path, activate_wechat)?;
             Ok(json!({ "staged": staged }))
+        }
+        "provider_presets" => Ok(json!({ "presets": list_provider_presets() })),
+        "get_agent_persona" => Ok(json!({ "persona": store.load_agent_persona()? })),
+        "save_agent_persona" => {
+            let incoming: PersonalAgentPersona = serde_json::from_value(
+                params
+                    .get("persona")
+                    .cloned()
+                    .unwrap_or_else(|| params.clone()),
+            )
+            .map_err(|e| WeSlackError::InvalidInput(format!("分身人设格式无效: {}", e)))?;
+            let saved = store.save_agent_persona(&incoming)?;
+            Ok(json!({ "persona": saved }))
+        }
+        "generate_personal_brief" => {
+            let brief = crate::memory::generate_personal_brief(&store)?;
+            Ok(json!({ "brief": brief }))
+        }
+        "push_personal_brief" => {
+            let target = req_str(params, "target")?;
+            let dry_run = params.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+            let brief = crate::memory::generate_personal_brief(&store)?;
+            let settings = store.load_settings()?;
+            let (url, label) = match target.as_str() {
+                "feishu" => (settings.feishu_webhook_url, "飞书群机器人"),
+                "wecom" => (settings.wecom_webhook_url, "企业微信群机器人"),
+                "dingtalk" => (settings.dingtalk_webhook_url, "钉钉机器人"),
+                other => {
+                    return Err(WeSlackError::InvalidInput(format!(
+                        "暂不支持将该简报推送至: {}",
+                        other
+                    )))
+                }
+            };
+            let payload = build_im_brief_payload(&target, &brief.headline, &brief.markdown_digest);
+            if dry_run || url.trim().is_empty() {
+                return Ok(json!({
+                    "brief": brief,
+                    "receipt": {
+                        "target": label,
+                        "status_code": 200,
+                        "delivered_at": chrono::Utc::now().to_rfc3339(),
+                        "mapped_payload": payload,
+                        "mode": "template_preview"
+                    }
+                }));
+            }
+            let receipt = deliver_webhook_json(label, &url, payload)?;
+            Ok(json!({ "brief": brief, "receipt": receipt }))
+        }
+        "export_todo_ics" => {
+            let todo_id = req_str(params, "todo_id")?;
+            let open_in_finder = params
+                .get("open_in_finder")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let todo = store.get_todo(&todo_id)?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let parsed_ts = todo
+                .due_hint
+                .as_deref()
+                .and_then(|h| crate::temporal::parse_temporal_expression(h, now_ts))
+                .map(|span| span.due_at_ts)
+                .unwrap_or(now_ts + 3600);
+            let cal_dir = db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("calendar");
+            let desc = format!(
+                "来源群聊：{}\n责任人：{}\n原话摘录：{}",
+                todo.session_title, todo.owner_name, todo.source_excerpt
+            );
+            let exported = crate::handoff::export_calendar_ics(
+                &cal_dir,
+                &todo.todo_id,
+                &todo.title,
+                &desc,
+                parsed_ts,
+                open_in_finder,
+            )?;
+            Ok(json!({ "calendar": exported }))
+        }
+        "extract_image_text" => {
+            let message_id = req_str(params, "message_id")?;
+            let explicit_path = params
+                .get("image_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Path::new);
+            let (record, message) =
+                crate::wechat_ocr::extract_message_image_ocr(&store, &message_id, explicit_path)?;
+            Ok(json!({
+                "record": record,
+                "message": message
+            }))
+        }
+        "sync_wechat_favorites" => {
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
+            let query = params
+                .get("query")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let settings = store.load_settings()?;
+            let vault = build_vault_adapter(&settings);
+            let favorites = vault.fetch_favorites(limit, query)?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let mut imported = 0usize;
+            for fav in &favorites {
+                let title_preview: String = fav.summary.chars().take(36).collect();
+                let asset = MaterialAsset {
+                    asset_id: format!("fav-{}", fav.fav_id),
+                    title: if title_preview.is_empty() {
+                        format!("微信收藏 · {}", fav.fav_type)
+                    } else {
+                        title_preview
+                    },
+                    kind: if fav.summary.contains("http://") || fav.summary.contains("https://") {
+                        MaterialKind::Link
+                    } else {
+                        MaterialKind::Snippet
+                    },
+                    file_path: String::new(),
+                    content_or_url: fav.summary.clone(),
+                    tags: format!("微信收藏,{}", fav.fav_type),
+                    use_count: 0,
+                    last_used_ts: 0,
+                    updated_at: now_ts,
+                };
+                store.upsert_material(&asset)?;
+                imported += 1;
+            }
+            Ok(json!({
+                "imported": imported,
+                "materials": store.list_materials("", 80)?
+            }))
+        }
+        "sync_contact_moments" => {
+            let sid = req_str(params, "session_id")?;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+            let session = store
+                .get_session(&sid)?
+                .ok_or_else(|| WeSlackError::SessionNotWhitelisted(sid.clone()))?;
+            if !session.whitelisted || session.blacklisted {
+                return Err(WeSlackError::SessionNotWhitelisted(sid));
+            }
+            if session.circle == CircleTier::FamilyInner {
+                return Err(WeSlackError::InvalidInput(
+                    "「家人与至亲」圈层受本机隐私硬锁保护，禁止同步朋友圈至业务人脉动态".to_string(),
+                ));
+            }
+            let settings = store.load_settings()?;
+            let vault = build_vault_adapter(&settings);
+            let moments = vault.fetch_contact_moments(&session.session_id, &session.title, session.circle, limit)?;
+            for m in &moments {
+                store.upsert_contact_moment(m)?;
+            }
+            let memories: Vec<Value> = store
+                .list_memory_profiles(None, "", true, 80)?
+                .iter()
+                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
+                .collect();
+            Ok(json!({
+                "synced": moments.len(),
+                "moments": moments,
+                "memories": memories
+            }))
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),
     }

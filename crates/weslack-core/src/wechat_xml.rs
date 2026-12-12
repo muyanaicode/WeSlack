@@ -207,10 +207,289 @@ pub fn extract_all_blocks_with_attrs(xml: &str, tag: &str) -> Vec<(String, Strin
 }
 
 fn extract_attr(attrs: &str, name: &str) -> Option<String> {
-    let needle = format!("{}=\"", name);
-    let start = attrs.find(&needle)? + needle.len();
-    let end = attrs[start..].find('"')? + start;
-    Some(attrs[start..end].to_string())
+    for quote in ['"', '\''] {
+        let needle = format!("{}={}", name, quote);
+        if let Some(pos) = attrs.find(&needle) {
+            let start = pos + needle.len();
+            if let Some(end_rel) = attrs[start..].find(quote) {
+                let raw = &attrs[start..start + end_rel];
+                let decoded = unescape_xml_entities(raw);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 提取首个 `<tag ...>` 开标签或自闭合标签的属性段字符串。
+pub fn extract_tag_attrs(xml: &str, tag: &str) -> Option<String> {
+    let open_prefix = format!("<{}", tag);
+    let bytes = xml.as_bytes();
+    let mut pos = 0usize;
+    while pos < xml.len() {
+        let rel = xml[pos..].find(&open_prefix)?;
+        let start = pos + rel;
+        let after = start + open_prefix.len();
+        if after >= xml.len() {
+            return None;
+        }
+        let b = bytes[after];
+        if b == b'>' || b.is_ascii_whitespace() || b == b'/' {
+            let gt_rel = xml[after..].find('>')?;
+            return Some(xml[after..after + gt_rel].to_string());
+        }
+        pos = after;
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WechatRichCard {
+    pub card_kind: String,
+    pub source_name: String,
+    pub title: String,
+    pub summary: String,
+    pub url_or_meta: Option<String>,
+}
+
+impl WechatRichCard {
+    pub fn format_display(&self) -> String {
+        let src = self.source_name.trim();
+        let title = self.title.trim();
+        let summary = self.summary.trim();
+        let meta = self.url_or_meta.as_deref().map(str::trim).unwrap_or("");
+        match self.card_kind.as_str() {
+            "miniprogram" => {
+                let head = if src.is_empty() {
+                    "[小程序]".to_string()
+                } else {
+                    format!("[小程序·{}]", src)
+                };
+                if !summary.is_empty() && summary != title {
+                    format!("{} {} — {}", head, title, summary)
+                } else {
+                    format!("{} {}", head, title)
+                }
+            }
+            "article_link" => {
+                let head = if src.is_empty() {
+                    "[链接]".to_string()
+                } else {
+                    format!("[公众号链接·{}]", src)
+                };
+                let mut out = format!("{} {}", head, title);
+                if !summary.is_empty() && summary != title {
+                    out.push_str(&format!(" — {}", summary));
+                }
+                if !meta.is_empty() {
+                    out.push_str(&format!(" ({})", meta));
+                }
+                out
+            }
+            "video_channel" => {
+                let head = if src.is_empty() {
+                    "[视频号]".to_string()
+                } else {
+                    format!("[视频号·@{}]", src)
+                };
+                let body = if !summary.is_empty() { summary } else { title };
+                format!("{} {}", head, body)
+            }
+            "transfer" => {
+                let head = if src.is_empty() {
+                    "[微信转账]".to_string()
+                } else {
+                    format!("[微信转账·{}]", src)
+                };
+                let body = if !summary.is_empty() { summary } else { title };
+                if body.is_empty() {
+                    head
+                } else {
+                    format!("{} {}", head, body)
+                }
+            }
+            "location" => {
+                if !summary.is_empty() && summary != title {
+                    format!("[位置] {}（{}）", title, summary)
+                } else {
+                    format!("[位置] {}", title)
+                }
+            }
+            "contact_card" => {
+                if !summary.is_empty() && summary != title {
+                    format!("[名片推荐] {}（{}）", title, summary)
+                } else {
+                    format!("[名片推荐] {}", title)
+                }
+            }
+            _ => {
+                if !summary.is_empty() {
+                    format!("{} — {}", title, summary)
+                } else {
+                    title.to_string()
+                }
+            }
+        }
+    }
+}
+
+/// 解析 2026 中国微信全生态富卡片 XML（小程序 / 公众号文章与网页链接 / 视频号 / 转账备注 / 位置 / 名片）。
+pub fn parse_wechat_rich_card_xml(raw_xml: &str) -> Option<WechatRichCard> {
+    if !raw_xml.contains('<') {
+        return None;
+    }
+    // 合并转发与引用回复由专用函数处理
+    if raw_xml.contains("<recorditem") || raw_xml.contains("<refermsg") {
+        return None;
+    }
+
+    // 1. 地理位置卡片 <location poiname="..." label="..." />
+    if let Some(loc_attrs) = extract_tag_attrs(raw_xml, "location") {
+        let poiname = extract_attr(&loc_attrs, "poiname").unwrap_or_default();
+        let label = extract_attr(&loc_attrs, "label").unwrap_or_default();
+        let x = extract_attr(&loc_attrs, "x");
+        let y = extract_attr(&loc_attrs, "y");
+        let title = if !poiname.is_empty() {
+            poiname
+        } else {
+            label.clone()
+        };
+        if !title.is_empty() {
+            let coords = match (x, y) {
+                (Some(lat), Some(lng)) => Some(format!("{},{}", lat, lng)),
+                _ => None,
+            };
+            return Some(WechatRichCard {
+                card_kind: "location".to_string(),
+                source_name: String::new(),
+                title,
+                summary: label,
+                url_or_meta: coords,
+            });
+        }
+    }
+
+    // 2. 微信个人/企业微信名片 <msg username="..." nickname="..." alias="..." certinfo="..." />
+    if let Some(msg_attrs) = extract_tag_attrs(raw_xml, "msg") {
+        if let Some(nickname) = extract_attr(&msg_attrs, "nickname") {
+            let alias = extract_attr(&msg_attrs, "alias").unwrap_or_default();
+            let certinfo = extract_attr(&msg_attrs, "certinfo").unwrap_or_default();
+            let username = extract_attr(&msg_attrs, "username");
+            if !alias.is_empty() || !certinfo.is_empty() || msg_attrs.contains("bigheadimgurl") || msg_attrs.contains("antispamticket") {
+                let summary = match (certinfo.is_empty(), alias.is_empty()) {
+                    (false, false) => format!("{} · 微信号 {}", certinfo, alias),
+                    (false, true) => certinfo,
+                    (true, false) => format!("微信号 {}", alias),
+                    (true, true) => String::new(),
+                };
+                return Some(WechatRichCard {
+                    card_kind: "contact_card".to_string(),
+                    source_name: String::new(),
+                    title: nickname,
+                    summary,
+                    url_or_meta: username,
+                });
+            }
+        }
+    }
+
+    let app_type = extract_tag_text(raw_xml, "type").unwrap_or_default();
+
+    // 3. 微信转账 / 红包凭证备注 <wcpayinfo>
+    if raw_xml.contains("<wcpayinfo") || app_type == "2000" || app_type == "2001" {
+        let pay_scope = extract_raw_block(raw_xml, "wcpayinfo").unwrap_or_else(|| raw_xml.to_string());
+        let feedesc = extract_tag_text(&pay_scope, "feedesc").unwrap_or_default();
+        let memo = extract_tag_text(&pay_scope, "pay_memo")
+            .or_else(|| extract_tag_text(&pay_scope, "receivertitle"))
+            .or_else(|| extract_tag_text(&pay_scope, "sendertitle"))
+            .or_else(|| extract_tag_text(raw_xml, "des"))
+            .unwrap_or_default();
+        let title = extract_tag_text(raw_xml, "title").unwrap_or_else(|| "微信转账".to_string());
+        if !feedesc.is_empty() || !memo.is_empty() {
+            return Some(WechatRichCard {
+                card_kind: "transfer".to_string(),
+                source_name: feedesc,
+                title: strip_xml_tags(&title),
+                summary: strip_xml_tags(&memo),
+                url_or_meta: extract_tag_text(&pay_scope, "transferid"),
+            });
+        }
+    }
+
+    // 4. 微信视频号卡片 <finderFeed>
+    if raw_xml.contains("<finderFeed") || app_type == "51" {
+        let feed_scope = extract_raw_block(raw_xml, "finderFeed").unwrap_or_else(|| raw_xml.to_string());
+        let nickname = extract_tag_text(&feed_scope, "nickname")
+            .or_else(|| extract_tag_text(raw_xml, "sourcedisplayname"))
+            .unwrap_or_default();
+        let desc = extract_tag_text(&feed_scope, "desc")
+            .or_else(|| extract_tag_text(raw_xml, "title"))
+            .unwrap_or_default();
+        if !nickname.is_empty() || !desc.is_empty() {
+            return Some(WechatRichCard {
+                card_kind: "video_channel".to_string(),
+                source_name: strip_xml_tags(&nickname),
+                title: strip_xml_tags(&desc),
+                summary: strip_xml_tags(&desc),
+                url_or_meta: extract_tag_text(&feed_scope, "objectId"),
+            });
+        }
+    }
+
+    // 5. 微信小程序卡片 <weappinfo> / type=33|36
+    if raw_xml.contains("<weappinfo") || app_type == "33" || app_type == "36" {
+        let weapp_scope = extract_raw_block(raw_xml, "weappinfo").unwrap_or_default();
+        let source_name = extract_tag_text(raw_xml, "sourcedisplayname")
+            .or_else(|| extract_tag_text(&weapp_scope, "appname"))
+            .or_else(|| extract_tag_text(&weapp_scope, "weappiconurl").map(|_| "微信小程序".to_string()))
+            .unwrap_or_default();
+        let title = extract_tag_text(raw_xml, "title")
+            .map(|s| strip_xml_tags(&s))
+            .unwrap_or_default();
+        let des = extract_tag_text(raw_xml, "des")
+            .map(|s| strip_xml_tags(&s))
+            .unwrap_or_default();
+        let pagepath = extract_tag_text(&weapp_scope, "pagepath");
+        if !title.is_empty() || !source_name.is_empty() {
+            return Some(WechatRichCard {
+                card_kind: "miniprogram".to_string(),
+                source_name: strip_xml_tags(&source_name),
+                title: if title.is_empty() { source_name.clone() } else { title },
+                summary: des,
+                url_or_meta: pagepath,
+            });
+        }
+    }
+
+    // 6. 公众号文章与外部网页链接卡片 <appmsg> + <url> / type=5
+    if app_type == "5" || (raw_xml.contains("<appmsg") && raw_xml.contains("<url>")) {
+        let title = extract_tag_text(raw_xml, "title")
+            .map(|s| strip_xml_tags(&s))
+            .unwrap_or_default();
+        let des = extract_tag_text(raw_xml, "des")
+            .map(|s| strip_xml_tags(&s))
+            .unwrap_or_default();
+        let source_name = extract_tag_text(raw_xml, "sourcedisplayname")
+            .or_else(|| extract_tag_text(raw_xml, "appname"))
+            .map(|s| strip_xml_tags(&s))
+            .unwrap_or_default();
+        let url = extract_tag_text(raw_xml, "url")
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        if !title.is_empty() && (url.is_some() || app_type == "5") {
+            return Some(WechatRichCard {
+                card_kind: "article_link".to_string(),
+                source_name,
+                title,
+                summary: des,
+                url_or_meta: url,
+            });
+        }
+    }
+
+    None
 }
 
 fn strip_xml_tags(input: &str) -> String {

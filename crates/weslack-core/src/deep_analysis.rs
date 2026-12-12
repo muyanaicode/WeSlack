@@ -100,8 +100,23 @@ pub fn call_configured_chat_json(
                     "请先在模型设置中填写本机槽位的模型名称".into(),
                 ));
             }
-            let (content, truncated) =
-                call_ollama_chat(system_prompt, redacted_user_prompt, &slot.base_url, &slot.model, max_tokens)?;
+            let (content, truncated) = match slot.provider_type {
+                ProviderProtocol::Ollama => call_ollama_chat(
+                    system_prompt,
+                    redacted_user_prompt,
+                    &slot.base_url,
+                    &slot.model,
+                    max_tokens,
+                )?,
+                ProviderProtocol::Openai => call_openai_chat(
+                    system_prompt,
+                    redacted_user_prompt,
+                    &slot.base_url,
+                    &slot.model,
+                    None,
+                    max_tokens,
+                )?,
+            };
             Ok(Some((content, truncated, format!("local:{}", slot.model.trim()))))
         }
         ProviderSlotId::Byok | ProviderSlotId::Cloud => {

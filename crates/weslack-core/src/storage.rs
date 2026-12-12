@@ -4,12 +4,13 @@ use crate::error::{Result, WeSlackError};
 use crate::models::{
     ActionTodo, AgentChat, AgentChatTurn, AgentContextRef, AgentTask, AnalysisEntry, AnchorType,
     AppSettings, CandidateChannelHint, ChannelAnchor,
-    ChannelBindOp, ChannelKind, ChatSession, CircleTier, ContactEntry, DeepBreakdown,
-    DegradationKind, HybridSearchHit, HybridSearchResponse, MaterialAsset, MaterialKind,
-    MemoryEntityKind, MemoryProfile, MessageSpan, NormalizedMessage, ProactiveItem, ProactiveKind,
-    ProactivePriority, ProactiveSettings, ProactiveStatus, ProposedChannelDraft, RawChatMessage,
-    SessionRoutingMode, ThreadClusterCard, TodoCategory, VirtualChannel, VisibilityLane,
-    VoiceTranscriptRecord, WatchSubscription, TRIAGE_INBOX_CHANNEL_ID,
+    ChannelBindOp, ChannelKind, ChatSession, CircleTier, ContactEntry, ContactMomentItem,
+    DeepBreakdown, DegradationKind, HybridSearchHit, HybridSearchResponse, ImageOcrRecord,
+    MaterialAsset, MaterialKind, MemoryEntityKind, MemoryProfile, MessageSpan, NormalizedMessage,
+    PersonalAgentPersona, ProactiveItem, ProactiveKind, ProactivePriority, ProactiveSettings,
+    ProactiveStatus, ProposedChannelDraft, RawChatMessage, SessionRoutingMode, ThreadClusterCard,
+    TodoCategory, VirtualChannel, VisibilityLane, VoiceTranscriptRecord, WatchSubscription,
+    TRIAGE_INBOX_CHANNEL_ID,
 };
 use crate::security::{ensure_secure_data_dir, write_secure_file};
 use jieba_rs::Jieba;
@@ -489,15 +490,42 @@ impl HybridStore {
                 recent_files_json TEXT NOT NULL DEFAULT '[]',
                 pinned INTEGER NOT NULL DEFAULT 0,
                 manual_notes TEXT NOT NULL DEFAULT '',
+                conflict_alerts_json TEXT NOT NULL DEFAULT '[]',
+                recent_moments_json TEXT NOT NULL DEFAULT '[]',
                 source_count INTEGER NOT NULL DEFAULT 0,
                 updated_ts INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_memory_profiles_kind_updated
-                ON memory_profiles(kind, pinned DESC, updated_ts DESC);",
+                ON memory_profiles(kind, pinned DESC, updated_ts DESC);
+
+            CREATE TABLE IF NOT EXISTS image_ocr_records (
+                message_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                image_path TEXT NOT NULL DEFAULT '',
+                extracted_text TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                created_ts INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_image_ocr_session
+                ON image_ocr_records(session_id, created_ts DESC);
+
+            CREATE TABLE IF NOT EXISTS contact_moments (
+                tid TEXT PRIMARY KEY,
+                contact_id TEXT NOT NULL,
+                contact_name TEXT NOT NULL,
+                circle TEXT NOT NULL DEFAULT 'network_nurture',
+                timestamp INTEGER NOT NULL DEFAULT 0,
+                time_str TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                links_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE INDEX IF NOT EXISTS idx_contact_moments_contact_ts
+                ON contact_moments(contact_id, timestamp DESC);",
         )?;
 
         self.ensure_session_columns()?;
         self.ensure_agent_task_columns()?;
+        self.ensure_memory_profile_columns()?;
         self.ensure_builtin_triage_channel()?;
 
         let existing_dim: Option<String> = self
@@ -627,6 +655,30 @@ impl HybridStore {
         if !cols.contains("agent_id") {
             self.conn.execute(
                 "ALTER TABLE agent_tasks ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'claude'",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_memory_profile_columns(&self) -> Result<()> {
+        let mut cols = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(memory_profiles)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                cols.insert(name);
+            }
+        }
+        if !cols.contains("conflict_alerts_json") {
+            self.conn.execute(
+                "ALTER TABLE memory_profiles ADD COLUMN conflict_alerts_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
+        if !cols.contains("recent_moments_json") {
+            self.conn.execute(
+                "ALTER TABLE memory_profiles ADD COLUMN recent_moments_json TEXT NOT NULL DEFAULT '[]'",
                 [],
             )?;
         }
@@ -3673,6 +3725,191 @@ impl HybridStore {
             }
         }
         Ok(out)
+    }
+
+    pub fn get_image_ocr_record(&self, message_id: &str) -> Result<Option<ImageOcrRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT message_id, session_id, image_path, extracted_text, engine, created_ts
+                 FROM image_ocr_records WHERE message_id = ?1 LIMIT 1",
+                params![message_id],
+                |r| {
+                    Ok(ImageOcrRecord {
+                        message_id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        image_path: r.get(2)?,
+                        extracted_text: r.get(3)?,
+                        engine: r.get(4)?,
+                        created_ts: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_image_ocr_record(&self, rec: &ImageOcrRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO image_ocr_records(message_id, session_id, image_path, extracted_text, engine, created_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(message_id) DO UPDATE SET
+                image_path = excluded.image_path,
+                extracted_text = excluded.extracted_text,
+                engine = excluded.engine,
+                created_ts = excluded.created_ts",
+            params![
+                rec.message_id,
+                rec.session_id,
+                rec.image_path,
+                rec.extracted_text,
+                rec.engine,
+                rec.created_ts
+            ],
+        )?;
+
+        let existing: Option<(i64, String, String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT rowid, segmented_terms, display_text, sender_name, session_title
+                 FROM messages WHERE message_id = ?1 LIMIT 1",
+                params![rec.message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        if let Some((rowid, old_seg, old_disp, sender_name, session_title)) = existing {
+            let new_disp = format!("[图片文字] {}", rec.extracted_text.trim());
+            let new_seg = segment_for_fts(&new_disp);
+            let dim = self.locked_embedding_dim().unwrap_or(64);
+            let emb = encode_f32_blob(&compute_local_embedding(&new_disp, dim));
+            let _ = self.conn.execute(
+                "INSERT INTO messages_fts(messages_fts, rowid, segmented_terms, display_text, sender_name, session_title)
+                 VALUES ('delete', ?1, ?2, ?3, ?4, ?5)",
+                params![rowid, old_seg, old_disp, sender_name, session_title],
+            );
+            self.conn.execute(
+                "UPDATE messages
+                 SET display_text = ?2, segmented_terms = ?3, degradation = 'none', embedding_blob = ?4
+                 WHERE rowid = ?1",
+                params![rowid, new_disp, new_seg, emb],
+            )?;
+            self.conn.execute(
+                "INSERT INTO messages_fts(rowid, segmented_terms, display_text, sender_name, session_title)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![rowid, new_seg, new_disp, sender_name, session_title],
+            )?;
+            let _ = self.bump_proactive_rev();
+        }
+        Ok(())
+    }
+
+    pub fn upsert_contact_moment(&self, item: &ContactMomentItem) -> Result<()> {
+        if item.circle == CircleTier::FamilyInner {
+            return Err(WeSlackError::InvalidInput(
+                "「家人与至亲」圈层受本机隐私硬锁保护，禁止写入业务朋友圈信号表".to_string(),
+            ));
+        }
+        let links_json = serde_json::to_string(&item.links).unwrap_or_else(|_| "[]".into());
+        self.conn.execute(
+            "INSERT INTO contact_moments(tid, contact_id, contact_name, circle, timestamp, time_str, content, links_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(tid) DO UPDATE SET
+                contact_name = excluded.contact_name,
+                circle = excluded.circle,
+                timestamp = excluded.timestamp,
+                time_str = excluded.time_str,
+                content = excluded.content,
+                links_json = excluded.links_json",
+            params![
+                item.tid,
+                item.contact_id,
+                item.contact_name,
+                item.circle.as_str(),
+                item.timestamp,
+                item.time_str,
+                item.content,
+                links_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_contact_moments(
+        &self,
+        contact_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContactMomentItem>> {
+        let lim = limit.clamp(1, 100) as i64;
+        let mut out = Vec::new();
+        if let Some(cid) = contact_id.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT tid, contact_id, contact_name, circle, timestamp, time_str, content, links_json
+                 FROM contact_moments
+                 WHERE contact_id = ?1 AND circle != 'family_inner'
+                 ORDER BY timestamp DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![cid, lim], |r| {
+                let circle_raw: String = r.get(3)?;
+                let links_raw: String = r.get(7)?;
+                Ok(ContactMomentItem {
+                    tid: r.get(0)?,
+                    contact_id: r.get(1)?,
+                    contact_name: r.get(2)?,
+                    circle: CircleTier::from_str_lossy(&circle_raw),
+                    timestamp: r.get(4)?,
+                    time_str: r.get(5)?,
+                    content: r.get(6)?,
+                    links: serde_json::from_str(&links_raw).unwrap_or_default(),
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT tid, contact_id, contact_name, circle, timestamp, time_str, content, links_json
+                 FROM contact_moments
+                 WHERE circle != 'family_inner'
+                 ORDER BY timestamp DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], |r| {
+                let circle_raw: String = r.get(3)?;
+                let links_raw: String = r.get(7)?;
+                Ok(ContactMomentItem {
+                    tid: r.get(0)?,
+                    contact_id: r.get(1)?,
+                    contact_name: r.get(2)?,
+                    circle: CircleTier::from_str_lossy(&circle_raw),
+                    timestamp: r.get(4)?,
+                    time_str: r.get(5)?,
+                    content: r.get(6)?,
+                    links: serde_json::from_str(&links_raw).unwrap_or_default(),
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load_agent_persona(&self) -> Result<PersonalAgentPersona> {
+        match self.engine_get("personal_agent_persona_v1")? {
+            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
+            None => Ok(PersonalAgentPersona::default()),
+        }
+    }
+
+    pub fn save_agent_persona(&self, persona: &PersonalAgentPersona) -> Result<PersonalAgentPersona> {
+        let mut next = persona.clone();
+        if next.updated_ts <= 0 {
+            next.updated_ts = chrono::Utc::now().timestamp();
+        }
+        let raw = serde_json::to_string(&next)
+            .map_err(|e| WeSlackError::StorageIo(format!("序列化分身人设失败: {}", e)))?;
+        self.engine_set("personal_agent_persona_v1", &raw)?;
+        Ok(next)
     }
 
     pub fn get_memory_profile(&self, memory_id: &str) -> Result<Option<MemoryProfile>> {

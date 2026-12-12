@@ -333,6 +333,10 @@ pub struct AppSettings {
     pub embedding_dim: usize,
     pub feishu_webhook_url: String,
     pub notion_webhook_url: String,
+    #[serde(default)]
+    pub wecom_webhook_url: String,
+    #[serde(default)]
+    pub dingtalk_webhook_url: String,
     pub always_on_top: bool,
     pub auto_snap_wechat: bool,
     pub current_user_aliases: Vec<String>,
@@ -366,6 +370,8 @@ impl Default for AppSettings {
             embedding_dim: 64,
             feishu_webhook_url: String::new(),
             notion_webhook_url: String::new(),
+            wecom_webhook_url: String::new(),
+            dingtalk_webhook_url: String::new(),
             always_on_top: true,
             auto_snap_wechat: true,
             current_user_aliases: vec!["@我".to_string(), "@负责人".to_string(), "@业务跟单".to_string()],
@@ -1183,6 +1189,97 @@ pub struct MemoryProfile {
     #[serde(default)]
     pub source_count: usize,
     pub updated_ts: i64,
+}
+
+/// 端侧离线图片文字提取记录（100% 本地识别，同步入库混合检索）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageOcrRecord {
+    pub message_id: String,
+    pub session_id: String,
+    pub image_path: String,
+    pub extracted_text: String,
+    pub engine: String,
+    pub created_ts: i64,
+}
+
+/// 已授权白名单联系人的朋友圈动态信号（非家人私密圈层，仅作商机与人脉破冰参考）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactMomentItem {
+    pub tid: String,
+    pub contact_id: String,
+    pub contact_name: String,
+    #[serde(default)]
+    pub circle: CircleTier,
+    pub timestamp: i64,
+    #[serde(default)]
+    pub time_str: String,
+    pub content: String,
+    #[serde(default)]
+    pub links: Vec<String>,
+}
+
+/// 2026 中国及本机主流大模型一键预设项（绝不含任何密钥字段）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderPresetItem {
+    pub preset_id: String,
+    pub slot: ProviderSlotId,
+    pub label: String,
+    pub region_tag: String,
+    pub provider_type: ProviderProtocol,
+    pub base_url: String,
+    pub default_model: String,
+    #[serde(default)]
+    pub recommended_models: Vec<String>,
+    pub env_var_hint: String,
+}
+
+/// 分身主理人自我人设与回复边界档案（自动注入每次智能体对话与后台任务）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersonalAgentPersona {
+    #[serde(default)]
+    pub owner_name: String,
+    #[serde(default)]
+    pub role_title: String,
+    #[serde(default)]
+    pub organization: String,
+    #[serde(default)]
+    pub reply_style: String,
+    #[serde(default)]
+    pub taboo_redlines: String,
+    #[serde(default)]
+    pub focus_priorities: String,
+    #[serde(default)]
+    pub updated_ts: i64,
+}
+
+impl Default for PersonalAgentPersona {
+    fn default() -> Self {
+        Self {
+            owner_name: "我".to_string(),
+            role_title: "业务负责人".to_string(),
+            organization: String::new(),
+            reply_style: "简练直接、自然真人微信口吻、先给结论再列关键点、绝不用客服套话".to_string(),
+            taboo_redlines: "涉及报价折扣、合同签署、税务申报、付款转账一律停在待确认步，绝不擅自承诺".to_string(),
+            focus_priorities: "高优客户交付、商机跟进、重要承诺不漏单".to_string(),
+            updated_ts: 0,
+        }
+    }
+}
+
+/// 今日分身晨晚报结构化摘要（外发摘要强制过滤家人私密圈层）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersonalBriefReport {
+    pub generated_at: String,
+    pub headline: String,
+    #[serde(default)]
+    pub pending_confirmations: Vec<String>,
+    #[serde(default)]
+    pub urgent_commitments: Vec<String>,
+    #[serde(default)]
+    pub relationship_signals: Vec<String>,
+    #[serde(default)]
+    pub conflict_warnings: Vec<String>,
+    pub markdown_digest: String,
 }
 
 /// 本机已发现的智能体技能摘要（只读扫描 SKILL.md，不暴露敏感内容）。

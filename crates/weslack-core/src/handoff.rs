@@ -3,7 +3,10 @@
 
 use crate::error::{Result, WeSlackError};
 use crate::models::AgentDeliverables;
+use crate::security::{ensure_secure_data_dir, write_secure_file};
+use chrono::{Duration, TimeZone, Utc};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -257,6 +260,61 @@ pub fn stage_agent_handoff(
                 "hint": "已在访达中定位该产出文件，可直接拖入微信发送"
             }))
         }
+        "bundle_handoff" => {
+            let body = text.unwrap_or("").trim();
+            let raw_path = file_path.unwrap_or("").trim();
+            if body.is_empty() && raw_path.is_empty() {
+                return Err(WeSlackError::InvalidInput(
+                    "组合回传至少需要建议回复文本或产出文件路径".to_string(),
+                ));
+            }
+            let mut reply_copied = false;
+            let mut file_revealed = false;
+            let mut resolved_file: Option<String> = None;
+
+            if !raw_path.is_empty() {
+                let p = Path::new(raw_path);
+                if p.exists() {
+                    let canonical = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                    resolved_file = Some(canonical.to_string_lossy().to_string());
+                    #[cfg(target_os = "macos")]
+                    if !skip_native {
+                        if let Ok(st) = Command::new("open").arg("-R").arg(&canonical).status() {
+                            file_revealed = st.success();
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if !skip_native && !body.is_empty() {
+                if let Ok(mut child) = Command::new("pbcopy")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(body.as_bytes());
+                    }
+                    if let Ok(st) = child.wait() {
+                        reply_copied = st.success();
+                    }
+                }
+                if activate_wechat {
+                    let _ = Command::new("open").args(["-a", "WeChat"]).status();
+                }
+            }
+            Ok(json!({
+                "mode": "bundle_handoff",
+                "staged_text": body,
+                "file_path": resolved_file,
+                "reply_copied": reply_copied,
+                "file_revealed": file_revealed,
+                "native_applied": reply_copied || file_revealed,
+                "wechat_activated": activate_wechat && !skip_native,
+                "hint": "已复制建议回复并在访达定位产出文件，切回微信按 Cmd+V 发送并拖入附件即可"
+            }))
+        }
         "activate_wechat" => {
             let mut native_applied = false;
             #[cfg(target_os = "macos")]
@@ -276,4 +334,96 @@ pub fn stage_agent_handoff(
             other
         ))),
     }
+}
+
+fn escape_ics_text(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace('\r', "")
+        .replace('\n', "\\n")
+}
+
+/// 生成符合 RFC 5545 的标准本地日历 `.ics` 文件（0600 落盘，支持 macOS 日历 / 飞书日历 / 钉钉日历一键导入）。
+pub fn export_calendar_ics(
+    out_dir: &Path,
+    uid_seed: &str,
+    title: &str,
+    description: &str,
+    start_ts: i64,
+    open_in_finder: bool,
+) -> Result<Value> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Err(WeSlackError::InvalidInput("日程标题不能为空".to_string()));
+    }
+    ensure_secure_data_dir(out_dir)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(uid_seed.as_bytes());
+    let d = hasher.finalize();
+    let short_id = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d[0], d[1], d[2], d[3], d[4], d[5]
+    );
+
+    let start_dt = Utc
+        .timestamp_opt(start_ts, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let end_dt = start_dt + Duration::minutes(30);
+    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let dt_start = start_dt.format("%Y%m%dT%H%M%SZ").to_string();
+    let dt_end = end_dt.format("%Y%m%dT%H%M%SZ").to_string();
+
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\n\
+         VERSION:2.0\r\n\
+         PRODID:-//WeSlack//Personal Agent Calendar//ZH\r\n\
+         CALSCALE:GREGORIAN\r\n\
+         BEGIN:VEVENT\r\n\
+         UID:weslack-{}@local\r\n\
+         DTSTAMP:{}\r\n\
+         DTSTART:{}\r\n\
+         DTEND:{}\r\n\
+         SUMMARY:{}\r\n\
+         DESCRIPTION:{}\r\n\
+         BEGIN:VALARM\r\n\
+         ACTION:DISPLAY\r\n\
+         DESCRIPTION:WeSlack 日程提醒\r\n\
+         TRIGGER:-PT15M\r\n\
+         END:VALARM\r\n\
+         END:VEVENT\r\n\
+         END:VCALENDAR\r\n",
+        short_id,
+        stamp,
+        dt_start,
+        dt_end,
+        escape_ics_text(clean_title),
+        escape_ics_text(description.trim())
+    );
+
+    let file_path = out_dir.join(format!("weslack-{}.ics", short_id));
+    write_secure_file(&file_path, ics.as_bytes())?;
+
+    let skip_native = std::env::var("WESLACK_NO_OSASCRIPT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut native_opened = false;
+    #[cfg(target_os = "macos")]
+    if open_in_finder && !skip_native {
+        if let Ok(st) = Command::new("open").arg("-R").arg(&file_path).status() {
+            native_opened = st.success();
+        }
+    }
+
+    Ok(json!({
+        "ics_path": file_path.to_string_lossy().to_string(),
+        "uid": format!("weslack-{}@local", short_id),
+        "title": clean_title,
+        "start_ts": start_dt.timestamp(),
+        "native_opened": native_opened,
+        "hint": "已生成标准 .ics 日历文件，双击即可导入 macOS 日历、飞书日历或钉钉日历"
+    }))
 }

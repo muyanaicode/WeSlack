@@ -185,6 +185,29 @@ fn ensure_kimi_home() -> Result<()> {
     Ok(())
 }
 
+fn enriched_acp_path() -> String {
+    let current = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut extras = Vec::new();
+    if !home.is_empty() {
+        extras.push(format!("{home}/.local/bin"));
+        extras.push(format!("{home}/.kimi-code/bin"));
+        extras.push(format!("{home}/.opencode/bin"));
+    }
+    extras.push("/opt/homebrew/bin".to_string());
+    extras.push("/usr/local/bin".to_string());
+    let mut parts = Vec::new();
+    for p in extras {
+        if !current.split(':').any(|seg| seg == p) {
+            parts.push(p);
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts.join(":")
+}
+
 fn default_specs() -> Vec<AcpAgentSpec> {
     vec![
         AcpAgentSpec {
@@ -202,6 +225,24 @@ fn default_specs() -> Vec<AcpAgentSpec> {
             label: "Kimi Code".to_string(),
             command: vec!["kimi".to_string(), "acp".to_string()],
             env: magpie_env("kimi"),
+        },
+        AcpAgentSpec {
+            id: "opencode".to_string(),
+            label: "OpenCode".to_string(),
+            command: vec!["opencode".to_string(), "acp".to_string()],
+            env: Vec::new(),
+        },
+        AcpAgentSpec {
+            id: "agy".to_string(),
+            label: "Antigravity CLI".to_string(),
+            command: vec!["agy".to_string(), "acp".to_string()],
+            env: Vec::new(),
+        },
+        AcpAgentSpec {
+            id: "qwen".to_string(),
+            label: "Qwen Code".to_string(),
+            command: vec!["qwen".to_string(), "--acp".to_string()],
+            env: Vec::new(),
         },
         AcpAgentSpec {
             id: "codex".to_string(),
@@ -368,9 +409,11 @@ fn command_available(command: &[String]) -> bool {
             return Path::new(custom.trim()).is_file();
         }
     }
+    let path_env = enriched_acp_path();
     Command::new("bash")
         .arg("-lc")
         .arg(format!("command -v {} >/dev/null 2>&1", bin))
+        .env("PATH", &path_env)
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -530,6 +573,7 @@ fn spawn_conn(spec: &AcpAgentSpec, cwd: &Path) -> Result<Arc<Conn>> {
     command
         .args(&spec.command[1..])
         .current_dir(cwd)
+        .env("PATH", enriched_acp_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -886,6 +930,9 @@ fn ensure_session(conn: &Arc<Conn>) -> Result<String> {
 
 fn build_context(store: &HybridStore, chat: &AgentChat, refs: &[AgentContextRef]) -> String {
     let mut out = String::new();
+    if let Ok(persona) = store.load_agent_persona() {
+        out.push_str(&crate::memory::format_persona_for_prompt(&persona));
+    }
     if !chat.session_title.is_empty() {
         out.push_str(&format!("会话：{}\n", chat.session_title));
     }

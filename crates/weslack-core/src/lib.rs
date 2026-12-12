@@ -25,6 +25,7 @@ pub mod temporal;
 pub mod events;
 pub mod vault_adapter;
 pub mod wechat_media;
+pub mod wechat_ocr;
 pub mod wechat_voice;
 pub mod wechat_xml;
 pub mod window_tracker;
