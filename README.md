@@ -1,8 +1,11 @@
 # WeSlack — 强绑定微信的本地优先 Personal Agent（个人智能体分身）
 
+[![Website](https://img.shields.io/badge/官网与下载-weslack.paibaowork.com-058843.svg)](https://weslack.paibaowork.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-058843.svg)](./LICENSE)
 [![CI](https://github.com/muyanaicode/WeSlack/actions/workflows/ci.yml/badge.svg)](https://github.com/muyanaicode/WeSlack/actions/workflows/ci.yml)
 [![Release](https://github.com/muyanaicode/WeSlack/releases)](https://github.com/muyanaicode/WeSlack/releases)
+
+> **官网与一键体验**：[https://weslack.paibaowork.com](https://weslack.paibaowork.com) · [直接下载 macOS 客户端（v0.2.0）](https://weslack.paibaowork.com/download/macos)
 
 **在中国，一个人的工作与生活 90% 锁死在本地微信里；不接微信的 Personal Agent 就是失忆聊天框。**
 
@@ -51,8 +54,8 @@ WeSlack 严守**不写微信、不劫持进程、原始聊天不上云**三条�
 | --- | --- |
 | **全模态只读微信生态感知** | 文字、引用 `<refermsg>`、合并转发 `<recorditem>` 深解包、小程序/公众号/视频号/转账/定位/名片富卡片解析、V2 高清图解密 + Apple Vision 端侧离线识图、附件入箱、SILK v3 语音离线转写（SenseVoice / MLX Whisper / Whisper.cpp / Apple Speech）、微信收藏夹一键导入与非家人联系人朋友圈动态信号 |
 | **分身主理人人设 & 长期记忆** | 可设定主理人身份、微信回复口吻与边界红线；自动合成人物与事项长期记忆（检测多版本金额/日期口径冲突、永久保留人工备注与置顶、`家人与至亲` 强制本机隐私硬锁），支持一键生成「今日分身简报」 |
-| **2026 七大本机 ACP 分身与技能生态** | 内置 DeepSeek / 通义千问 / Kimi / 豆包 / 智谱 GLM / 硅基流动及 LM Studio / llama.cpp / Magpie 本机回环一键预设；统一纳管本机 Claude Code / Kimi Code / OpenCode / Antigravity CLI / Qwen Code / Codex / Gemini CLI 常驻与自主执行，自动挂载本机技能 |
-| **2 秒微信组合回传与本土办公大满贯** | 一键组合回传（复制纯人话建议回复 + 访达定位产出文件 + 唤起微信）并标记完成自动消警；打通飞书、企业微信群机器人、钉钉机器人、Notion、脱敏 CRM 自动报价与本地 `.ics` 日历日程导出 |
+| **免云端本地智能体直推与离线推理** | 无需配置云端 API Key，可直接复用本机已安装的 Claude Code / Kimi Code / Codex / Gemini CLI / OpenCode / Antigravity CLI 完成话题折叠与粘贴深析（出站前自动脱敏）；亦支持 Apple Silicon 原生 `llama-server` 离线权重管理与 7 路常驻 ACP 自主派单 |
+| **双模式工作台与 2 秒回传 / 软硬一体演进** | 支持 `440px` 微信贴边伴侣窄栏与 `1180px` 宽屏工作台（`⌘\`）瞬切、`0ms` 全局 `⌘K` 指令盘、统一「待你拍板」流（`j/k` + `⌘⏎` + `E` / `⌘Z` 撤销）；一键组合回传（建议回复 + 访达文件 + 唤起微信），并内置 macOS 窗口标题 Apple Vision OCR 防错群互锁与 ESP32-S3 USB HID 外设演练协议（`scripts/esp32s3-pod/`） |
 | **跨微信虚拟 `#频道` 与串线拆封** | 专群直通 + 多客户枢纽三切口拆封（实体互斥 / 静默断点 / 通话切题）、待归属收件箱人工确认建档、单句拆话轮与一键撤销 |
 | **五档关系圈与主动简报** | 家人与至亲、接单与客户服务、商机跟进、好友人脉、社群机会雷达；双向未回防漏单 SLA、自然语言定时提醒、抗合盖风暴折叠与晨晚报 |
 | **本地混合检索与粘贴深析** | SQLite WAL + `jieba-rs` FTS5 BM25 + 向量余弦 RRF 融合（毫秒级热查询）；粘贴深析提取定版事实、拍板依据、风险与待办，一键沉淀入长期记忆 |
@@ -100,8 +103,8 @@ flowchart TB
 
 ### 直接下载桌面客户端
 
-- 前往 [Releases](https://github.com/muyanaicode/WeSlack/releases) 下载 `WeSlack-0.0.1-macos-universal.zip`
-- **架构**：Universal 通用二进制（Apple Silicon `arm64` + Intel `x86_64`），macOS 13.0 及以上
+- 前往官网 **[https://weslack.paibaowork.com](https://weslack.paibaowork.com)** 或 [GitHub Releases](https://github.com/muyanaicode/WeSlack/releases) 下载 `WeSlack-0.2.0-macos-arm64.zip`
+- **系统要求**：macOS 13.0 及以上（Apple Silicon 原生构建，源码亦可按需编译 Universal 二进制）
 - 首次启动若被系统拦截（未做 Apple 公证），请右键 →「打开」，或将应用拖入「应用程序」后重试
 
 ### 从源码构建

@@ -2,6 +2,13 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-13 · weslack.paibaowork.com 硅谷极简落地页上线与 GitHub 双向导流
+
+- **静态产物与商业事实源同源构建**：新增 `scripts/build-landing-site.mjs`（接入 `npm run build:site`），直接消费 `src/catalog/plans.json` 与 `design/tokens.css` 生成 `docs/site/public/{index.html,styles.css,app.js,tokens.css,llms.txt,robots.txt,sitemap.xml,assets/*}`；按「痛点 → 特性 → 优势 → 价值与方案」重构买家叙事，内置 3 场景微信旁路演练交互卡与真实工作台实拍图，零硬编码价格/原色/渐变/Emoji。
+- **Cloudflare Worker 边缘托管与 GitHub 双向闭环**：新增 `docs/site/worker.mjs` 与 `docs/site/wrangler.jsonc`（Worker `weslack-paibaowork`，独立 Custom Domain `weslack.paibaowork.com`，零触碰 `paibaowork.com` 根域/支付/nginx）；提供 `/api/health`、`/download/macos`（302 至 GitHub `v0.2.0` 安装包）、`/github` 导流与安全响应头；同步更新 `README.md` 顶栏官网与直下入口。
+- **工厂门禁与独立盲评**：新增 `tests/landing-page-gate.test.mjs` 锁定 4 支柱、双向链接、`plans.json` 价格一致与 100% CSS Token 定义覆盖；`npm test` 10/10、`cargo test --workspace --offline`、`design doctor --strict`、`verify-modern-web`、`verify-buyer-value-copy`、`gate.py status-words` 全绿，独立盲评审查官二审 `PASS`（0 阻塞）。
+- **下一步**：推送 `main`、发布 GitHub `v0.2.0` Release 并绑定仓库官网，经 `CLOUDFLARE_API_TOKEN_PAIBAOWORK` 部署 `weslack.paibaowork.com` 后完成公网 HTTPS、`ego-browser` 四视口与大陆节点可达性验收。
+
 ## 2026-12-13 · macOS 无云端本地智能体直推 + Apple Metal 离线运行时 + 微信窗口标题 Vision OCR 互锁与 ESP32-S3 Pod 演练沙盒
 
 - **免云端免配密钥本机智能体直推（`local_agent`）**：扩展 `ProviderProtocol::LocalAgent` 与 `crates/weslack-core/src/local_runtime.rs`，将「群聊话题聚类（`cognitive.rs`）」与「粘贴深析（`deep_analysis.rs`）」打通至本机已安装 CLI 智能体（`claude`/`kimi`/`codex`/`gemini`/`opencode`/`agy`/`qwen`，支持 `auto` 自动探测），出站前强制执行 `redact_sensitive_for_llm` 脱敏并在顶栏诚实披露 `本机智能体 · <id>`，内置一键预设 `local-agent-auto`。

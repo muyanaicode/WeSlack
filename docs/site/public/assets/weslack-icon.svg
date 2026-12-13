@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>WeSlack macOS App Icon</title>
+  <!-- Apple macOS HIG 824x824 squircle centered on 1024x1024 canvas (100px safe margin, rx=186) -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#0F1714"/>
+  <!-- Crisp 3px inner rim hairline so obsidian tile separates cleanly on dark macOS Dock wallpapers -->
+  <rect x="102" y="102" width="820" height="820" rx="184" fill="none" stroke="#22302A" stroke-width="3"/>
+
+  <!-- Layer 1: Full-width continuous Horizontal WeChat-Emerald Signal Rails -->
+  <rect x="236" y="384" width="552" height="72" rx="36" fill="#07C160"/>
+  <rect x="236" y="568" width="552" height="72" rx="36" fill="#07C160"/>
+
+  <!-- Layer 2: Precision 105-deg dark separation trenches where white conduits pass OVER green rails (top-left & bottom-right) -->
+  <path fill="#0F1714" d="M364 372h112l-26 96H338l26-96Z"/>
+  <path fill="#0F1714" d="M548 556h112l-26 96H522l26-96Z"/>
+
+  <!-- Layer 3: Exact 105-degree Pure Ceramic White Channel Conduits -->
+  <path fill="#F8FAFC" d="M408 272h80L359 752h-80l129-480Z"/>
+  <path fill="#F8FAFC" d="M644 272h80L595 752h-80l129-480Z"/>
+
+  <!-- Layer 4: Clean rectangular dark trenches strictly over the top-right & bottom-left white conduit crossings -->
+  <rect x="576" y="368" width="132" height="104" fill="#0F1714"/>
+  <rect x="296" y="552" width="132" height="104" fill="#0F1714"/>
+
+  <!-- Layer 5: Seamless straight emerald bridge segments restoring unbroken green rails over the two crossings -->
+  <rect x="520" y="384" width="232" height="72" fill="#07C160"/>
+  <rect x="272" y="568" width="232" height="72" fill="#07C160"/>
+</svg>

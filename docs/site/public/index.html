@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>WeSlack — 长在微信旁边的本地个人智能体分身</title>
+  <meta name="description" content="微信锁住了你 90% 的生意与承诺。WeSlack 严守不写微信、不劫持进程、原始聊天不出本机，帮你自动听完长语音、拆开合并转发、盯住报价冲突，2 秒装填得体回复回微信。">
+  <link rel="canonical" href="https://weslack.paibaowork.com/">
+  <link rel="icon" href="/assets/weslack-icon.svg" type="image/svg+xml">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://weslack.paibaowork.com/">
+  <meta property="og:title" content="WeSlack — 长在微信旁边的本地个人智能体分身">
+  <meta property="og:description" content="不改微信、零封号、原始聊天不出电脑。自动听长语音、拆合并转发、防报价串线，2 秒拍板回传微信。MIT 开源免费下载。">
+  <meta property="og:image" content="https://weslack.paibaowork.com/assets/workbench-1440.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="/tokens.css">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"WeSlack","applicationCategory":"BusinessApplication","operatingSystem":"macOS 13.0+","softwareVersion":"v0.2.0","url":"https://weslack.paibaowork.com/","downloadUrl":"https://weslack.paibaowork.com/download/macos","codeRepository":"https://github.com/muyanaicode/WeSlack","license":"https://opensource.org/licenses/MIT","description":"长在桌面微信旁边的本地优先个人智能体分身。只读吃透工作群语音、截图与合并转发，沉淀客户与事项长期记忆，2 秒剪贴板回传得体回复，原始聊天 100% 留在本机。","offers":{"@type":"Offer","price":"0","priceCurrency":"CNY"},"publisher":{"@type":"Organization","name":"沐言 AI","url":"https://www.paibaowork.com"}}</script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳到正文内容</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="WeSlack 首页">
+        <img src="/assets/weslack-icon.svg" alt="" width="24" height="24" class="brand-mark">
+        <span class="brand-name">WeSlack</span>
+        <span class="version-tag tabular">v0.2.0</span>
+      </a>
+      <nav class="header-nav" aria-label="页面导航">
+        <a href="#pain">痛点</a>
+        <a href="#features">特性</a>
+        <a href="#advantages">优势</a>
+        <a href="#value">价值与方案</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn btn-ghost" href="https://github.com/muyanaicode/WeSlack" target="_blank" rel="noopener noreferrer" data-testid="nav-github-link">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
+          <span>GitHub 开源</span>
+        </a>
+        <a class="btn btn-primary" href="/download/macos" data-testid="nav-download-btn">下载 macOS 版</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section id="top" class="hero-section">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">本地优先，专为中国桌面微信打造</p>
+          <h1 class="hero-title">微信锁住了你 90% 的生意与承诺，却没给你一个能替你记事干活的分身。</h1>
+          <p class="hero-lead">WeSlack 常驻在桌面微信身旁：不改微信、不抢鼠标、原始聊天 100% 留在你的电脑里。它替你听完 50 秒长语音、拆开十层合并转发、标出前后报价冲突，把拟好的得体回复与合同文件一键装进剪贴板，你切回微信粘贴即发。</p>
+          <div class="hero-cta-row">
+            <a class="btn btn-primary btn-lg" href="/download/macos" data-testid="hero-download-btn">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>免费下载 macOS 客户端</span>
+            </a>
+            <a class="btn btn-secondary btn-lg" href="https://github.com/muyanaicode/WeSlack" target="_blank" rel="noopener noreferrer" data-testid="hero-github-btn">
+              <span>前往 GitHub 审阅源码</span>
+            </a>
+          </div>
+          <ul class="trust-facts" aria-label="核心安全与安装事实">
+            <li>MIT 永久开源免费</li>
+            <li>macOS 13+ 原生客户端（v0.2.0）</li>
+            <li>零进程注入，零自动发消息，零封号</li>
+            <li>免配云端密钥亦可本地运行</li>
+          </ul>
+        </div>
+
+        <aside class="hero-demo" aria-label="真实微信贴边拍板卡交互演示">
+          <div class="demo-chrome">
+            <div class="demo-chrome-left">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span class="demo-title">微信贴边分身，待你拍板</span>
+            </div>
+            <span class="demo-shortcut mono">⌘\ 切换贴边</span>
+          </div>
+          <div class="demo-tabs" role="tablist" aria-label="切换微信高频业务场景">
+            <button type="button" role="tab" class="demo-tab" id="tab-quote" aria-selected="true" aria-controls="panel-demo" data-scenario="quote">报价冲突预警</button>
+            <button type="button" role="tab" class="demo-tab" id="tab-forward" aria-selected="false" aria-controls="panel-demo" data-scenario="forward">合并转发审合同</button>
+            <button type="button" role="tab" class="demo-tab" id="tab-voice" aria-selected="false" aria-controls="panel-demo" data-scenario="voice">长语音与催办</button>
+          </div>
+          <div id="panel-demo" class="demo-body" role="tabpanel" aria-labelledby="tab-quote" data-testid="hero-demo-panel">
+            <div class="demo-source-row">
+              <span class="badge badge-warn" id="demo-badge">口径冲突预警</span>
+              <span class="demo-session" id="demo-session">宁波外贸大客户跟单群</span>
+              <span class="demo-time mono tabular" id="demo-time">2 分钟前</span>
+            </div>
+            <p class="demo-input" id="demo-input">原始消息：客户刚发来 48 秒语音与新版报价截图，要求按 24.5 万含税走货，并把账期拉长到 45 天。</p>
+            <div class="demo-verdict">
+              <p class="demo-verdict-label">分身已核对历史记忆</p>
+              <p class="demo-verdict-copy" id="demo-verdict">对比上周二定版记录：老板已明确「26.8 万不打折、账期上限 30 天」。本次客户口头压价差额 2.3 万，已为你匹配最新《产品阶梯价说明》。</p>
+            </div>
+            <div class="demo-reply-box">
+              <p class="demo-reply-label">拟好的人话回复（装填后由你亲自发出）</p>
+              <p class="demo-reply-copy" id="demo-reply">张总好，刚听完您的语音。26.8 万已经是含模具分摊后的底价，确实没法再降；账期这边我帮您向财务争取按 30 天执行，先发您一份阶梯价对照表方便内部同步。</p>
+            </div>
+            <div class="demo-actions">
+              <button type="button" class="btn btn-primary" id="demo-copy-btn" data-testid="demo-copy-btn">体验 2 秒装填回复</button>
+              <span class="demo-feedback" id="demo-feedback" role="status" aria-live="polite">切回微信按 ⌘V 回车即发</span>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <div class="container showcase-wrap">
+        <figure class="workbench-frame">
+          <img
+            src="/assets/workbench-1440.png"
+            alt="WeSlack 桌面端工作台界面：左侧跨微信虚拟频道列表与右侧结构化对话脉络及行动待办"
+            width="1440"
+            height="900"
+            fetchpriority="high"
+            class="workbench-img"
+          >
+          <figcaption class="workbench-caption">
+            <span>真实桌面工作台界面：支持微信贴边窄栏与宽屏深度工作台一键切换</span>
+            <a href="https://github.com/muyanaicode/WeSlack/releases/tag/v0.2.0" target="_blank" rel="noopener noreferrer">查看 v0.2.0 完整更新日志</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="pain" class="section section-alt">
+      <div class="container split-section">
+        <div class="section-intro">
+          <p class="eyebrow">真实痛点</p>
+          <h2 class="section-title">为什么海外个人助手一到中国微信面前全部失灵？</h2>
+          <p class="section-desc">你的客户询盘、报价定版、合同修订、会计催报税、甚至房东通知腾房，全都埋在个人微信里。微信没有对外接口，结果每天都在为「找记录、听语音、怕漏回」付隐形税。</p>
+        </div>
+        <ol class="pain-list">
+          <li class="pain-item">
+            <span class="item-index mono tabular">一</span>
+            <div>
+              <h3>五段 50 秒长语音 + 三层合并转发，找一个数字翻半小时</h3>
+              <p>开会时没法外放语音，截图里的报价表根本搜不到，合作方随手甩来的一串合并转发里藏着关键截止期——等想起来早已错过交期。</p>
+            </div>
+          </li>
+          <li class="pain-item">
+            <span class="item-index mono tabular">二</span>
+            <div>
+              <h3>同一客户散在四个群，前后报价自相矛盾丢毛利</h3>
+              <p>对客大群、内部报价小群、销售私聊各说各话，老板昨天定下的底价被刷屏淹没，同事随口报出旧价，一单亏掉半年利润。</p>
+            </div>
+          </li>
+          <li class="pain-item">
+            <span class="item-index mono tabular">三</span>
+            <div>
+              <h3>网页 AI 全是「失忆局外人」，每天手工当复制粘贴工</h3>
+              <p>每次问 AI 都要手工截几十条记录贴进网页，它既不记得这位老客户去年的习惯，也拿不到你电脑桌面的报价单与合同定稿。</p>
+            </div>
+          </li>
+          <li class="pain-item">
+            <span class="item-index mono tabular">四</span>
+            <div>
+              <h3>市面微信外挂动辄封号泄密，主力号根本赌不起</h3>
+              <p>注入微信进程、模拟自动秒回、把私密聊天和家人群全部上传陌生云盘——主力微信号一旦封禁，十年人脉和客户全盘归零。</p>
+            </div>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">核心特性</p>
+          <h2 class="section-title">从读懂微信到替你把活干完，四步稳健闭环</h2>
+          <p class="section-desc">只看你打勾授权的工作群，把杂乱刷屏收敛成可以直接拍板的成果。</p>
+        </div>
+
+        <div class="feature-rows">
+          <article class="feature-row">
+            <div class="feature-tag">全模态只读感知</div>
+            <div class="feature-main">
+              <h3>读懂微信长语音、高清截图、多层合并转发与合同附件</h3>
+              <p>长语音在你的电脑本地离线转文字，高清报价截图端侧直接识字，多层嵌套的合并转发自动展开还原上下文，客户发来的合同与表格文件自动归位到对应项目目录。</p>
+            </div>
+          </article>
+          <article class="feature-row">
+            <div class="feature-tag">跨群长期记忆</div>
+            <div class="feature-main">
+              <h3>自动按客户与事项拆封频道，前后报价冲突实时预警</h3>
+              <p>把散落在多个群聊和私聊里的同一客户对话自动收拢，持续记录历史定版金额、未兑现承诺与沟通偏好。一旦出现前后报价或交期矛盾，立即在「待你拍板」列表高亮预警。</p>
+            </div>
+          </article>
+          <article class="feature-row">
+            <div class="feature-tag">免云端本地执行</div>
+            <div class="feature-main">
+              <h3>直接驱动你电脑里的本地智能体，把 95% 的苦力活干完</h3>
+              <p>无需额外购买云端算力或到处填密钥，可直接调用你电脑里已安装的智能体或离线本地模型审合同、配资料、拟人话回复，按你的说话分寸和业务红线准备好成果等你签字。</p>
+            </div>
+          </article>
+          <article class="feature-row">
+            <div class="feature-tag">2 秒安全回传</div>
+            <div class="feature-main">
+              <h3>剪贴板一键装填回微信，并支持桌面实体拍板外设演进</h3>
+              <p>按一下快捷键，建议回复与产出文件即装入系统剪贴板并自动唤起微信窗口，由你确认后粘贴发出；同时内置窗口标题端侧视觉防错群核验，支持后续接入桌面实体拍板外设。</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="advantages" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">对比优势</p>
+          <h2 class="section-title">为什么敢在主力微信号旁 24 小时安心常驻？</h2>
+          <p class="section-desc">不拿你的账号安全赌效率，也不拿你的隐私换省事。</p>
+        </div>
+
+        <div class="table-scroll" role="region" aria-label="方案对比表" tabindex="0">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col">关键维度</th>
+                <th scope="col" class="col-weslack">WeSlack 本地个人分身</th>
+                <th scope="col">网页 AI 手工复制粘贴</th>
+                <th scope="col">注入式微信群控外挂</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">账号封禁风险</th>
+                <td class="col-weslack"><strong>零侵入只读</strong>：不改微信、不注入内存、不伪造软件自动发送</td>
+                <td>无封号风险，但每天耗费大量手工搬运时间</td>
+                <td>极高：拦截内存或模拟秒回极易触发永久封号</td>
+              </tr>
+              <tr>
+                <th scope="row">聊天记录隐私</th>
+                <td class="col-weslack"><strong>100% 留在本机</strong>：默认全不监听，仅勾选工作群本地建库</td>
+                <td>手工粘贴原文直接暴露给外部网页服务</td>
+                <td>通常全量上传第三方云端服务器留存</td>
+              </tr>
+              <tr>
+                <th scope="row">家人群保护</th>
+                <td class="col-weslack"><strong>物理级隔离硬锁</strong>：家人私密永不进入商业推理或外部同步</td>
+                <td>靠人工小心翼翼避免误贴</td>
+                <td>无区分或仅靠脆弱关键词过滤</td>
+              </tr>
+              <tr>
+                <th scope="row">跨群记忆与防报错价</th>
+                <td class="col-weslack"><strong>持续记忆 + 冲突预警</strong>：跨群追踪报价版本与未兑现承诺</td>
+                <td>每次新开对话就失忆，无法发现前后矛盾</td>
+                <td>只做关键词机械自动回复，不懂商业上下文</td>
+              </tr>
+              <tr>
+                <th scope="row">代码透明度</th>
+                <td class="col-weslack"><strong>MIT 开源可审计</strong>：GitHub 全量源码公开，数据流向顶栏实时可见</td>
+                <td>闭源黑盒</td>
+                <td>闭源灰产软件，安全无保障</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="value" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">商业价值与方案</p>
+          <h2 class="section-title">把每天被微信切碎的 90 分钟，还给真正赚钱的决策</h2>
+          <p class="section-desc">单机个人分身核心永久开源免费；需要免配置托管、跨端同步或团队商机看板时，再按需升级。</p>
+        </div>
+
+        <div class="value-strip">
+          <div class="value-metric">
+            <span class="metric-num mono tabular">2 秒</span>
+            <span class="metric-label">从待拍板卡片装填回复与合同文件回微信</span>
+          </div>
+          <div class="value-metric">
+            <span class="metric-num mono tabular">100%</span>
+            <span class="metric-label">原始聊天、语音与家人私密留驻你的电脑</span>
+          </div>
+          <div class="value-metric">
+            <span class="metric-num mono tabular">¥0</span>
+            <span class="metric-label">开源单机核心永久免费，不阉割核心功能</span>
+          </div>
+        </div>
+
+        <div class="plans-grid">
+          <article class="plan-card plan-card-featured">
+            <div class="plan-head">
+              <div>
+                <span class="badge badge-accent">MIT 开源</span>
+                <h3 class="plan-name">Community 开源自托管版</h3>
+              </div>
+              <div class="plan-price">
+                <span class="price-figure tabular">¥0</span>
+                <span class="price-unit">永久免费</span>
+              </div>
+            </div>
+            <p class="plan-audience">适合开发者、效率极客与本地优先个人用户</p>
+            <p class="plan-meta">本地自托管核心能力完整不阉割；支持免密钥直连本机已装智能体、离线本地模型或自备主流国产模型账号</p>
+            <ul class="plan-list">
+              <li>macOS 原生桌面贴边分身，本地只读吃透你勾选工作群的文字、截图、多层合并转发与长语音</li>
+              <li>毫秒级中文全文与语义联合检索，自动沉淀客户人物与项目事项长期记忆并预警前后报价冲突</li>
+              <li>本机隐私白名单隔离，家人群物理锁死不外流，支持随时授权本机智能体只读调用记忆档案</li>
+              <li>免配云端密钥直连本机已装智能体改合同、配资料，拟好纯人话回复 2 秒装填剪贴板回微信</li>
+            </ul>
+            <a class="btn btn-primary plan-cta" href="/download/macos">立即免费下载 macOS 版</a>
+          </article>
+          <article class="plan-card">
+            <div class="plan-head">
+              <div>
+                <span class="badge">免配置推荐</span>
+                <h3 class="plan-name">Cloud Pro 个人托管版</h3>
+              </div>
+              <div class="plan-price">
+                <span class="price-figure tabular">¥49</span>
+                <span class="price-unit">每月</span>
+              </div>
+            </div>
+            <p class="plan-audience">适合外贸业务员、独立猎头、MCN 媒介与一人公司主理人</p>
+            <p class="plan-meta">年付折合 ¥39 / 月，开通即享 14 天托管体验额度；含每月 3,000 次群聊话题折叠与 50,000 条跨群历史记忆托管容量</p>
+            <ul class="plan-list">
+              <li>开箱即用的职场中文对话折叠与行动项提取服务，免配模型密钥，出站前自动本地脱敏且云端零留存</li>
+              <li>端到端加密跨设备同步待办卡片与手机端每日晨报，离开电脑也不漏掉关键客户节点</li>
+              <li>一键授权同步飞书、企业微信、钉钉与 Notion，办妥状态双向更新，告别手工来回粘贴</li>
+              <li>内置外贸询盘跟单、猎头寻访推进、咨询交付三大行业业务模板，上线当天就能提效</li>
+            </ul>
+            <a class="btn btn-secondary plan-cta" href="https://github.com/muyanaicode/WeSlack/issues/new?labels=cloud-managed&amp;title=%5BWeSlack%20%E6%96%B9%E6%A1%88%E5%92%A8%E8%AF%A2%5D%20Cloud%20Pro%20%E4%B8%AA%E4%BA%BA%E6%89%98%E7%AE%A1%E7%89%88" target="_blank" rel="noopener noreferrer">预约 Cloud Pro 托管席位</a>
+          </article>
+          <article class="plan-card">
+            <div class="plan-head">
+              <div>
+                <span class="badge">业务组协同</span>
+                <h3 class="plan-name">Cloud Team 团队协同版</h3>
+              </div>
+              <div class="plan-price">
+                <span class="price-figure tabular">¥129</span>
+                <span class="price-unit">每席每月</span>
+              </div>
+            </div>
+            <p class="plan-audience">适合 3–50 人外贸销售组、精品猎头团队与咨询项目组</p>
+            <p class="plan-meta">3 席起订，年付折合 ¥99 / 席 / 月；团队共享双倍算力配额池与商机进展共享看板</p>
+            <ul class="plan-list">
+              <li>包含 Cloud Pro 全部能力，成员私聊与原始微信库仍 100% 留存各自电脑</li>
+              <li>逐卡片显式点选同步至团队共享商机与候选人看板，主管透明跟进交期而不触碰员工私聊</li>
+              <li>团队统一商机字段模板与权限审计，老板透明掌握交期与跟进节奏，同时守住员工私聊边界</li>
+              <li>无缝衔接企业级商机跟进智能体工作台</li>
+            </ul>
+            <a class="btn btn-secondary plan-cta" href="https://github.com/muyanaicode/WeSlack/issues/new?labels=cloud-managed&amp;title=%5BWeSlack%20%E6%96%B9%E6%A1%88%E5%92%A8%E8%AF%A2%5D%20Cloud%20Team%20%E5%9B%A2%E9%98%9F%E5%8D%8F%E5%90%8C%E7%89%88" target="_blank" rel="noopener noreferrer">预约团队协同版演示</a>
+          </article>
+          <article class="plan-card">
+            <div class="plan-head">
+              <div>
+                <span class="badge">企业合规</span>
+                <h3 class="plan-name">Enterprise 私有网关与定制</h3>
+              </div>
+              <div class="plan-price">
+                <span class="price-figure tabular">按需定制</span>
+                <span class="price-unit">专属方案</span>
+              </div>
+            </div>
+            <p class="plan-audience">适合中大型出海企业、律所财税咨询机构与高敏合规组织</p>
+            <p class="plan-meta">支持年度采购合同、增值税专用发票与专属 SLA；独享企业专属隔离推理网关与自定义业务系统连接器</p>
+            <ul class="plan-list">
+              <li>企业专属隔离推理环境与零落盘视觉合规策略锁，满足金融、律所与大型制造合规要求</li>
+              <li>提供企业级统一权限鉴权、用量审计与多端协同受控接入，按组织架构灵活管理</li>
+              <li>定制打通自建外贸 ERP、用友金蝶或专属客情管理中台</li>
+            </ul>
+            <a class="btn btn-secondary plan-cta" href="https://github.com/muyanaicode/WeSlack/issues/new?labels=cloud-managed&amp;title=%5BWeSlack%20%E6%96%B9%E6%A1%88%E5%92%A8%E8%AF%A2%5D%20Enterprise%20%E7%A7%81%E6%9C%89%E7%BD%91%E5%85%B3%E4%B8%8E%E5%AE%9A%E5%88%B6" target="_blank" rel="noopener noreferrer">联系架构师定制方案</a>
+          </article>
+        </div>
+
+        <p class="compliance-note">无论使用开源自托管还是 WeSlack Cloud 托管版，微信原始数据库与未授权会话均 100% 驻留本机，绝不上传中心化服务器；云端仅处理脱敏后的摘要推理与端到端加密结构化待办卡片。</p>
+      </div>
+    </section>
+
+    <section class="cta-banner-section">
+      <div class="container">
+        <div class="cta-banner">
+          <div class="cta-banner-copy">
+            <h2>现在就给你的桌面微信装上本地分身</h2>
+            <p>30 秒完成安装，先只勾选 1 个测试工作群体验「长语音转字 + 报价冲突预警 + 2 秒拍板回传」。欢迎前往 GitHub 点亮 Star、查看源码或提出你的真实业务场景。</p>
+          </div>
+          <div class="cta-banner-actions">
+            <a class="btn btn-primary btn-lg" href="/download/macos" data-testid="footer-download-btn">下载 macOS 安装包（v0.2.0）</a>
+            <a class="btn btn-secondary btn-lg" href="https://github.com/muyanaicode/WeSlack" target="_blank" rel="noopener noreferrer" data-testid="footer-github-btn">打开 GitHub 仓库（muyanaicode/WeSlack）</a>
+          </div>
+          <div class="cli-copy-bar">
+            <code class="mono" id="clone-cmd">git clone https://github.com/muyanaicode/WeSlack.git</code>
+            <button type="button" class="btn btn-ghost" id="copy-clone-btn" data-testid="copy-clone-btn">复制源码克隆命令</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <strong>WeSlack</strong>
+        <span>由 沐言 AI 开源维护（MIT License）</span>
+      </div>
+      <div class="footer-links">
+        <a href="/download/macos">macOS 下载</a>
+        <a href="https://github.com/muyanaicode/WeSlack" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+        <a href="https://github.com/muyanaicode/WeSlack/releases/tag/v0.2.0" target="_blank" rel="noopener noreferrer">发布日志</a>
+        <a href="https://github.com/muyanaicode/WeSlack/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>
+        <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">京ICP备2026022436号</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
