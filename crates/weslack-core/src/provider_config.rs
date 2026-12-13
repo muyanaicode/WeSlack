@@ -231,6 +231,7 @@ fn merge_saved_slot(dst: &mut StoredProviderSlot, src: Option<&Value>, allow_key
         dst.provider_type = match t.trim().to_ascii_lowercase().as_str() {
             "openai" => ProviderProtocol::Openai,
             "ollama" => ProviderProtocol::Ollama,
+            "local_agent" => ProviderProtocol::LocalAgent,
             _ => dst.provider_type,
         };
     }
@@ -276,22 +277,27 @@ pub fn to_public_settings(cfg: &StoredProviderConfig) -> PublicProviderSettings 
     };
 
     let active_slot = cfg.active_slot();
-    let leaves_computer = cfg.active != ProviderSlotId::Local;
-    let destination_host = if leaves_computer {
-        extract_url_host(&active_slot.base_url)
-    } else if !active_slot.base_url.trim().is_empty() {
-        extract_url_host(&active_slot.base_url)
-    } else {
-        None
-    };
-
     let active_model = if active_slot.model.trim().is_empty() {
         match cfg.active {
+            ProviderSlotId::Local if active_slot.provider_type == ProviderProtocol::LocalAgent => {
+                "auto".to_string()
+            }
             ProviderSlotId::Local => "local-rule-v2".to_string(),
             ProviderSlotId::Byok | ProviderSlotId::Cloud => String::new(),
         }
     } else {
         active_slot.model.clone()
+    };
+
+    let leaves_computer = cfg.active != ProviderSlotId::Local;
+    let destination_host = if leaves_computer {
+        extract_url_host(&active_slot.base_url)
+    } else if active_slot.provider_type == ProviderProtocol::LocalAgent {
+        Some(format!("local-agent:{}", active_model))
+    } else if !active_slot.base_url.trim().is_empty() {
+        extract_url_host(&active_slot.base_url)
+    } else {
+        None
     };
 
     PublicProviderSettings {
@@ -408,6 +414,14 @@ fn apply_slot_patch(
         cur.provider_type = match t.trim().to_ascii_lowercase().as_str() {
             "openai" => ProviderProtocol::Openai,
             "ollama" => ProviderProtocol::Ollama,
+            "local_agent" => {
+                if name != "local" {
+                    return Err(WeSlackError::InvalidInput(
+                        "仅本机槽位支持本机智能体直推协议".into(),
+                    ));
+                }
+                ProviderProtocol::LocalAgent
+            }
             _ => cur.provider_type,
         };
     }
@@ -466,6 +480,25 @@ pub fn list_provider_presets() -> Vec<ProviderPresetItem> {
             base_url: String::new(),
             default_model: "local-rule-v2".to_string(),
             recommended_models: vec!["local-rule-v2".to_string()],
+            env_var_hint: String::new(),
+        },
+        ProviderPresetItem {
+            preset_id: "local-agent-auto".to_string(),
+            slot: ProviderSlotId::Local,
+            label: "本机智能体直推（免配密钥）".to_string(),
+            region_tag: "本机进程".to_string(),
+            provider_type: ProviderProtocol::LocalAgent,
+            base_url: String::new(),
+            default_model: "auto".to_string(),
+            recommended_models: vec![
+                "auto".to_string(),
+                "claude".to_string(),
+                "kimi".to_string(),
+                "codex".to_string(),
+                "gemini".to_string(),
+                "opencode".to_string(),
+                "agy".to_string(),
+            ],
             env_var_hint: String::new(),
         },
         ProviderPresetItem {

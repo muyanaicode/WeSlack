@@ -396,6 +396,9 @@ export function App(): ReactElement {
                       s.setTab("channels");
                       s.setChannelSubView("stream");
                     }}
+                    onRehearseHardwarePod={(sid, reply, file) =>
+                      void a.handleRehearseHardwarePod(sid, reply, file, false)
+                    }
                   />
                 ) : (
                   <AgentChatView
@@ -683,6 +686,12 @@ export function App(): ReactElement {
         providerSettings={s.providerSettings}
         providerPresets={s.providerPresets}
         onApplyPreset={a.handleApplyProviderPreset}
+        localRuntime={s.localRuntime}
+        hardwarePod={s.hardwarePod}
+        activeSessionId={s.activeSessionId}
+        onRefreshLocalRuntime={() => void a.handleRefreshLocalRuntime()}
+        onControlLocalRuntime={(act, mp) => void a.handleControlLocalRuntime(act, mp)}
+        onRehearseHardwarePod={(sid) => void a.handleRehearseHardwarePod(sid, undefined, undefined, false)}
         proactiveSettings={s.proactiveSettings}
         onProactiveSettingsChange={s.setProactiveSettings}
         sessions={s.sessions}

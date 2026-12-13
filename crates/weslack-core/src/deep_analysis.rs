@@ -87,6 +87,16 @@ pub fn call_configured_chat_json(
     let slot = cfg.active_slot();
     match cfg.active {
         ProviderSlotId::Local => {
+            if slot.provider_type == ProviderProtocol::LocalAgent {
+                let safe_prompt = redact_sensitive_for_llm(redacted_user_prompt);
+                return crate::local_runtime::call_local_agent_json(
+                    system_prompt,
+                    &safe_prompt,
+                    slot.model.trim(),
+                    max_tokens,
+                )
+                .map(Some);
+            }
             if slot.base_url.trim().is_empty() {
                 return Ok(None);
             }
@@ -116,6 +126,9 @@ pub fn call_configured_chat_json(
                     None,
                     max_tokens,
                 )?,
+                ProviderProtocol::LocalAgent => {
+                    return Err(WeSlackError::InvalidInput("本机智能体直推已提前分支处理".into()));
+                }
             };
             Ok(Some((content, truncated, format!("local:{}", slot.model.trim()))))
         }
@@ -147,6 +160,11 @@ pub fn call_configured_chat_json(
                     api_key.as_deref(),
                     max_tokens,
                 )?,
+                ProviderProtocol::LocalAgent => {
+                    return Err(WeSlackError::InvalidInput(
+                        "仅本机槽位支持本机智能体直推协议".into(),
+                    ));
+                }
             };
             Ok(Some((
                 content,
@@ -770,7 +788,9 @@ pub fn analyze_pasted_text(
     let clean_chat: String = chat.trim().chars().take(200).collect();
 
     let cfg = load_provider_config(Some(settings));
-    let (chat_for_model, redacted_for_model) = if cfg.active == ProviderSlotId::Local {
+    let (chat_for_model, redacted_for_model) = if cfg.active == ProviderSlotId::Local
+        && cfg.providers.local.provider_type != ProviderProtocol::LocalAgent
+    {
         (clean_chat.clone(), trimmed_text.to_string())
     } else {
         (

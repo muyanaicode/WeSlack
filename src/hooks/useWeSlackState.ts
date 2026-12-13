@@ -44,7 +44,9 @@ import type {
   ChatSession,
   CloudCatalog,
   DaemonRuntimeStatus,
+  HardwarePodStatus,
   HybridSearchResponse,
+  LocalRuntimeStatus,
   MaterialAsset,
   MaterialKind,
   MemoryEntityKind,
@@ -135,6 +137,8 @@ export function useWeSlackState() {
   const [newMemSummary, setNewMemSummary] = useState<string>("");
   const [newMemNotes, setNewMemNotes] = useState<string>("");
   const [providerPresets, setProviderPresets] = useState<ProviderPresetItem[]>([]);
+  const [localRuntime, setLocalRuntime] = useState<LocalRuntimeStatus | null>(null);
+  const [hardwarePod, setHardwarePod] = useState<HardwarePodStatus | null>(null);
   const [agentPersona, setAgentPersona] = useState<PersonalAgentPersona>({
     owner_name: "我",
     role_title: "业务负责人",
@@ -321,6 +325,8 @@ export function useWeSlackState() {
     setAgentChats(d.agent_chats ?? []);
     setMemoryProfiles(d.memory_profiles ?? []);
     setAgentSkills(d.agent_skills ?? []);
+    if (d.local_runtime) setLocalRuntime(d.local_runtime);
+    if (d.hardware_pod) setHardwarePod(d.hardware_pod);
     setSubscriptions(d.subscriptions ?? []);
     setMaterials(d.materials ?? []);
     if (d.proactive_settings) setProactiveSettings(d.proactive_settings);
@@ -1196,7 +1202,8 @@ export function useWeSlackState() {
     setTaskDeliverables, memoryProfiles, setMemoryProfiles, memoryKindFilter, setMemoryKindFilter,
     memoryQuery, setMemoryQuery, memoryNoteDrafts, setMemoryNoteDrafts, newMemTitle, setNewMemTitle,
     newMemKind, setNewMemKind, newMemSubtitle, setNewMemSubtitle, newMemSummary, setNewMemSummary,
-    newMemNotes, setNewMemNotes, providerPresets, agentPersona, setAgentPersona, personalBrief,
+    newMemNotes, setNewMemNotes, providerPresets, localRuntime, setLocalRuntime, hardwarePod,
+    setHardwarePod, agentPersona, setAgentPersona, personalBrief,
     setPersonalBrief, settingsSessionQuery, setSettingsSessionQuery, subscriptions, setSubscriptions,
     materials, setMaterials, proactiveSettings, setProactiveSettings, daemonStatus, setDaemonStatus,
     onboarded, setOnboarded, onboardingStep, setOnboardingStep, onboardingSelected,

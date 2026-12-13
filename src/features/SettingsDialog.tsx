@@ -10,6 +10,8 @@ import type {
   AppSettings,
   ChatSession,
   CloudCatalog,
+  HardwarePodStatus,
+  LocalRuntimeStatus,
   ProactiveSettings,
   ProviderPresetItem,
   ProviderProtocol,
@@ -27,6 +29,12 @@ export function SettingsDialog({
   providerSettings,
   providerPresets,
   onApplyPreset,
+  localRuntime,
+  hardwarePod,
+  activeSessionId,
+  onRefreshLocalRuntime,
+  onControlLocalRuntime,
+  onRehearseHardwarePod,
   proactiveSettings,
   onProactiveSettingsChange,
   sessions,
@@ -56,6 +64,12 @@ export function SettingsDialog({
   providerSettings: PublicProviderSettings | null;
   providerPresets: ProviderPresetItem[];
   onApplyPreset: (preset: ProviderPresetItem) => void;
+  localRuntime: LocalRuntimeStatus | null;
+  hardwarePod: HardwarePodStatus | null;
+  activeSessionId: string;
+  onRefreshLocalRuntime: () => void;
+  onControlLocalRuntime: (action: "start" | "stop", modelPath?: string) => void;
+  onRehearseHardwarePod: (sessionId: string) => void;
   proactiveSettings: ProactiveSettings | null;
   onProactiveSettingsChange: (next: ProactiveSettings) => void;
   sessions: ChatSession[];
@@ -302,6 +316,9 @@ export function SettingsDialog({
                             }
                           >
                             <option value="ollama">本机原生接口（/api/chat）</option>
+                            <option value="local_agent">
+                              本机已装智能体直推（Claude / Kimi / Codex 免配密钥）
+                            </option>
                             <option value="openai">
                               OpenAI 兼容回环（LM Studio / llama.cpp / vLLM / Magpie）
                             </option>
@@ -311,37 +328,45 @@ export function SettingsDialog({
                       </div>
                     )}
 
-                    <div className="field-group">
-                      <label htmlFor={`prov-url-${slotId}`} className="field-label">
-                        接口地址
-                      </label>
-                      <input
-                        id={`prov-url-${slotId}`}
-                        type="url"
-                        className="text-input mono"
-                        placeholder={meta.urlPlaceholder}
-                        value={draft.base_url}
-                        onChange={(e) =>
-                          onProviderDraftChange({
-                            ...providerDraft,
-                            providers: {
-                              ...providerDraft.providers,
-                              [slotId]: { ...draft, base_url: e.target.value },
-                            },
-                          })
-                        }
-                      />
-                    </div>
+                    {!(slotId === "local" && draft.type === "local_agent") && (
+                      <div className="field-group">
+                        <label htmlFor={`prov-url-${slotId}`} className="field-label">
+                          接口地址
+                        </label>
+                        <input
+                          id={`prov-url-${slotId}`}
+                          type="url"
+                          className="text-input mono"
+                          placeholder={meta.urlPlaceholder}
+                          value={draft.base_url}
+                          onChange={(e) =>
+                            onProviderDraftChange({
+                              ...providerDraft,
+                              providers: {
+                                ...providerDraft.providers,
+                                [slotId]: { ...draft, base_url: e.target.value },
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                    )}
 
                     <div className="field-group">
                       <label htmlFor={`prov-model-${slotId}`} className="field-label">
-                        模型名称
+                        {slotId === "local" && draft.type === "local_agent"
+                          ? "本机智能体执行器（auto / claude / kimi / codex / gemini / opencode / agy）"
+                          : "模型名称"}
                       </label>
                       <input
                         id={`prov-model-${slotId}`}
                         type="text"
                         className="text-input mono"
-                        placeholder={meta.modelPlaceholder}
+                        placeholder={
+                          slotId === "local" && draft.type === "local_agent"
+                            ? "auto"
+                            : meta.modelPlaceholder
+                        }
                         value={draft.model}
                         onChange={(e) =>
                           onProviderDraftChange({
@@ -354,6 +379,57 @@ export function SettingsDialog({
                         }
                       />
                     </div>
+
+                    {slotId === "local" && localRuntime && (
+                      <div className="msg-item" data-testid="local-runtime-panel">
+                        <div className="card-header">
+                          <span className="field-label">
+                            本机无云端推理就绪：已装 {localRuntime.ready_agent_count} 个智能体 ·{" "}
+                            {localRuntime.llama_server_installed
+                              ? localRuntime.loopback_alive
+                                ? "Metal 离线服务在线"
+                                : "llama-server 已安装"
+                              : "未安装 llama-server"}
+                          </span>
+                          <div className="topbar-actions">
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              onClick={onRefreshLocalRuntime}
+                            >
+                              刷新探测
+                            </button>
+                            {localRuntime.llama_server_installed &&
+                              (localRuntime.managed_running ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-compact"
+                                  disabled={busyAction === "local-rt-stop"}
+                                  onClick={() => onControlLocalRuntime("stop")}
+                                >
+                                  停止离线服务
+                                </button>
+                              ) : localRuntime.gguf_models.length > 0 ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-compact"
+                                  disabled={busyAction === "local-rt-start"}
+                                  onClick={() =>
+                                    onControlLocalRuntime("start", localRuntime.gguf_models[0]?.path)
+                                  }
+                                >
+                                  启动离线权重
+                                </button>
+                              ) : null)}
+                          </div>
+                        </div>
+                        <p className="muted-copy mono">
+                          {localRuntime.gguf_models.length > 0
+                            ? `本地权重：${localRuntime.gguf_models.map((m) => `${m.name} (${m.size_mb}MB)`).join(" · ")}`
+                            : `离线拉起参考：${localRuntime.recommended_cli}`}
+                        </p>
+                      </div>
+                    )}
 
                     {slotId !== "local" && (
                       <>
@@ -629,6 +705,44 @@ export function SettingsDialog({
                     {busyAction === "rebuild-vec" ? "重建中" : "重建本地检索库"}
                   </button>
                 </div>
+              </div>
+            </fieldset>
+          )}
+
+          {hardwarePod && (
+            <fieldset className="provider-fieldset" data-testid="hardware-pod-fieldset">
+              <legend className="field-label">
+                软硬一体防封外设（ESP32-S3 Pod · macOS 演练沙盒）
+              </legend>
+              <div className="msg-item">
+                <div className="card-header">
+                  <span className="field-label">
+                    {hardwarePod.mode === "usb_ready"
+                      ? `已发现 USB 外设：${hardwarePod.usb_ports[0]}`
+                      : "虚拟演练沙盒（未插 ESP32-S3 时仅做端侧标题核验与报文审计）"}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    disabled={!activeSessionId || busyAction === `pod-rehearse-${activeSessionId}`}
+                    onClick={() => onRehearseHardwarePod(activeSessionId)}
+                  >
+                    演练窗口 OCR 互锁
+                  </button>
+                </div>
+                <div className="meta-row mono">
+                  <span>协议 {hardwarePod.protocol}</span>
+                  <span>
+                    防封速率 {hardwarePod.hourly_used}/{hardwarePod.hourly_limit} 次每小时
+                  </span>
+                  <span>固件 {hardwarePod.firmware_sketch}</span>
+                </div>
+                {hardwarePod.recent_receipts.slice(0, 3).map((rec) => (
+                  <p key={rec.receipt_id} className="muted-copy">
+                    {rec.session_title} · {rec.interlock.passed ? "核验通过" : "已拦截"} · 停顿{" "}
+                    {rec.reading_delay_ms}ms · {rec.interlock.reason}
+                  </p>
+                ))}
               </div>
             </fieldset>
           )}

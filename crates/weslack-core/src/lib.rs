@@ -12,6 +12,8 @@ pub mod degrade;
 pub mod demo_seed;
 pub mod error;
 pub mod handoff;
+pub mod hardware_pod;
+pub mod local_runtime;
 pub mod mcp_bridge;
 pub mod memory;
 pub mod models;

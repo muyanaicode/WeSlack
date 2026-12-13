@@ -33,9 +33,12 @@ pub fn analyze_session_messages(
     let todos = extract_todos_deterministic(messages, &settings.current_user_aliases);
     let cfg = load_provider_config(Some(settings));
 
-    // 严格遵守激活槽位声明：active == Local 且未配置回环地址时，绝不因环境变量存在而静默发往外网。
+    // 严格遵守激活槽位声明：active == Local 且未配置回环地址且非本机智能体直推时，绝不因环境变量存在而静默发往外网。
     let should_call_provider = match cfg.active {
-        ProviderSlotId::Local => !cfg.providers.local.base_url.trim().is_empty(),
+        ProviderSlotId::Local => {
+            !cfg.providers.local.base_url.trim().is_empty()
+                || cfg.providers.local.provider_type == crate::models::ProviderProtocol::LocalAgent
+        }
         ProviderSlotId::Byok | ProviderSlotId::Cloud => true,
     };
 
@@ -79,7 +82,9 @@ fn call_provider_clusters(
     let transcript_lines: Vec<String> = messages
         .iter()
         .map(|m| {
-            let clean = if cfg.active == ProviderSlotId::Local {
+            let clean = if cfg.active == ProviderSlotId::Local
+                && cfg.providers.local.provider_type != crate::models::ProviderProtocol::LocalAgent
+            {
                 m.display_text.clone()
             } else {
                 redact_sensitive_for_llm(&m.display_text)

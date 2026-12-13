@@ -266,7 +266,7 @@ export interface AppSettings {
 }
 
 export type ProviderSlotId = "local" | "byok" | "cloud";
-export type ProviderProtocol = "ollama" | "openai";
+export type ProviderProtocol = "ollama" | "openai" | "local_agent";
 
 export interface PublicProviderSlot {
   provider_type: ProviderProtocol;
@@ -505,6 +505,8 @@ export interface BootstrapPayload {
   agent_chats?: AgentChat[];
   memory_profiles?: MemoryProfile[];
   agent_skills?: AgentSkillSummary[];
+  local_runtime?: LocalRuntimeStatus;
+  hardware_pod?: HardwarePodStatus;
   proactive_rev?: number;
   snap: SidecarSnapPlan;
   vault_status: VaultStatusReport;
@@ -699,6 +701,78 @@ export interface CloudPlanItem {
   highlights: string[];
   cta_label: string;
   cta_mode: "active_oss" | "waitlist";
+}
+
+export interface LocalGgufModelItem {
+  name: string;
+  path: string;
+  size_mb: number;
+}
+
+export interface LocalRuntimeStatus {
+  platform: string;
+  arch: string;
+  active_slot: ProviderSlotId;
+  local_protocol: ProviderProtocol;
+  llama_server_installed: boolean;
+  llama_server_bin?: string | null;
+  models_dir: string;
+  gguf_models: LocalGgufModelItem[];
+  managed_running: boolean;
+  managed_pid?: number | null;
+  managed_port: number;
+  managed_model?: string | null;
+  loopback_alive: boolean;
+  loopback_url: string;
+  recommended_cli: string;
+  ready_agent_count: number;
+  local_agents: AgentExecutor[];
+}
+
+export interface VisualInterlockReport {
+  passed: boolean;
+  expected_title: string;
+  observed_title: string;
+  ocr_engine: string;
+  window_rect?: Rect | null;
+  reason: string;
+  checked_at: number;
+}
+
+export interface HumanizedHidStep {
+  step: string;
+  chord?: string | null;
+  dwell_ms: number;
+  after_wait_ms: number;
+}
+
+export interface PodRehearsalReceipt {
+  receipt_id: string;
+  protocol: string;
+  session_id: string;
+  session_title: string;
+  transport: string;
+  usb_dispatched: boolean;
+  serial_port?: string | null;
+  clipboard_staged: boolean;
+  interlock: VisualInterlockReport;
+  reading_delay_ms: number;
+  hid_steps: HumanizedHidStep[];
+  hmac_sha256: string;
+  expires_at: number;
+  hourly_used: number;
+  hourly_limit: number;
+  created_at: number;
+}
+
+export interface HardwarePodStatus {
+  protocol: string;
+  mode: "virtual_sandbox" | "usb_ready";
+  usb_ports: string[];
+  hourly_used: number;
+  hourly_limit: number;
+  firmware_sketch: string;
+  recent_receipts: PodRehearsalReceipt[];
 }
 
 export interface CloudCatalog {

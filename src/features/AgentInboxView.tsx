@@ -79,6 +79,7 @@ export function AgentInboxView({
   onMuteSession,
   onStageMaterial,
   onJumpToSession,
+  onRehearseHardwarePod,
 }: {
   shellMode: ShellMode;
   decisionItems: UnifiedDecisionItem[];
@@ -128,6 +129,7 @@ export function AgentInboxView({
   onMuteSession: (sessionId: string) => void;
   onStageMaterial: (asset: MaterialAsset, mode: "copy_text" | "clipboard_file" | "reveal_finder") => void;
   onJumpToSession: (sessionId: string) => void;
+  onRehearseHardwarePod: (sessionId: string, replyText?: string, filePath?: string) => void;
 }): ReactElement {
   const executorLabel =
     agentExecutors.find((e) => e.id === agentChoice)?.label ?? agentChoice;
@@ -171,6 +173,14 @@ export function AgentInboxView({
           onSelect: () => onStageHandoff("reveal_finder", undefined, primaryFile, false),
         });
       }
+      if (item.sessionId) {
+        overflowItems.push({
+          id: `${item.id}-pod-rehearse`,
+          label: "演练硬件防封回传（窗口核验）",
+          onSelect: () =>
+            onRehearseHardwarePod(item.sessionId, item.suggestedReply ?? undefined, primaryFile),
+        });
+      }
       if (task.status !== "running") {
         overflowItems.push({
           id: `${item.id}-dismiss`,
@@ -198,11 +208,19 @@ export function AgentInboxView({
         },
       );
       if (item.sessionId) {
-        overflowItems.push({
-          id: `${item.id}-mute`,
-          label: "不再关注此会话",
-          onSelect: () => onMuteSession(item.sessionId),
-        });
+        overflowItems.push(
+          {
+            id: `${item.id}-pod-rehearse`,
+            label: "演练硬件防封回传（窗口核验）",
+            onSelect: () =>
+              onRehearseHardwarePod(item.sessionId, item.suggestedReply ?? undefined),
+          },
+          {
+            id: `${item.id}-mute`,
+            label: "不再关注此会话",
+            onSelect: () => onMuteSession(item.sessionId),
+          },
+        );
       }
       overflowItems.push({
         id: `${item.id}-dismiss`,

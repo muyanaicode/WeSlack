@@ -406,6 +406,7 @@ impl Default for ProviderSlotId {
 pub enum ProviderProtocol {
     Ollama,
     Openai,
+    LocalAgent,
 }
 
 /// 面向浏览器与前端的脱敏模型槽位配置：结构体不含 api_key 字段，从类型层面阻断密钥回传。

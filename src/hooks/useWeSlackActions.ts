@@ -15,8 +15,10 @@ import type {
   CircleTier,
   ContactMomentItem,
   DaemonRuntimeStatus,
+  HardwarePodStatus,
   HybridSearchResponse,
   ImageOcrRecord,
+  LocalRuntimeStatus,
   MaterialAsset,
   MaterialStageResult,
   MemoryProfile,
@@ -24,6 +26,7 @@ import type {
   NormalizedMessage,
   PersonalAgentPersona,
   PersonalBriefReport,
+  PodRehearsalReceipt,
   ProactiveItem,
   ProactiveSettings,
   ProviderPresetItem,
@@ -799,8 +802,72 @@ export function createWeSlackActions(s: StateHandle) {
     });
   };
 
+  const handleControlLocalRuntime = async (action: "start" | "stop", modelPath?: string) => {
+    s.setBusyAction(`local-rt-${action}`);
+    const res = await callBackendRpc<{ ok: boolean; message: string; runtime: LocalRuntimeStatus }>(
+      "local_runtime_control",
+      { action, model_path: modelPath ?? "", port: 8080 },
+    );
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.setErrorState(res.error);
+      return;
+    }
+    s.setLocalRuntime(res.data.runtime);
+    s.pushToast(res.data.message);
+  };
+
+  const handleRefreshLocalRuntime = async () => {
+    const [rtRes, podRes] = await Promise.all([
+      callBackendRpc<LocalRuntimeStatus>("local_runtime_status"),
+      callBackendRpc<HardwarePodStatus>("hardware_pod_status"),
+    ]);
+    if (rtRes.ok) s.setLocalRuntime(rtRes.data);
+    if (podRes.ok) s.setHardwarePod(podRes.data);
+    s.pushToast("已刷新本机推理与硬件演练状态");
+  };
+
+  const handleRehearseHardwarePod = async (
+    sessionId: string,
+    replyText?: string,
+    filePath?: string,
+    activateWechat = false,
+  ) => {
+    if (!sessionId) {
+      s.pushToast("请先选择一个已授权白名单会话后再演练窗口核验");
+      return;
+    }
+    s.setBusyAction(`pod-rehearse-${sessionId}`);
+    const res = await callBackendRpc<{
+      receipt: PodRehearsalReceipt;
+      pod_status: HardwarePodStatus;
+    }>("hardware_pod_rehearse", {
+      session_id: sessionId,
+      reply_text: replyText ?? "",
+      file_path: filePath ?? "",
+      stage_clipboard: Boolean(replyText || filePath),
+      activate_wechat: activateWechat,
+      dispatch_usb: false,
+    });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message);
+      return;
+    }
+    s.setHardwarePod(res.data.pod_status);
+    const r = res.data.receipt;
+    s.pushToast(
+      r.interlock.passed
+        ? `防错群核验通过（${r.interlock.ocr_engine}）· 拟人停顿 ${r.reading_delay_ms}ms · 已记录演练回执`
+        : `${r.interlock.reason}（拟人停顿 ${r.reading_delay_ms}ms）`,
+    );
+  };
+
   return {
     handleCopyDraft,
+    handleControlLocalRuntime,
+    handleRefreshLocalRuntime,
+    handleRehearseHardwarePod,
     handleRunHybridSearch,
     openSettingsModal,
     handleSaveSettings,

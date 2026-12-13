@@ -168,6 +168,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "agent_chats": store.list_agent_chats(40).unwrap_or_default(),
                 "memory_profiles": memory_profiles,
                 "agent_skills": agent_skills,
+                "local_runtime": crate::local_runtime::probe_local_inference_runtime(&provider_cfg),
+                "hardware_pod": crate::hardware_pod::hardware_pod_status(db_path),
                 "snap": snap,
                 "vault_status": vault_status,
                 "total_indexed": store.total_whitelisted_messages()?
@@ -2245,6 +2247,51 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "synced": moments.len(),
                 "moments": moments,
                 "memories": memories
+            }))
+        }
+        "local_runtime_status" => {
+            let settings = store.load_settings()?;
+            let cfg = load_provider_config(Some(&settings));
+            Ok(crate::local_runtime::probe_local_inference_runtime(&cfg))
+        }
+        "local_runtime_control" => {
+            let settings = store.load_settings()?;
+            let cfg = load_provider_config(Some(&settings));
+            let action = req_str(params, "action")?;
+            let model_path = params.get("model_path").and_then(|v| v.as_str());
+            let port = params.get("port").and_then(|v| v.as_u64()).unwrap_or(8080) as u16;
+            crate::local_runtime::control_local_llama_server(&action, model_path, port, &cfg)
+        }
+        "hardware_pod_status" => Ok(crate::hardware_pod::hardware_pod_status(db_path)),
+        "hardware_pod_rehearse" => {
+            let sid = req_str(params, "session_id")?;
+            let reply_text = params.get("reply_text").and_then(|v| v.as_str());
+            let file_path = params.get("file_path").and_then(|v| v.as_str());
+            let stage_clipboard = params
+                .get("stage_clipboard")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let activate_wechat = params
+                .get("activate_wechat")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dispatch_usb = params
+                .get("dispatch_usb")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let receipt = crate::hardware_pod::rehearse_or_dispatch_pod(
+                db_path,
+                &store,
+                &sid,
+                reply_text,
+                file_path,
+                stage_clipboard,
+                activate_wechat,
+                dispatch_usb,
+            )?;
+            Ok(json!({
+                "receipt": receipt,
+                "pod_status": crate::hardware_pod::hardware_pod_status(db_path)
             }))
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),

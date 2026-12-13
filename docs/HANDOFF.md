@@ -2,6 +2,14 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-13 · macOS 无云端本地智能体直推 + Apple Metal 离线运行时 + 微信窗口标题 Vision OCR 互锁与 ESP32-S3 Pod 演练沙盒
+
+- **免云端免配密钥本机智能体直推（`local_agent`）**：扩展 `ProviderProtocol::LocalAgent` 与 `crates/weslack-core/src/local_runtime.rs`，将「群聊话题聚类（`cognitive.rs`）」与「粘贴深析（`deep_analysis.rs`）」打通至本机已安装 CLI 智能体（`claude`/`kimi`/`codex`/`gemini`/`opencode`/`agy`/`qwen`，支持 `auto` 自动探测），出站前强制执行 `redact_sensitive_for_llm` 脱敏并在顶栏诚实披露 `本机智能体 · <id>`，内置一键预设 `local-agent-auto`。
+- **Apple Silicon 原生离线权重运行时（零 Ollama）**：在 `local_runtime.rs` 实现 `/opt/homebrew/bin/llama-server` 与 `~/.weslack/models/*.gguf` 探测、127.0.0.1 端口探活与严格回环绑定的启停管理（RPC：`local_runtime_status` / `local_runtime_control`），并在设置页展示本机 6 个已装智能体与 Metal 离线模型拉起命令。
+- **macOS 微信窗口标题 Apple Vision OCR 防错群互锁 + ESP32-S3 软硬一体协议**：新增 `crates/weslack-core/src/hardware_pod.rs` 与可烧录固件 `scripts/esp32s3-pod/esp32s3_weslack_pod.ino`（TinyUSB 复合 USB HID + 三挡物理开关 + 拍板键）；强制执行「白名单校验 + `FamilyInner` 物理硬锁 + 端侧 Vision OCR 窗口标题核验 + 每小时 25 次防封熔断 + HMAC-SHA256 拟人停顿报文」，未购置开发板前默认以 Virtual Pod 沙盒演练审计（RPC：`hardware_pod_status` / `hardware_pod_rehearse`，卡片 `⋯` 菜单与设置页均可一键演练）。
+- **门禁与真机实测**：新增 `crates/weslack-core/tests/macos_local_and_pod.rs`（含真机渲染中文微信标题 PNG 经 Apple Vision `weslack-ocr-macos` 实测互锁通过）与 `tests/macos-local-and-pod.test.mjs`；`lint-invariants` 0 违规 + 19/19 `--selftest`、`cargo test --workspace --offline` & Tauri `cargo check`、`npm test` 9/9、`npm run build`、`design doctor --strict`、`verify-modern-web --changed-only` 0 findings、`ego-browser` Studio/Sidecar 实测 0 溢出 0 报错；已静默重签安装 `/Applications/WeSlack.app` 并常驻生效。
+- **下一步**：在「设置 → 推理模型 → 本机无云端处理」一键点选「本机智能体直推（免配密钥）」或在终端用推荐命令拉起 `llama-server` 即可在 macOS 开展全链路测试；购入 `ESP32-S3` 开发板后烧录 `scripts/esp32s3-pod/esp32s3_weslack_pod.ino` 接入 USB 即可切换真实物理 HID。
+
 ## 2026-12-13 · 商业级 Personal Agent UI/UX 重构与防膨胀软件工厂门禁升级
 
 - **工厂防膨胀门禁（6 条新规则，19/19 自检）**：升级 `scripts/lint-invariants.mjs`，将组件行数上限（`App.tsx <= 1200` / `features|ui/*.tsx <= 850`）、卡片动作栏预算（`<= 3` 直接按钮）、禁阻断 `window.confirm/alert/prompt`、禁原始 `<pre>` 摘要、前端 RPC 契约一致性（对齐 `crates/weslack-core/src/rpc.rs`）与买家文案纯净度编译进确定性门禁，并新增独立测试套件 `tests/ux-commercial-grade.test.mjs`（接入 `package.json` `npm test`）。

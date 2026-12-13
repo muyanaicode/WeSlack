@@ -74,9 +74,9 @@ export const PROVIDER_META: Record<
   { title: string; hint: string; urlPlaceholder: string; modelPlaceholder: string }
 > = {
   local: {
-    title: "本机离线处理（默认推荐）",
-    hint: "留空地址即运行内置规则引擎，数据不出本机；也支持 LM Studio、llama.cpp、vLLM、Magpie 等本机回环端点。",
-    urlPlaceholder: "留空使用内置规则引擎，或填 http://127.0.0.1:1234/v1",
+    title: "本机无云端处理（默认推荐）",
+    hint: "支持三种本机方式：留空运行内置离线引擎、免配密钥直推本机已装智能体（Claude / Kimi / Codex），或接入 llama.cpp / LM Studio 本机回环。",
+    urlPlaceholder: "留空使用内置引擎，或填 http://127.0.0.1:8080/v1",
     modelPlaceholder: "local-rule-v2",
   },
   byok: {
@@ -194,8 +194,16 @@ export function describeDataDestination(ps: PublicProviderSettings | null): {
   remote: boolean;
 } {
   if (!ps || ps.active === "local") {
+    const localProto = ps?.providers.local.provider_type;
+    const modelName = ps?.active_model || (localProto === "local_agent" ? "auto" : "local-rule-v2");
+    if (localProto === "local_agent") {
+      return {
+        shortText: `本机智能体 · ${modelName}`,
+        text: `数据流向：经本机脱敏手机号与密钥后交由已安装的智能体进程（${modelName}）推理，无需云端网关密钥，微信原始数据库不出本机。`,
+        remote: false,
+      };
+    }
     const hasLoopback = Boolean(ps?.providers.local.base_url.trim());
-    const modelName = ps?.active_model || "local-rule-v2";
     return {
       shortText: hasLoopback
         ? `本机回环 · ${ps?.destination_host ?? "127.0.0.1"}`
