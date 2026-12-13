@@ -2,6 +2,13 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-13 · 商业级 Personal Agent UI/UX 重构与防膨胀软件工厂门禁升级
+
+- **工厂防膨胀门禁（6 条新规则，19/19 自检）**：升级 `scripts/lint-invariants.mjs`，将组件行数上限（`App.tsx <= 1200` / `features|ui/*.tsx <= 850`）、卡片动作栏预算（`<= 3` 直接按钮）、禁阻断 `window.confirm/alert/prompt`、禁原始 `<pre>` 摘要、前端 RPC 契约一致性（对齐 `crates/weslack-core/src/rpc.rs`）与买家文案纯净度编译进确定性门禁，并新增独立测试套件 `tests/ux-commercial-grade.test.mjs`（接入 `package.json` `npm test`）。
+- **巨石解构与 Granola × Raycast × Linear Inbox 体验升级**：将 `src/App.tsx` 从 7,913 行解构至 747 行（`-90.5%`），拆分为 `src/lib/`（`formatters.ts` / `decisionStream.ts` / `frictionTelemetry.ts`）、`src/ui/Primitives.tsx`（`ActionOverflowMenu` / `UndoToastRegion` / `ConfirmActionDialog` / `StructuredBriefCard`）、`src/hooks/`（`useWeSlackState.ts` / `useWeSlackActions.ts`）与 10 个聚焦视图 `src/features/*.tsx`；上线双模式壳层（`440px` 微信贴边伴侣态 / `1180px` 深度工作台，`⌘\` 切换持久化）、统一「待你拍板」决策流（去重合并任务/待办/主动项，`j/k` 选卡、`⌘⏎` 一键回传或批准、`E` 办妥 + 5 秒非阻塞可撤销 Toast `⌘Z`）、`0ms` 全局浮层 `⌘K` 指令盘（不劫持当前 Tab）、渐进披露 `⋯` 菜单与首用第 3 步真实首胜 AHA 预览卡。
+- **全门禁与真机实测**：`lint-invariants` 0 违规 + 19/19 `--selftest`、`npm test` 8/8、`npm run build`、`cargo test --workspace --offline` & Tauri `cargo check`、`design doctor --strict` 0 错误、`verify-modern-web --changed-only` 0 findings、`verify-buyer-value-copy` PASS；`ego-browser` 5 视口（`1440×900`/`1280×800`/`768×900`/`420×860` 贴边态/`375×812` 窄屏）实测修复窄屏 `.overflow-menu-panel` 左溢与 `< 16px` 移动端输入字体后全绿（5/5 `ok: true`、`consoleErrors: []`、`maxFooterButtons: 2`），验证 `⌘K` 零 Tab 劫持、Undo Toast 与引导第 3 步 AHA 卡片；已静默重签安装 `/Applications/WeSlack.app`（`WeSlack Local Signer`）并重启常驻生效。
+- **下一步**：桌面端已按新双模式工作台常驻运行，可按 `⌘\` 在贴边伴侣态与宽屏工作台间切换，按 `⌘K` 全局唤起指令盘，按 `j/k` + `⌘⏎` / `E` / `⌘Z` 高速清零待拍板流。
+
 ## 2026-12-13 · 2026 中国生态 Personal Agent 全面开发（微信六类富卡片 / 离线 OCR&ASR / 中国模型预设与 7 路 ACP / 人设冲突与简报 / 企微钉钉与 .ics）
 
 - **全模态微信感知与端侧离线引擎**：升级 `wechat_xml.rs` / `degrade.rs` / `vault_adapter.rs` / `storage.rs`，支持小程序、公众号链接、视频号、转账、位置、名片六类富卡片只读解包与 Zstd 补全；新增微信收藏夹（`favorite.db`）导入随手资料库与白名单联系人朋友圈（`sns.db`，`FamilyInner` 隐私硬锁）；新增 Apple Vision 端侧图片 OCR（`scripts/macos-ocr.swift` + `wechat_ocr.rs`，已编译安装 `~/.weslack/bin/weslack-ocr-macos` 与 `weslack-asr-macos` 并实机识图冒烟通过）及 `sherpa-onnx` SenseVoice / `mlx_whisper` / `whisper-cli` / `weslack-asr-macos` 离线语音链路。

@@ -1,0 +1,1227 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import cloudCatalogJson from "../catalog/plans.json";
+import { callBackendRpc, subscribeProactiveEvents } from "../lib/bridge";
+import {
+  buildUnifiedDecisionStream,
+  pickOnboardingAhaCard,
+  type DecisionFilter,
+} from "../lib/decisionStream";
+import {
+  CIRCLE_META,
+  connectorDisplayName,
+  formatDateTimeShort,
+  toProviderDraft,
+  TRIAGE_INBOX_CHANNEL_ID,
+  type ActiveTab,
+  type AgentSubView,
+  type ChannelSubView,
+  type MemorySubView,
+  type ProviderDraftState,
+  type ShellMode,
+} from "../lib/formatters";
+import {
+  readUxTelemetry,
+  recordUxSignal,
+  resetUxTelemetry,
+  type UxTelemetryCounters,
+} from "../lib/frictionTelemetry";
+import { attachDialogEnhancements, initFormValidationAriaSync } from "../lib/modernWebEnhancements";
+import type { ConfirmDialogState, UndoToastItem } from "../ui/Primitives";
+import type {
+  ActionTodo,
+  AgentChat,
+  AgentChatTurn,
+  AgentContextRef,
+  AgentDeliverables,
+  AgentExecutor,
+  AgentSkillSummary,
+  AgentTask,
+  AnalysisEntry,
+  AnchorType,
+  AppSettings,
+  BootstrapPayload,
+  ChannelBindOp,
+  ChatSession,
+  CloudCatalog,
+  DaemonRuntimeStatus,
+  HybridSearchResponse,
+  MaterialAsset,
+  MaterialKind,
+  MemoryEntityKind,
+  MemoryProfile,
+  MessageSpan,
+  NormalizedMessage,
+  PersonalAgentPersona,
+  PersonalBriefReport,
+  ProactiveItem,
+  ProactiveSettings,
+  ProviderPresetItem,
+  PublicProviderSettings,
+  SelfHealingError,
+  SessionRoutingMode,
+  SidecarSnapPlan,
+  ThreadClusterCard,
+  VaultStatusReport,
+  VirtualChannel,
+  WatchSubscription,
+  WebhookReceipt,
+} from "../types";
+
+export const CLOUD_CATALOG: CloudCatalog = cloudCatalogJson as CloudCatalog;
+
+export function useWeSlackState() {
+  const [tab, setTab] = useState<ActiveTab>("agent");
+  const [agentSubView, setAgentSubView] = useState<AgentSubView>("inbox");
+  const [channelSubView, setChannelSubView] = useState<ChannelSubView>("stream");
+  const [memorySubView, setMemorySubView] = useState<MemorySubView>("profiles");
+  const [shellMode, setShellMode] = useState<ShellMode>(() => {
+    const saved = window.localStorage.getItem("weslack_shell_mode_v1");
+    return saved === "sidecar" ? "sidecar" : "studio";
+  });
+  const [loading, setLoading] = useState<boolean>(true);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<SelfHealingError | null>(null);
+  const [toasts, setToasts] = useState<UndoToastItem[]>([]);
+  const [confirmState, setConfirmState] = useState<ConfirmDialogState | null>(null);
+  const [telemetry, setTelemetry] = useState<UxTelemetryCounters>(() => readUxTelemetry());
+
+  const [channels, setChannels] = useState<VirtualChannel[]>([]);
+  const [activeChannelId, setActiveChannelId] = useState<string>("");
+  const [channelSpans, setChannelSpans] = useState<MessageSpan[]>([]);
+  const [channelTodos, setChannelTodos] = useState<ActionTodo[]>([]);
+  const [lastChannelOp, setLastChannelOp] = useState<ChannelBindOp | null>(null);
+  const [expandedSpanIds, setExpandedSpanIds] = useState<Set<string>>(new Set());
+  const [proposalNames, setProposalNames] = useState<Record<string, string>>({});
+  const [proposalBindPeople, setProposalBindPeople] = useState<Record<string, boolean>>({});
+  const [showCreateChannel, setShowCreateChannel] = useState<boolean>(false);
+  const [showAddAnchor, setShowAddAnchor] = useState<boolean>(false);
+  const [channelFilter, setChannelFilter] = useState<string>("");
+  const [newChannelName, setNewChannelName] = useState<string>("");
+  const [newChannelDomain, setNewChannelDomain] = useState<string>("");
+  const [newAnchorType, setNewAnchorType] = useState<AnchorType>("domain");
+  const [newAnchorValue, setNewAnchorValue] = useState<string>("");
+  const [searchChannelId, setSearchChannelId] = useState<string>("");
+
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string>("");
+  const [clusters, setClusters] = useState<ThreadClusterCard[]>([]);
+  const [messages, setMessages] = useState<NormalizedMessage[]>([]);
+  const [todos, setTodos] = useState<ActionTodo[]>([]);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [providerSettings, setProviderSettings] = useState<PublicProviderSettings | null>(null);
+  const [providerDraft, setProviderDraft] = useState<ProviderDraftState | null>(null);
+  const [entries, setEntries] = useState<AnalysisEntry[]>([]);
+  const [proactiveItems, setProactiveItems] = useState<ProactiveItem[]>([]);
+  const [todayEvents, setTodayEvents] = useState<ProactiveItem[]>([]);
+  const [agentTasks, setAgentTasks] = useState<AgentTask[]>([]);
+  const [agentExecutors, setAgentExecutors] = useState<AgentExecutor[]>([]);
+  const [agentChoice, setAgentChoice] = useState("claude");
+  const [agentChats, setAgentChats] = useState<AgentChat[]>([]);
+  const [activeChatId, setActiveChatId] = useState<string>("");
+  const [agentTurns, setAgentTurns] = useState<AgentChatTurn[]>([]);
+  const [agentDraft, setAgentDraft] = useState<string>("");
+  const [agentContext, setAgentContext] = useState<AgentContextRef[]>([]);
+  const [agentAlwaysAllowed, setAgentAlwaysAllowed] = useState<string[]>([]);
+  const [agentSkills, setAgentSkills] = useState<AgentSkillSummary[]>([]);
+  const [quickCommand, setQuickCommand] = useState<string>("");
+  const [taskDeliverables, setTaskDeliverables] = useState<Record<string, AgentDeliverables>>({});
+  const [memoryProfiles, setMemoryProfiles] = useState<MemoryProfile[]>([]);
+  const [memoryKindFilter, setMemoryKindFilter] = useState<"all" | MemoryEntityKind>("all");
+  const [memoryQuery, setMemoryQuery] = useState<string>("");
+  const [memoryNoteDrafts, setMemoryNoteDrafts] = useState<Record<string, string>>({});
+  const [newMemTitle, setNewMemTitle] = useState<string>("");
+  const [newMemKind, setNewMemKind] = useState<MemoryEntityKind>("person");
+  const [newMemSubtitle, setNewMemSubtitle] = useState<string>("");
+  const [newMemSummary, setNewMemSummary] = useState<string>("");
+  const [newMemNotes, setNewMemNotes] = useState<string>("");
+  const [providerPresets, setProviderPresets] = useState<ProviderPresetItem[]>([]);
+  const [agentPersona, setAgentPersona] = useState<PersonalAgentPersona>({
+    owner_name: "我",
+    role_title: "业务负责人",
+    organization: "",
+    reply_style: "简练直接、自然真人微信口吻、先给结论再列关键点、绝不用客服套话",
+    taboo_redlines: "涉及报价折扣、合同签署、税务申报、付款转账一律停在待确认步，绝不擅自承诺",
+    focus_priorities: "高优客户交付、商机跟进、重要承诺不漏单",
+    updated_ts: 0,
+  });
+  const [personalBrief, setPersonalBrief] = useState<PersonalBriefReport | null>(null);
+  const [settingsSessionQuery, setSettingsSessionQuery] = useState("");
+  const [subscriptions, setSubscriptions] = useState<WatchSubscription[]>([]);
+  const [materials, setMaterials] = useState<MaterialAsset[]>([]);
+  const [proactiveSettings, setProactiveSettings] = useState<ProactiveSettings | null>(null);
+  const [daemonStatus, setDaemonStatus] = useState<DaemonRuntimeStatus | null>(null);
+  const [onboarded, setOnboarded] = useState<boolean>(
+    () => window.localStorage.getItem("weslack_onboarded_v1") === "1",
+  );
+  const [onboardingStep, setOnboardingStep] = useState(0);
+  const [onboardingSelected, setOnboardingSelected] = useState<Set<string>>(new Set());
+  const [onboardingBusy, setOnboardingBusy] = useState(false);
+  const [onboardingResult, setOnboardingResult] = useState<{ channels: number; spans: number } | null>(
+    null,
+  );
+  const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
+  const [focusedDecisionIdx, setFocusedDecisionIdx] = useState<number>(0);
+  const [subName, setSubName] = useState<string>("");
+  const [subQuery, setSubQuery] = useState<string>("");
+  const [subExclude, setSubExclude] = useState<string>("");
+  const [materialQuery, setMaterialQuery] = useState<string>("");
+  const [newMatTitle, setNewMatTitle] = useState<string>("");
+  const [newMatKind, setNewMatKind] = useState<MaterialKind>("snippet");
+  const [newMatFilePath, setNewMatFilePath] = useState<string>("");
+  const [newMatContent, setNewMatContent] = useState<string>("");
+  const [newMatTags, setNewMatTags] = useState<string>("");
+  const [scanDirInput, setScanDirInput] = useState<string>("");
+  const [pasteChat, setPasteChat] = useState<string>("");
+  const [pasteText, setPasteText] = useState<string>("");
+  const [pasteStatus, setPasteStatus] = useState<string>("");
+  const [archiveQuery, setArchiveQuery] = useState<string>("");
+  const [expandedEntryId, setExpandedEntryId] = useState<number | null>(null);
+  const [copiedDraftKey, setCopiedDraftKey] = useState<string | null>(null);
+  const [snap, setSnap] = useState<SidecarSnapPlan | null>(null);
+  const [vaultStatus, setVaultStatus] = useState<VaultStatusReport | null>(null);
+  const [totalIndexed, setTotalIndexed] = useState<number>(0);
+  const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
+  const [contextExpanded, setContextExpanded] = useState<boolean>(false);
+  const [highlightedMessageIds, setHighlightedMessageIds] = useState<Set<string>>(new Set());
+  const [editingTodoId, setEditingTodoId] = useState<string | null>(null);
+  const [editingTodoTitle, setEditingTodoTitle] = useState<string>("");
+  const [searchQuery, setSearchQuery] = useState<string>("宁波港不锈钢铰链FOB报价");
+  const [searchResult, setSearchResult] = useState<HybridSearchResponse | null>(null);
+  const [helpLang, setHelpLang] = useState<"zh" | "en">("zh");
+  const [themePref, setThemePref] = useState<"system" | "light" | "dark">("system");
+  const defaultPaidPlan =
+    CLOUD_CATALOG.plans.find((p) => p.cta_mode === "waitlist")?.id ?? "cloud_pro";
+  const [selectedPlanId, setSelectedPlanId] = useState<string>(defaultPaidPlan);
+  const [waitlistEmail, setWaitlistEmail] = useState<string>("");
+  const [waitlistScenario, setWaitlistScenario] = useState<string>(
+    CLOUD_CATALOG.scenarios[0]?.value ?? "foreign_trade",
+  );
+  const [waitlistConsent, setWaitlistConsent] = useState<boolean>(false);
+  const [waitlistResult, setWaitlistResult] = useState<{
+    summary: string;
+    githubUrl: string;
+  } | null>(null);
+
+  const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
+  const helpDialogRef = useRef<HTMLDialogElement | null>(null);
+  const cloudDialogRef = useRef<HTMLDialogElement | null>(null);
+  const commandDialogRef = useRef<HTMLDialogElement | null>(null);
+  const confirmDialogRef = useRef<HTMLDialogElement | null>(null);
+  const waitlistEmailRef = useRef<HTMLInputElement | null>(null);
+  const pasteFormRef = useRef<HTMLFormElement | null>(null);
+  const pasteTextRef = useRef<HTMLTextAreaElement | null>(null);
+  const providerFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const archiveTimerRef = useRef<number | undefined>(undefined);
+
+  const pushToast = useCallback(
+    (message: string, undo?: { label?: string; onUndo: () => void }) => {
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [
+        ...prev.slice(-3),
+        { id, message, undoLabel: undo?.label, onUndo: undo?.onUndo },
+      ]);
+    },
+    [],
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const requestConfirm = useCallback((cfg: ConfirmDialogState) => {
+    setConfirmState(cfg);
+    window.requestAnimationFrame(() => {
+      confirmDialogRef.current?.showModal();
+    });
+  }, []);
+
+  const updateShellMode = useCallback((next: ShellMode) => {
+    setShellMode(next);
+    window.localStorage.setItem("weslack_shell_mode_v1", next);
+    setTelemetry(recordUxSignal("sidecarModeSwitches"));
+  }, []);
+
+  const openCommandPalette = useCallback(() => {
+    setTelemetry(recordUxSignal("cmdKOpens"));
+    if (commandDialogRef.current && !commandDialogRef.current.open) {
+      commandDialogRef.current.showModal();
+    }
+  }, []);
+
+  const isAnyModalOpen = () =>
+    Boolean(
+      settingsDialogRef.current?.open ||
+        helpDialogRef.current?.open ||
+        cloudDialogRef.current?.open ||
+        commandDialogRef.current?.open ||
+        confirmDialogRef.current?.open,
+    );
+
+  useEffect(() => {
+    initFormValidationAriaSync();
+  }, []);
+
+  useEffect(() => {
+    const cleanSettings = attachDialogEnhancements(settingsDialogRef.current);
+    const cleanHelp = attachDialogEnhancements(helpDialogRef.current);
+    const cleanCloud = attachDialogEnhancements(cloudDialogRef.current);
+    return () => {
+      cleanSettings();
+      cleanHelp();
+      cleanCloud();
+    };
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (themePref === "system") delete root.dataset.theme;
+    else root.dataset.theme = themePref;
+    let colorSchemeMeta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+    if (!colorSchemeMeta) {
+      colorSchemeMeta = document.createElement("meta");
+      colorSchemeMeta.name = "color-scheme";
+      document.head.appendChild(colorSchemeMeta);
+    }
+    colorSchemeMeta.content = themePref === "system" ? "light dark" : themePref;
+  }, [themePref]);
+
+  const loadBootstrap = async (autoSeed = true) => {
+    const params = new URLSearchParams(window.location.search);
+    const forcedState = params.get("view_state");
+    if (forcedState === "loading") {
+      setLoading(true);
+      setErrorState(null);
+      return;
+    }
+    setLoading(true);
+    setErrorState(null);
+    const res = await callBackendRpc<BootstrapPayload>("bootstrap", { auto_seed: autoSeed });
+    setLoading(false);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    const d = res.data;
+    setSessions(d.sessions);
+    setChannels(d.channels ?? []);
+    setActiveChannelId(d.active_channel_id ?? d.channels?.[0]?.channel_id ?? "");
+    setChannelSpans(d.channel_spans ?? []);
+    setChannelTodos([]);
+    setLastChannelOp(d.last_channel_op ?? null);
+    setSettings(d.settings);
+    setProviderSettings(d.provider_settings);
+    setProviderDraft(toProviderDraft(d.provider_settings));
+    setProviderPresets(d.provider_presets ?? []);
+    if (d.agent_persona) setAgentPersona(d.agent_persona);
+    setEntries(d.entries ?? []);
+    if ((d.entries ?? []).length > 0) setExpandedEntryId(d.entries[0].id);
+    setProactiveItems(d.proactive_items ?? []);
+    setAgentTasks(d.agent_tasks ?? []);
+    setAgentChats(d.agent_chats ?? []);
+    setMemoryProfiles(d.memory_profiles ?? []);
+    setAgentSkills(d.agent_skills ?? []);
+    setSubscriptions(d.subscriptions ?? []);
+    setMaterials(d.materials ?? []);
+    if (d.proactive_settings) setProactiveSettings(d.proactive_settings);
+    const nowTs = Date.now() / 1000;
+    setTodayEvents(
+      (d.proactive_items ?? [])
+        .filter(
+          (item) =>
+            nowTs - item.created_at_ts < 86400 &&
+            (item.priority === "p0_urgent" || item.priority === "p1_important"),
+        )
+        .slice(0, 10),
+    );
+    if (d.daemon_status) setDaemonStatus(d.daemon_status);
+    setSnap(d.snap);
+    setVaultStatus(d.vault_status);
+    setTotalIndexed(d.total_indexed);
+
+    if (d.snap.uipi_mismatch) {
+      setErrorState({
+        error_code: "ERR_UIPI_PRIVILEGE_MISMATCH",
+        message: "检测到聊天客户端运行在更高管理员权限下，系统拦截了窗口位置跟随事件。",
+        hint: "请以标准用户身份重新启动聊天客户端，或保持侧边栏独立置顶继续使用。",
+      });
+    }
+    if (forcedState === "empty") {
+      setTab("channels");
+      setChannelSubView("clusters");
+      setActiveSessionId("");
+      setClusters([]);
+      setMessages([]);
+      setTodos([]);
+      setContextExpanded(false);
+      return;
+    }
+    if (forcedState === "error") {
+      setTab("channels");
+      setChannelSubView("clusters");
+      setActiveSessionId("grp-private-03");
+      setClusters([]);
+      setMessages([]);
+      setTodos([]);
+      setContextExpanded(false);
+      setErrorState({
+        error_code: "ERR_SESSION_NOT_WHITELISTED",
+        message: "所选会话尚未加入只读监听白名单，已阻断消息读取。",
+        hint: "点击下方「授权加入监听白名单」，或打开「设置」勾选该群聊后再刷新。",
+      });
+      return;
+    }
+    setActiveSessionId(d.active_session_id ?? "");
+    setClusters(d.clusters);
+    setMessages(d.messages);
+    setTodos(d.todos);
+    setContextExpanded(false);
+    if (d.clusters.length > 0) {
+      setSelectedClusterId(d.clusters[0].cluster_id);
+      setHighlightedMessageIds(new Set(d.clusters[0].message_ids));
+    }
+    if (params.get("modal") === "cloud" && cloudDialogRef.current && !cloudDialogRef.current.open) {
+      cloudDialogRef.current.showModal();
+    }
+  };
+
+  const refreshProactiveFeedSilent = async () => {
+    const res = await callBackendRpc<{
+      items: ProactiveItem[];
+      daemon_status: DaemonRuntimeStatus;
+    }>("list_proactive_feed", { include_resolved: false });
+    if (res.ok) {
+      setProactiveItems(res.data.items);
+      setDaemonStatus(res.data.daemon_status);
+    }
+    const chRes = await callBackendRpc<{
+      channels: VirtualChannel[];
+      last_channel_op?: ChannelBindOp | null;
+    }>("list_channels", {});
+    if (chRes.ok) {
+      setChannels(chRes.data.channels);
+      setLastChannelOp(chRes.data.last_channel_op ?? null);
+    }
+  };
+
+  useEffect(() => {
+    void loadBootstrap(true);
+    const unsub = subscribeProactiveEvents(() => {
+      void refreshProactiveFeedSilent();
+    });
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    void (async () => {
+      const res = await callBackendRpc<{
+        executors: AgentExecutor[];
+        acp_executors?: AgentExecutor[];
+      }>("agent_executors", {});
+      if (!res.ok) return;
+      const list = res.data.acp_executors?.length ? res.data.acp_executors : res.data.executors;
+      setAgentExecutors(list);
+      if (!list.find((e) => e.id === agentChoice)?.available) {
+        const fallback = list.find((e) => e.available);
+        if (fallback) setAgentChoice(fallback.id);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const loadAgentTurns = async (chatId: string) => {
+    if (!chatId) {
+      setAgentTurns([]);
+      return;
+    }
+    const res = await callBackendRpc<{
+      chat: AgentChat | null;
+      turns: AgentChatTurn[];
+      always_allowed?: string[];
+    }>("agent_chat_turns", { chat_id: chatId });
+    if (!res.ok) return;
+    setAgentTurns(res.data.turns);
+    setAgentAlwaysAllowed(res.data.always_allowed ?? []);
+    if (res.data.chat) {
+      setAgentChats((prev) =>
+        prev.some((c) => c.chat_id === res.data.chat?.chat_id)
+          ? prev.map((c) => (c.chat_id === res.data.chat?.chat_id ? (res.data.chat as AgentChat) : c))
+          : [res.data.chat as AgentChat, ...prev],
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (tab !== "agent" || !activeChatId) return;
+    const running = agentTurns.some((t) => t.role === "agent" && t.status === "running");
+    const timer = window.setInterval(() => void loadAgentTurns(activeChatId), running ? 4000 : 20000);
+    return () => window.clearInterval(timer);
+  }, [tab, activeChatId, agentTurns]);
+
+  const handleRefreshAgentTasks = async () => {
+    const res = await callBackendRpc<{ tasks: AgentTask[] }>("agent_tasks", {});
+    if (res.ok) setAgentTasks(res.data.tasks);
+  };
+
+  useEffect(() => {
+    if (!agentTasks.some((t) => t.status === "running")) return;
+    const timer = window.setInterval(() => void handleRefreshAgentTasks(), 8000);
+    return () => window.clearInterval(timer);
+  }, [agentTasks]);
+
+  const decisionItems = useMemo(
+    () =>
+      buildUnifiedDecisionStream({
+        agentTasks,
+        todayEvents,
+        proactiveItems,
+        filter: decisionFilter,
+        executors: agentExecutors,
+      }),
+    [agentTasks, todayEvents, proactiveItems, decisionFilter, agentExecutors],
+  );
+
+  const onboardingAhaCard = useMemo(
+    () =>
+      pickOnboardingAhaCard({
+        decisionItems,
+        todos,
+        memoryProfiles,
+        channels,
+      }),
+    [decisionItems, todos, memoryProfiles, channels],
+  );
+
+  const handleStageAgentHandoff = async (
+    mode: "copy_reply" | "clipboard_file" | "reveal_finder" | "activate_wechat" | "bundle_handoff",
+    text?: string,
+    filePath?: string,
+    activateWechat = false,
+  ) => {
+    setBusyAction(`handoff-${mode}`);
+    const res = await callBackendRpc<{
+      staged: { hint?: string; staged_text?: string; native_applied?: boolean };
+    }>("agent_handoff_stage", {
+      mode,
+      text,
+      file_path: filePath,
+      activate_wechat: activateWechat,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    if (mode === "copy_reply" && text && !res.data.staged?.native_applied) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (err) {
+        console.error("[WeSlack] browser clipboard fallback failed:", err);
+      }
+    }
+    setTelemetry(recordUxSignal("primaryHandoffs"));
+    setErrorState(null);
+    pushToast(res.data.staged?.hint ?? "已装填剪贴板，切回微信按 ⌘V 即可发出");
+  };
+
+  const handleApproveAgentTask = async (taskId: string) => {
+    setBusyAction(`agent-approve-${taskId}`);
+    const res = await callBackendRpc<{ task: AgentTask; tasks: AgentTask[] }>(
+      "agent_task_approve",
+      { task_id: taskId, agent: agentChoice },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setAgentTasks(res.data.tasks);
+    pushToast("已交由本机分身自主执行，产出后自动回到待拍板流");
+  };
+
+  const handleCompleteAgentTask = async (taskId: string) => {
+    setBusyAction(`agent-complete-${taskId}`);
+    const res = await callBackendRpc<{
+      task: AgentTask;
+      tasks: AgentTask[];
+      proactive_items?: ProactiveItem[];
+    }>("agent_task_complete", { task_id: taskId });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setAgentTasks(res.data.tasks);
+    if (res.data.proactive_items) setProactiveItems(res.data.proactive_items);
+    pushToast("已标记办妥并同步消警");
+  };
+
+  const handleDismissAgentTask = async (taskId: string) => {
+    const prevTasks = agentTasks;
+    setBusyAction(`agent-dismiss-${taskId}`);
+    const res = await callBackendRpc<{ tasks: AgentTask[] }>("agent_task_dismiss", {
+      task_id: taskId,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setAgentTasks(res.data.tasks);
+    setTelemetry(recordUxSignal("dismissedCards"));
+    pushToast("已移出待办列表", {
+      label: "撤销",
+      onUndo: () => {
+        setAgentTasks(prevTasks);
+        void handleRefreshAgentTasks();
+      },
+    });
+  };
+
+  const handleActProactiveItem = async (
+    itemId: string,
+    action: "done" | "dismiss" | "snooze",
+    snoozePreset?: string,
+  ) => {
+    const snapshotItems = proactiveItems;
+    setBusyAction(`act-${itemId}`);
+    const res = await callBackendRpc<{
+      items: ProactiveItem[];
+      daemon_status: DaemonRuntimeStatus;
+    }>("act_proactive_item", {
+      item_id: itemId,
+      action,
+      snooze_preset: snoozePreset,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setProactiveItems(res.data.items);
+    setTodayEvents((prev) => prev.filter((x) => x.item_id !== itemId));
+    setDaemonStatus(res.data.daemon_status);
+    if (action === "dismiss") setTelemetry(recordUxSignal("dismissedCards"));
+    const label =
+      action === "snooze"
+        ? snoozePreset === "tomorrow_morning"
+          ? "已延后至明早 09:00 提醒"
+          : "已延后 30 分钟提醒"
+        : action === "done"
+          ? "已标记办妥"
+          : "已移出待办";
+    pushToast(label, {
+      label: "撤销",
+      onUndo: () => {
+        setProactiveItems(snapshotItems);
+        void refreshProactiveFeedSilent();
+      },
+    });
+  };
+
+  // Global keyboard workflows: Cmd+K floating palette, Cmd+\ sidecar toggle, Cmd+1..3, Cmd+Z undo, j/k/e/Cmd+Enter
+  useEffect(() => {
+    const tabOrder: ActiveTab[] = ["agent", "channels", "memory"];
+    const onGlobalKeyDown = (ev: globalThis.KeyboardEvent) => {
+      if (ev.isComposing || ev.altKey) return;
+      const modalOpen = isAnyModalOpen();
+      const key = ev.key.toLowerCase();
+
+      if ((ev.metaKey || ev.ctrlKey) && key === "k") {
+        ev.preventDefault();
+        if (commandDialogRef.current?.open) {
+          commandDialogRef.current.close();
+        } else if (!modalOpen) {
+          openCommandPalette();
+        }
+        return;
+      }
+
+      if (modalOpen) return;
+
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "\\") {
+        ev.preventDefault();
+        updateShellMode(shellMode === "sidecar" ? "studio" : "sidecar");
+        return;
+      }
+
+      const target = ev.target as HTMLElement | null;
+      const inEditable = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable),
+      );
+      if (inEditable) return;
+
+      if ((ev.metaKey || ev.ctrlKey) && key === "z" && toasts.length > 0) {
+        const latestUndo = toasts.findLast((t) => t.onUndo);
+        if (latestUndo?.onUndo) {
+          ev.preventDefault();
+          setTelemetry(recordUxSignal("undoSaves"));
+          latestUndo.onUndo();
+          dismissToast(latestUndo.id);
+          return;
+        }
+      }
+
+      if (ev.metaKey || ev.ctrlKey) {
+        const num = Number(ev.key);
+        if (num >= 1 && num <= tabOrder.length) {
+          ev.preventDefault();
+          setTab(tabOrder[num - 1]);
+          setContextExpanded(false);
+          return;
+        }
+        if (ev.key === "Enter" && tab === "agent" && agentSubView === "inbox") {
+          const item = decisionItems[focusedDecisionIdx];
+          if (!item) return;
+          ev.preventDefault();
+          if (item.task?.status === "proposed") {
+            void handleApproveAgentTask(item.task.task_id);
+          } else if (item.suggestedReply) {
+            void handleStageAgentHandoff("copy_reply", item.suggestedReply, undefined, true);
+          } else if (item.task) {
+            void handleCompleteAgentTask(item.task.task_id);
+          } else if (item.proactive) {
+            void handleActProactiveItem(item.proactive.item_id, "done");
+          }
+          return;
+        }
+        return;
+      }
+
+      if (tab === "agent" && agentSubView === "inbox" && decisionItems.length > 0) {
+        if (key === "j") {
+          ev.preventDefault();
+          setTelemetry(recordUxSignal("keyboardNavSteps"));
+          setFocusedDecisionIdx((prev) => (prev + 1) % decisionItems.length);
+        } else if (key === "k") {
+          ev.preventDefault();
+          setTelemetry(recordUxSignal("keyboardNavSteps"));
+          setFocusedDecisionIdx((prev) => (prev - 1 + decisionItems.length) % decisionItems.length);
+        } else if (key === "e") {
+          ev.preventDefault();
+          const item = decisionItems[focusedDecisionIdx];
+          if (item?.task) void handleCompleteAgentTask(item.task.task_id);
+          else if (item?.proactive) void handleActProactiveItem(item.proactive.item_id, "done");
+        }
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shellMode, tab, agentSubView, decisionItems, focusedDecisionIdx, toasts]);
+
+  const handleScanAll = async () => {
+    setBusyAction("scan-all");
+    const [tickRes, evRes, taskRes] = await Promise.all([
+      callBackendRpc<{
+        report: { new_proactive_items: number; cdc_synced_messages: number };
+        items: ProactiveItem[];
+        daemon_status: DaemonRuntimeStatus;
+      }>("run_proactive_tick", { refresh_sources: true, send_os_notification: false }),
+      callBackendRpc<{ created: number }>("events_scan", {}),
+      callBackendRpc<{ created: number; tasks: AgentTask[] }>("agent_task_scan", {}),
+    ]);
+    setBusyAction(null);
+    if (tickRes.ok) {
+      setProactiveItems(tickRes.data.items);
+      setDaemonStatus(tickRes.data.daemon_status);
+    }
+    if (taskRes.ok) setAgentTasks(taskRes.data.tasks);
+    if (!tickRes.ok && !evRes.ok && !taskRes.ok) {
+      setErrorState(tickRes.error);
+      return;
+    }
+    const newCount =
+      (tickRes.ok ? tickRes.data.report.new_proactive_items : 0) +
+      (evRes.ok ? evRes.data.created : 0) +
+      (taskRes.ok ? taskRes.data.created : 0);
+    pushToast(newCount > 0 ? `巡检完成，新发现 ${newCount} 项待拍板事项` : "巡检完成，暂无新增高优事项");
+  };
+
+  const handleSelectChannel = async (channelId: string) => {
+    setActiveChannelId(channelId);
+    if (!channelId) {
+      setChannelSpans([]);
+      setChannelTodos([]);
+      return;
+    }
+    setBusyAction(`ch-select-${channelId}`);
+    const res = await callBackendRpc<{
+      channel: VirtualChannel;
+      spans: MessageSpan[];
+      todos: ActionTodo[];
+      last_channel_op?: ChannelBindOp | null;
+    }>("select_channel", { channel_id: channelId, limit: 80 });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setChannelSpans(res.data.spans);
+    setChannelTodos(res.data.todos);
+    setLastChannelOp(res.data.last_channel_op ?? null);
+    setChannels((prev) =>
+      prev.map((c) => (c.channel_id === res.data.channel.channel_id ? res.data.channel : c)),
+    );
+  };
+
+  const handleCreateChannel = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const displayName = newChannelName.trim();
+    if (!displayName) return;
+    setBusyAction("create-channel");
+    const res = await callBackendRpc<{
+      channel: VirtualChannel;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+    }>("create_channel", {
+      display_name: displayName,
+      kind: "customer_deal",
+      primary_domain: newChannelDomain.trim() || undefined,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setChannels(res.data.channels);
+    setActiveChannelId(res.data.channel.channel_id);
+    setChannelSpans(res.data.spans);
+    setNewChannelName("");
+    setNewChannelDomain("");
+    setShowCreateChannel(false);
+    pushToast(`已新建频道 #${res.data.channel.display_name}`);
+  };
+
+  const handleConfirmProposedChannel = async (span: MessageSpan) => {
+    const proposal = span.proposed_channel;
+    if (!proposal) return;
+    const chosenName = (proposalNames[span.span_id] ?? proposal.suggested_name).trim();
+    if (!chosenName) return;
+    const shouldBindPeople = proposalBindPeople[span.span_id] ?? true;
+    const peopleToBind = shouldBindPeople ? proposal.candidate_people : [];
+    setBusyAction(`confirm-prop-${span.span_id}`);
+    const res = await callBackendRpc<{
+      channel: VirtualChannel;
+      op: ChannelBindOp;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+    }>("confirm_proposed_channel", {
+      span_id: span.span_id,
+      display_name: chosenName,
+      primary_domain: proposal.primary_domain || undefined,
+      bind_people: peopleToBind,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setChannels(res.data.channels);
+    setLastChannelOp(res.data.op);
+    setActiveChannelId(res.data.channel.channel_id);
+    setChannelSpans(res.data.spans);
+    pushToast(`已建档 #${res.data.channel.display_name}`, {
+      label: "撤销",
+      onUndo: () => void handleUndoChannelOp(),
+    });
+  };
+
+  const handleAssignSpanChannel = async (
+    span: MessageSpan,
+    targetChannelId: string,
+    learnContext = true,
+  ) => {
+    if (!targetChannelId || targetChannelId === span.channel_id) return;
+    setBusyAction(`assign-${span.span_id}`);
+    const res = await callBackendRpc<{
+      op: ChannelBindOp;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+      triage_spans: MessageSpan[];
+    }>("assign_span_channel", {
+      span_id: span.span_id,
+      target_channel_id: targetChannelId,
+      learn_people: learnContext ? span.extracted_people : [],
+      learn_domains: learnContext ? span.extracted_domains : [],
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setChannels(res.data.channels);
+    setLastChannelOp(res.data.op);
+    if (activeChannelId === TRIAGE_INBOX_CHANNEL_ID) setChannelSpans(res.data.triage_spans);
+    else if (activeChannelId === targetChannelId) setChannelSpans(res.data.spans);
+    else await handleSelectChannel(activeChannelId);
+    pushToast("已更新话轮归属", { label: "撤销", onUndo: () => void handleUndoChannelOp() });
+  };
+
+  const handleSplitSpan = async (spanId: string, splitAtMessageId: string) => {
+    setBusyAction(`split-${splitAtMessageId}`);
+    const res = await callBackendRpc<{
+      op: ChannelBindOp;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+    }>("split_message_span", {
+      span_id: spanId,
+      split_at_message_id: splitAtMessageId,
+      target_channel_id: TRIAGE_INBOX_CHANNEL_ID,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setChannels(res.data.channels);
+    setLastChannelOp(res.data.op);
+    setChannelSpans(res.data.spans);
+    pushToast("已拆出独立话轮", { label: "撤销", onUndo: () => void handleUndoChannelOp() });
+  };
+
+  const handleAddAnchor = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!activeChannelId || !newAnchorValue.trim()) return;
+    setBusyAction("add-anchor");
+    const res = await callBackendRpc<{ channels: VirtualChannel[]; spans: MessageSpan[] }>(
+      "upsert_channel_anchor",
+      {
+        channel_id: activeChannelId,
+        anchor_type: newAnchorType,
+        anchor_value: newAnchorValue.trim(),
+      },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setNewAnchorValue("");
+    setShowAddAnchor(false);
+    setChannels(res.data.channels);
+    setChannelSpans(res.data.spans);
+    pushToast("已添加识别锚点并重新归位");
+  };
+
+  const handleDeleteAnchor = async (anchorId: string) => {
+    setBusyAction(`del-anchor-${anchorId}`);
+    const res = await callBackendRpc<{ channels: VirtualChannel[] }>("delete_channel_anchor", {
+      anchor_id: anchorId,
+    });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setChannels(res.data.channels);
+    if (activeChannelId) await handleSelectChannel(activeChannelId);
+  };
+
+  const handleSetSessionRouting = async (sessionId: string, mode: SessionRoutingMode) => {
+    setBusyAction(`routing-${sessionId}`);
+    const res = await callBackendRpc<{
+      session: ChatSession;
+      sessions: ChatSession[];
+      channels: VirtualChannel[];
+    }>("set_session_routing", { session_id: sessionId, routing_mode: mode });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setSessions(res.data.sessions);
+    setChannels(res.data.channels);
+    if (activeChannelId) await handleSelectChannel(activeChannelId);
+    pushToast(`已更新「${res.data.session.title}」分诊模式`);
+  };
+
+  const handleUndoChannelOp = async () => {
+    setBusyAction("undo-channel-op");
+    const res = await callBackendRpc<{
+      active_channel_id: string;
+      channels: VirtualChannel[];
+      spans: MessageSpan[];
+      last_channel_op?: ChannelBindOp | null;
+    }>("undo_channel_op", { op_id: lastChannelOp?.op_id });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setChannels(res.data.channels);
+    setActiveChannelId(res.data.active_channel_id);
+    setChannelSpans(res.data.spans);
+    setLastChannelOp(res.data.last_channel_op ?? null);
+    pushToast("已撤销上次频道归位操作");
+  };
+
+  const handleRebuildChannels = async () => {
+    setBusyAction("rebuild-channels");
+    const res = await callBackendRpc<{
+      channels: VirtualChannel[];
+      active_channel_id?: string | null;
+      spans: MessageSpan[];
+    }>("rebuild_channels", { channel_id: activeChannelId || undefined });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setChannels(res.data.channels);
+    if (res.data.active_channel_id) setActiveChannelId(res.data.active_channel_id);
+    setChannelSpans(res.data.spans);
+    pushToast("已完成跨群话题频道重算");
+  };
+
+  const handleSelectSession = async (sessionId: string) => {
+    setActiveSessionId(sessionId);
+    setContextExpanded(false);
+    if (!sessionId) {
+      setClusters([]);
+      setMessages([]);
+      setTodos([]);
+      return;
+    }
+    setBusyAction("switching");
+    const res = await callBackendRpc<{
+      clusters: ThreadClusterCard[];
+      messages: NormalizedMessage[];
+      todos: ActionTodo[];
+    }>("select_session", { session_id: sessionId });
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setErrorState(null);
+    setClusters(res.data.clusters);
+    setMessages(res.data.messages);
+    setTodos(res.data.todos);
+  };
+
+  const handleQuickCommandOrReminder = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const cmd = quickCommand.trim();
+    if (!cmd) return;
+    const isReminder = /^(?:提醒|明早|明天|今天|今晚|下午|上午|半小时后|\d+分钟后|\d+小时后)/.test(
+      cmd,
+    );
+    if (isReminder) {
+      setBusyAction("create-reminder");
+      const res = await callBackendRpc<{
+        item: ProactiveItem;
+        items: ProactiveItem[];
+        daemon_status: DaemonRuntimeStatus;
+      }>("create_manual_reminder", {
+        title: cmd,
+        session_id: activeSessionId || undefined,
+      });
+      setBusyAction(null);
+      if (!res.ok) {
+        setErrorState(res.error);
+        return;
+      }
+      setQuickCommand("");
+      setProactiveItems(res.data.items);
+      setDaemonStatus(res.data.daemon_status);
+      const dueLabel = res.data.item.remind_at_ts
+        ? formatDateTimeShort(res.data.item.remind_at_ts)
+        : "已入队";
+      pushToast(`已设定提醒：${res.data.item.title}（${dueLabel}）`);
+      return;
+    }
+    setBusyAction("quick-command");
+    const created = await callBackendRpc<{
+      chat: AgentChat;
+      context: AgentContextRef[];
+      chats: AgentChat[];
+    }>("agent_chat_create", {
+      title: cmd.slice(0, 24),
+      session_id: activeSessionId,
+      channel_id: activeChannelId,
+      agent: agentChoice,
+    });
+    if (!created.ok) {
+      setBusyAction(null);
+      setErrorState(created.error);
+      return;
+    }
+    const chatId = created.data.chat.chat_id;
+    setAgentChats(created.data.chats);
+    setActiveChatId(chatId);
+    setAgentContext(created.data.context);
+    setTab("agent");
+    setAgentSubView("chat");
+    const sent = await callBackendRpc<{
+      turns: AgentChatTurn[];
+      chats: AgentChat[];
+    }>("agent_chat_send", { chat_id: chatId, text: cmd, agent: agentChoice });
+    setBusyAction(null);
+    if (!sent.ok) {
+      setErrorState(sent.error);
+      return;
+    }
+    setQuickCommand("");
+    setAgentTurns(sent.data.turns);
+    setAgentChats(sent.data.chats);
+  };
+
+  const handleSyncInsight = (kind: "topic" | "action", id: string, preview: string) => {
+    requestConfirm({
+      title: "脱敏同步团队看板",
+      description: "将以下派生摘要同步至团队看板，原始微信聊天记录绝不上传：",
+      previewText: preview,
+      confirmLabel: "确认同步团队",
+      onConfirm: async () => {
+        setBusyAction(`sync-${id}`);
+        const res = await callBackendRpc<{ event_id: string }>("sync_insight", {
+          kind,
+          id,
+          session_id: activeSessionId,
+        });
+        setBusyAction(null);
+        if (!res.ok) {
+          setErrorState(res.error);
+          return;
+        }
+        pushToast("已脱敏同步至团队看板");
+      },
+    });
+  };
+
+  const handlePushTodo = async (
+    todoId: string,
+    target: "feishu" | "notion" | "wecom" | "dingtalk",
+  ) => {
+    const hasUrl =
+      target === "feishu"
+        ? Boolean(settings?.feishu_webhook_url.trim())
+        : target === "notion"
+          ? Boolean(settings?.notion_webhook_url.trim())
+          : target === "wecom"
+            ? Boolean(settings?.wecom_webhook_url?.trim())
+            : Boolean(settings?.dingtalk_webhook_url?.trim());
+    setBusyAction(`push-${todoId}-${target}`);
+    const res = await callBackendRpc<{ receipt: WebhookReceipt; todo: ActionTodo }>(
+      "push_todo_external",
+      { todo_id: todoId, target, dry_run: !hasUrl },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setTodos((prev) => prev.map((t) => (t.todo_id === todoId ? res.data.todo : t)));
+    const name = connectorDisplayName(target);
+    pushToast(
+      res.data.receipt.mode === "template_preview"
+        ? `已生成 ${name} 同步预览（在设置填入机器人地址即可实时送达）`
+        : `已实时同步至 ${name}`,
+    );
+  };
+
+  const handlePushPersonalBrief = async (target: "feishu" | "wecom" | "dingtalk") => {
+    const hasUrl =
+      target === "feishu"
+        ? Boolean(settings?.feishu_webhook_url.trim())
+        : target === "wecom"
+          ? Boolean(settings?.wecom_webhook_url?.trim())
+          : Boolean(settings?.dingtalk_webhook_url?.trim());
+    setBusyAction(`brief-push-${target}`);
+    const res = await callBackendRpc<{ brief: PersonalBriefReport; receipt: WebhookReceipt }>(
+      "push_personal_brief",
+      { target, dry_run: !hasUrl },
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorState(res.error);
+      return;
+    }
+    setPersonalBrief(res.data.brief);
+    const name = connectorDisplayName(target);
+    pushToast(
+      res.data.receipt.mode === "template_preview"
+        ? `已生成 ${name} 今日简报预览（配置机器人地址后即可自动群发）`
+        : `已将今日简报送达 ${name}`,
+    );
+  };
+
+  const handleDeleteEntry = (id: number) => {
+    requestConfirm({
+      title: "删除本地台账记录",
+      description: "删除后该条粘贴深析记录将从本机移除，原始微信消息不受影响。",
+      confirmLabel: "确认删除",
+      danger: true,
+      onConfirm: async () => {
+        const res = await callBackendRpc<{ deleted: boolean }>("delete_entry", { id });
+        if (!res.ok) {
+          setErrorState(res.error);
+          return;
+        }
+        setEntries((prev) => prev.filter((item) => item.id !== id));
+        if (expandedEntryId === id) setExpandedEntryId(null);
+        pushToast("已删除该条本地台账记录");
+      },
+    });
+  };
+
+  const handleResetTelemetry = () => {
+    setTelemetry(resetUxTelemetry());
+    pushToast("已重置本地交互统计");
+  };
+
+  return {
+    tab, setTab, agentSubView, setAgentSubView, channelSubView, setChannelSubView,
+    memorySubView, setMemorySubView, shellMode, updateShellMode, loading, busyAction, setBusyAction,
+    errorState, setErrorState, toasts, pushToast, dismissToast, confirmState, setConfirmState,
+    telemetry, handleResetTelemetry, channels, setChannels, activeChannelId, setActiveChannelId,
+    channelSpans, setChannelSpans, channelTodos, lastChannelOp, expandedSpanIds, setExpandedSpanIds,
+    proposalNames, setProposalNames, proposalBindPeople, setProposalBindPeople, showCreateChannel,
+    setShowCreateChannel, showAddAnchor, setShowAddAnchor, channelFilter, setChannelFilter,
+    newChannelName, setNewChannelName, newChannelDomain, setNewChannelDomain, newAnchorType,
+    setNewAnchorType, newAnchorValue, setNewAnchorValue, searchChannelId, setSearchChannelId,
+    sessions, setSessions, activeSessionId, setActiveSessionId, clusters, setClusters, messages,
+    setMessages, todos, setTodos, settings, setSettings, providerSettings, setProviderSettings,
+    providerDraft, setProviderDraft, entries, setEntries, proactiveItems, setProactiveItems,
+    todayEvents, agentTasks, setAgentTasks, agentExecutors, agentChoice, setAgentChoice,
+    agentChats, setAgentChats, activeChatId, setActiveChatId, agentTurns, setAgentTurns,
+    agentDraft, setAgentDraft, agentContext, setAgentContext, agentAlwaysAllowed,
+    setAgentAlwaysAllowed, agentSkills, quickCommand, setQuickCommand, taskDeliverables,
+    setTaskDeliverables, memoryProfiles, setMemoryProfiles, memoryKindFilter, setMemoryKindFilter,
+    memoryQuery, setMemoryQuery, memoryNoteDrafts, setMemoryNoteDrafts, newMemTitle, setNewMemTitle,
+    newMemKind, setNewMemKind, newMemSubtitle, setNewMemSubtitle, newMemSummary, setNewMemSummary,
+    newMemNotes, setNewMemNotes, providerPresets, agentPersona, setAgentPersona, personalBrief,
+    setPersonalBrief, settingsSessionQuery, setSettingsSessionQuery, subscriptions, setSubscriptions,
+    materials, setMaterials, proactiveSettings, setProactiveSettings, daemonStatus, setDaemonStatus,
+    onboarded, setOnboarded, onboardingStep, setOnboardingStep, onboardingSelected,
+    setOnboardingSelected, onboardingBusy, setOnboardingBusy, onboardingResult, setOnboardingResult,
+    decisionFilter, setDecisionFilter, focusedDecisionIdx, setFocusedDecisionIdx, subName, setSubName,
+    subQuery, setSubQuery, subExclude, setSubExclude, materialQuery, setMaterialQuery, newMatTitle,
+    setNewMatTitle, newMatKind, setNewMatKind, newMatFilePath, setNewMatFilePath, newMatContent,
+    setNewMatContent, newMatTags, setNewMatTags, scanDirInput, setScanDirInput, pasteChat,
+    setPasteChat, pasteText, setPasteText, pasteStatus, setPasteStatus, archiveQuery, setArchiveQuery,
+    expandedEntryId, setExpandedEntryId, copiedDraftKey, setCopiedDraftKey, snap, vaultStatus,
+    setVaultStatus, totalIndexed, setTotalIndexed, selectedClusterId, setSelectedClusterId,
+    contextExpanded, setContextExpanded, highlightedMessageIds, setHighlightedMessageIds,
+    editingTodoId, setEditingTodoId, editingTodoTitle, setEditingTodoTitle, searchQuery,
+    setSearchQuery, searchResult, setSearchResult, helpLang, setHelpLang, themePref, setThemePref,
+    selectedPlanId, setSelectedPlanId, waitlistEmail, setWaitlistEmail, waitlistScenario,
+    setWaitlistScenario, waitlistConsent, setWaitlistConsent, waitlistResult, setWaitlistResult,
+    settingsDialogRef, helpDialogRef, cloudDialogRef, commandDialogRef, confirmDialogRef,
+    waitlistEmailRef, pasteFormRef, pasteTextRef, providerFieldsetRef, searchInputRef, archiveTimerRef,
+    decisionItems, onboardingAhaCard, isAnyModalOpen, openCommandPalette, loadBootstrap,
+    handleScanAll, handleSelectChannel, handleCreateChannel, handleConfirmProposedChannel,
+    handleAssignSpanChannel, handleSplitSpan, handleAddAnchor, handleDeleteAnchor,
+    handleSetSessionRouting, handleUndoChannelOp, handleRebuildChannels, handleSelectSession,
+    handleQuickCommandOrReminder, handleStageAgentHandoff, handleApproveAgentTask,
+    handleCompleteAgentTask, handleDismissAgentTask, handleActProactiveItem, handleRefreshAgentTasks,
+    loadAgentTurns, handleSyncInsight, handlePushTodo, handlePushPersonalBrief, handleDeleteEntry,
+    CIRCLE_META,
+  };
+}

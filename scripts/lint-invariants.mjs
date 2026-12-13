@@ -27,7 +27,7 @@ const BANNED_FONTS_RE = /\b(Inter|Roboto|Open Sans|Poppins|Instrument Serif|Spac
 const BUZZWORDS_RE = /\b(seamless|powerful|revolutionary|next-gen|cutting-edge|unlock|supercharge|streamline|empower)\b/ig;
 const EMOJI_RE = /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20E3]/gu;
 const STATUS_WORDS_RE = /(现行|归档|草稿)/g;
-const INTERNAL_LEAK_RE = /(?:onto_products|catalog_plans|先不打折|硬成本|赛马(?:测投|调仓|操盘|数据|结果|报告)?|三证验真|双周三证|一核三态|狗粮|BrandBrain|0600\s*(?:权限|本机)|Console\s+CRM|\bBearer\b|\bFDE\b|\bADR-\d+)/g;
+const INTERNAL_LEAK_RE = /(?:onto_products|catalog_plans|先不打折|硬成本|赛马(?:测投|调仓|操盘|数据|结果|报告)?|三证验真|双周三证|一核三态|狗粮|BrandBrain|0600\s*(?:权限|本机)|Console\s+CRM|\bBearer\b|\bFDE\b|\bADR-\d+|\bP0\/P1\b|推送载荷|\bRRF\b|\bBM25\b|综合分\s*\{)/g;
 const RAW_COLOR_RE = /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab)\s*\(/g;
 
 function walkFiles(dir, exts, skipNames = new Set(["node_modules", "target", "dist", ".git", ".agos", ".design-workflow"])) {
@@ -291,6 +291,95 @@ export function checkErrorHandlingHygiene(codeFiles) {
   return violations;
 }
 
+export function checkRpcContractParity(tsxFiles, rpcRs) {
+  const violations = [];
+  const definedMethods = new Set([...rpcRs.matchAll(/"([a-z][a-z0-9_]+)"\s*=>/g)].map((m) => m[1]));
+  if (definedMethods.size === 0) {
+    return ["crates/weslack-core/src/rpc.rs: [RPC_CONTRACT_PARITY] no RPC dispatch arms found"];
+  }
+  for (const { rel, content } of tsxFiles) {
+    const cleaned = stripJsComments(content);
+    let idx = 0;
+    while ((idx = cleaned.indexOf("callBackendRpc", idx)) !== -1) {
+      let pos = idx + "callBackendRpc".length;
+      while (pos < cleaned.length && /\s/.test(cleaned[pos])) pos += 1;
+      if (cleaned[pos] === "<") {
+        let depth = 0;
+        while (pos < cleaned.length) {
+          if (cleaned[pos] === "<") depth += 1;
+          else if (cleaned[pos] === ">") {
+            depth -= 1;
+            if (depth === 0) {
+              pos += 1;
+              break;
+            }
+          }
+          pos += 1;
+        }
+      }
+      while (pos < cleaned.length && /\s/.test(cleaned[pos])) pos += 1;
+      if (cleaned[pos] === "(") {
+        pos += 1;
+        while (pos < cleaned.length && /\s/.test(cleaned[pos])) pos += 1;
+        const m = cleaned.slice(pos).match(/^"([a-z][a-z0-9_]+)"/);
+        if (m && !definedMethods.has(m[1])) {
+          violations.push(`${rel}: [RPC_CONTRACT_PARITY] unknown backend RPC "${m[1]}" — not registered in crates/weslack-core/src/rpc.rs`);
+        }
+      }
+      idx += "callBackendRpc".length;
+    }
+  }
+  return violations;
+}
+
+export function checkUxFactoryBudgets(tsxFiles) {
+  const violations = [];
+  for (const { rel, content } of tsxFiles) {
+    const cleaned = stripJsComments(content);
+    const blockingMatch = cleaned.match(/\bwindow\.(confirm|alert|prompt)\s*\(/);
+    if (blockingMatch) {
+      violations.push(`${rel}: [NO_BLOCKING_BROWSER_DIALOG] forbidden window.${blockingMatch[1]}() — use <ConfirmActionDialog> or <UndoToastRegion>`);
+    }
+    if ((rel === "src/App.tsx" || rel.startsWith("src/features/")) && /<pre\b/.test(cleaned)) {
+      violations.push(`${rel}: [NO_RAW_PRE_DIGEST] raw <pre> block forbidden in product views — render structured typography instead`);
+    }
+    const lineCount = content.split("\n").length;
+    if (rel === "src/App.tsx" && lineCount > 1200) {
+      violations.push(`${rel}: [COMPONENT_LINE_BUDGET] src/App.tsx has ${lineCount} lines (budget <= 1200) — extract views into src/features/ or src/ui/`);
+    }
+    if ((rel.startsWith("src/features/") || rel.startsWith("src/ui/")) && rel.endsWith(".tsx") && lineCount > 850) {
+      violations.push(`${rel}: [COMPONENT_LINE_BUDGET] ${rel} has ${lineCount} lines (budget <= 850) — keep components focused`);
+    }
+    if (rel.endsWith(".tsx")) {
+      const footerRe = /<div\s+className="[^"]*\b(?:card-footer|decision-card-actions)\b[^"]*"[^>]*>/g;
+      let match;
+      while ((match = footerRe.exec(cleaned)) !== null) {
+        let pos = match.index + match[0].length;
+        let depth = 1;
+        while (pos < cleaned.length && depth > 0) {
+          const nextOpen = cleaned.indexOf("<div", pos);
+          const nextClose = cleaned.indexOf("</div>", pos);
+          if (nextClose === -1) break;
+          if (nextOpen !== -1 && nextOpen < nextClose && /[\s>]/.test(cleaned[nextOpen + 4] || "")) {
+            depth += 1;
+            pos = nextOpen + 4;
+          } else {
+            depth -= 1;
+            pos = nextClose + 6;
+          }
+        }
+        const block = cleaned.slice(match.index + match[0].length, pos);
+        const withoutMenus = block.replace(/<ActionOverflowMenu[\s\S]*?\/>/g, "");
+        const buttonCount = (withoutMenus.match(/<button\b/g) || []).length;
+        if (buttonCount > 3) {
+          violations.push(`${rel}: [CARD_FOOTER_ACTION_BUDGET] card action bar has ${buttonCount} direct <button> items (budget <= 3) — move secondary actions into <ActionOverflowMenu>`);
+        }
+      }
+    }
+  }
+  return violations;
+}
+
 export function checkWorkspaceInvariants(rootDir = REPO_ROOT) {
   const codeFiles = [
     ...walkFiles(join(rootDir, "crates"), [".rs"]),
@@ -316,6 +405,7 @@ export function checkWorkspaceInvariants(rootDir = REPO_ROOT) {
   const tokensCss = readFileSync(join(rootDir, "design", "tokens.css"), "utf8");
   const enhancementsTs = readFileSync(join(rootDir, "src", "lib", "modernWebEnhancements.ts"), "utf8");
   const errorRs = readFileSync(join(rootDir, "crates", "weslack-core", "src", "error.rs"), "utf8");
+  const rpcRs = readFileSync(join(rootDir, "crates", "weslack-core", "src", "rpc.rs"), "utf8");
   const helpContentTs = readFileSync(join(rootDir, "src", "i18n", "helpContent.ts"), "utf8");
 
   return [
@@ -324,6 +414,8 @@ export function checkWorkspaceInvariants(rootDir = REPO_ROOT) {
     ...checkCatalogSot(plansJson, tsxFiles),
     ...checkTokensAndStyles(tokensCss, styleCssFiles, tsxFiles, enhancementsTs),
     ...checkErrorCodeAndHelpParity(errorRs, helpContentTs, helpDocs),
+    ...checkRpcContractParity(tsxFiles, rpcRs),
+    ...checkUxFactoryBudgets(tsxFiles),
   ];
 }
 
@@ -347,6 +439,12 @@ function runSelftest() {
     ["Prod Rust unwrap()", () => checkErrorHandlingHygiene([{ rel: "crates/weslack-core/src/x.rs", content: "pub fn f(x: Option<i32>) -> i32 { x.unwrap() }" }])],
     ["Silent empty catch in UI", () => checkErrorHandlingHygiene([{ rel: "src/App.tsx", content: "try { foo(); } catch (e) { }" }])],
     ["Internal/engineering jargon leak in UI", () => checkTokensAndStyles(validTokens, [{ rel: "src/styles/app.css", content: validCss }], [{ rel: "src/App.tsx", content: "<span>驱动 Console CRM 按 onto_products 核价，0600 权限</span>" }], validEnh)],
+    ["Buyer copy P0/P1 & payload jargon leak", () => checkTokensAndStyles(validTokens, [{ rel: "src/styles/app.css", content: validCss }], [{ rel: "src/App.tsx", content: "<span>过去 24 小时 P0/P1 事件与推送载荷</span>" }], validEnh)],
+    ["Unknown frontend-to-backend RPC method", () => checkRpcContractParity([{ rel: "src/App.tsx", content: 'await callBackendRpc<{ ok: boolean }>("nonexistent_rpc_call", {});' }], '"bootstrap" => Ok(json!({})),')],
+    ["Blocking window.confirm dialog in UI", () => checkUxFactoryBudgets([{ rel: "src/features/MemoryHubView.tsx", content: 'if (!window.confirm("delete?")) return;' }])],
+    ["Raw <pre> digest dump in feature view", () => checkUxFactoryBudgets([{ rel: "src/features/AgentInboxView.tsx", content: '<pre className="raw-pre">{brief}</pre>' }])],
+    ["Monolith App.tsx line budget exceeded", () => checkUxFactoryBudgets([{ rel: "src/App.tsx", content: "const x = 1;\n".repeat(1205) }])],
+    ["Card footer action button explosion (>3)", () => checkUxFactoryBudgets([{ rel: "src/features/ChannelsView.tsx", content: '<div className="card-footer"><button>1</button><button>2</button><button>3</button><button>4</button></div>' }])],
   ];
 
   for (const [name, fn] of cases) {

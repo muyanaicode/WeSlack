@@ -1,0 +1,330 @@
+import type {
+  ActionTodo,
+  AnchorType,
+  ChannelKind,
+  CircleTier,
+  DegradationKind,
+  ProactiveKind,
+  ProviderProtocol,
+  ProviderSlotId,
+  PublicProviderSettings,
+  VisibilityLane,
+} from "../types";
+
+export const TRIAGE_INBOX_CHANNEL_ID = "ch-inbox-triage";
+
+export type ActiveTab = "agent" | "channels" | "memory";
+export type AgentSubView = "inbox" | "chat";
+export type ChannelSubView = "stream" | "todos" | "clusters";
+export type MemorySubView = "profiles" | "materials" | "deep" | "search";
+export type ShellMode = "studio" | "sidecar";
+
+export interface ProviderDraftState {
+  active: ProviderSlotId;
+  providers: Record<
+    ProviderSlotId,
+    {
+      type: ProviderProtocol;
+      base_url: string;
+      model: string;
+      api_key_env: string;
+      api_key: string;
+      clear_key: boolean;
+    }
+  >;
+  crm_connector: {
+    endpoint_url: string;
+    tenant_id: string;
+    auth_env: string;
+    auth_credential: string;
+    clear_auth: boolean;
+  };
+}
+
+export const CIRCLE_META: Record<CircleTier, { label: string; badge: string; hint: string }> = {
+  family_inner: {
+    label: "家人与至亲",
+    badge: "家人至亲",
+    hint: "高优温情关怀，启用本机隐私锁，严禁外发任何业务系统",
+  },
+  customer_delivery: {
+    label: "接单与客户服务",
+    badge: "客户接单",
+    hint: "盯防未回提问、资料索要与交付承诺，回复后自动消警",
+  },
+  prospect_followup: {
+    label: "商机推进跟进",
+    badge: "商机跟进",
+    hint: "识别报价意向、自动配资料并按节律提醒回访",
+  },
+  network_nurture: {
+    label: "好友与人脉维护",
+    badge: "好友人脉",
+    hint: "记住口头约定，长久未联系时温和提醒保温问候",
+  },
+  community_radar: {
+    label: "行业社群机会雷达",
+    badge: "机会雷达",
+    hint: "默认静默零打扰，仅命中关注订阅或合作机会时浮出",
+  },
+};
+
+export const PROVIDER_META: Record<
+  ProviderSlotId,
+  { title: string; hint: string; urlPlaceholder: string; modelPlaceholder: string }
+> = {
+  local: {
+    title: "本机离线处理（默认推荐）",
+    hint: "留空地址即运行内置规则引擎，数据不出本机；也支持 LM Studio、llama.cpp、vLLM、Magpie 等本机回环端点。",
+    urlPlaceholder: "留空使用内置规则引擎，或填 http://127.0.0.1:1234/v1",
+    modelPlaceholder: "local-rule-v2",
+  },
+  byok: {
+    title: "自有模型接口（BYO-Key）",
+    hint: "内置 DeepSeek、阿里云百炼通义千问、Moonshot Kimi、火山方舟豆包、智谱 GLM、硅基流动等中国主流模型一键预设；出站前自动脱敏手机号、卡号与密钥。",
+    urlPlaceholder: "https://api.deepseek.com/v1",
+    modelPlaceholder: "deepseek-chat",
+  },
+  cloud: {
+    title: "WeSlack Cloud（托管网关）",
+    hint: "免折腾模型配置，指向托管推理网关地址与访问令牌；本地脱敏后流式推理，服务端零留存。",
+    urlPlaceholder: "https://cloud.weslack.example/v1",
+    modelPlaceholder: "weslack-cloud-pro",
+  },
+};
+
+export function proactiveKindLabel(kind: ProactiveKind): string {
+  switch (kind) {
+    case "family_care":
+      return "家人关怀";
+    case "order_or_service":
+      return "接单与服务";
+    case "opportunity_radar":
+      return "合作机会";
+    case "followup_nudge":
+      return "跟进窗口";
+    case "friend_nurture":
+      return "好友保温";
+    case "scheduled_reminder":
+      return "定时提醒";
+    case "fact_conflict":
+      return "口径冲突";
+    case "daily_brief":
+      return "每日简报";
+  }
+}
+
+export function formatDateTimeShort(unixSeconds: number): string {
+  if (!unixSeconds) return "";
+  const d = new Date(unixSeconds * 1000);
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+export function formatClock(unixSeconds: number): string {
+  if (!unixSeconds) return "";
+  const d = new Date(unixSeconds * 1000);
+  return d.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+export function richCardBadgeLabel(displayText: string): string | null {
+  if (displayText.startsWith("[小程序")) return "微信小程序";
+  if (displayText.startsWith("[公众号链接") || displayText.startsWith("[链接]")) return "公众号 / 链接";
+  if (displayText.startsWith("[视频号")) return "微信视频号";
+  if (displayText.startsWith("[微信转账")) return "微信转账";
+  if (displayText.startsWith("[位置]")) return "位置信息";
+  if (displayText.startsWith("[名片推荐]")) return "名片推荐";
+  if (displayText.startsWith("[图片文字]")) return "端侧图文字";
+  if (displayText.startsWith("[合并转发展开")) return "合并转发已展开";
+  if (displayText.startsWith("[语音转文字]")) return "端侧语音转写";
+  return null;
+}
+
+export function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState {
+  return {
+    active: ps.active,
+    providers: {
+      local: {
+        type: ps.providers.local.provider_type ?? "ollama",
+        base_url: ps.providers.local.base_url,
+        model: ps.providers.local.model,
+        api_key_env: ps.providers.local.api_key_env,
+        api_key: "",
+        clear_key: false,
+      },
+      byok: {
+        type: ps.providers.byok.provider_type ?? "openai",
+        base_url: ps.providers.byok.base_url,
+        model: ps.providers.byok.model,
+        api_key_env: ps.providers.byok.api_key_env,
+        api_key: "",
+        clear_key: false,
+      },
+      cloud: {
+        type: ps.providers.cloud.provider_type ?? "openai",
+        base_url: ps.providers.cloud.base_url,
+        model: ps.providers.cloud.model,
+        api_key_env: ps.providers.cloud.api_key_env,
+        api_key: "",
+        clear_key: false,
+      },
+    },
+    crm_connector: {
+      endpoint_url: ps.crm_connector?.endpoint_url ?? "",
+      tenant_id: ps.crm_connector?.tenant_id ?? "",
+      auth_env: ps.crm_connector?.auth_env || "WESLACK_CRM_TOKEN",
+      auth_credential: "",
+      clear_auth: false,
+    },
+  };
+}
+
+export function describeDataDestination(ps: PublicProviderSettings | null): {
+  shortText: string;
+  text: string;
+  remote: boolean;
+} {
+  if (!ps || ps.active === "local") {
+    const hasLoopback = Boolean(ps?.providers.local.base_url.trim());
+    const modelName = ps?.active_model || "local-rule-v2";
+    return {
+      shortText: hasLoopback
+        ? `本机回环 · ${ps?.destination_host ?? "127.0.0.1"}`
+        : `本机离线 · ${modelName}`,
+      text: hasLoopback
+        ? `数据流向：仅在本机回环接口处理（${ps?.destination_host ?? "127.0.0.1"} / ${modelName}），原始文本与微信记录不出本机。`
+        : `数据流向：仅在本机离线处理（内置规则引擎 ${modelName}），任何文本与微信记录均不离开本机。`,
+      remote: false,
+    };
+  }
+  const slotLabel = ps.active === "cloud" ? "托管网关" : "自有接口";
+  const host = ps.destination_host ?? "尚未填写接口地址";
+  const modelSuffix = ps.active_model ? `（${ps.active_model}）` : "";
+  return {
+    shortText: `远程脱敏 · ${host}`,
+    text: `数据流向：分析文本经本地脱敏后发送至${slotLabel} ${host}${modelSuffix} 推理，微信原始库仍留存本机。`,
+    remote: true,
+  };
+}
+
+export function extractSuggestedReply(resultText: string): string | null {
+  const raw = resultText.trim();
+  if (!raw) return null;
+  const marker = "【建议群回复】";
+  const idx = raw.indexOf(marker);
+  if (idx >= 0) {
+    let body = raw.slice(idx + marker.length).trim();
+    const stopIdx = body.indexOf("NEEDS_CONFIRMATION:");
+    if (stopIdx >= 0) {
+      body = body.slice(0, stopIdx).trim();
+    }
+    if (body) return body;
+  }
+  return null;
+}
+
+export function entryKindLabel(kind: string): string {
+  switch (kind) {
+    case "chat":
+      return "群聊/对话";
+    case "notes":
+      return "备忘/纪要";
+    case "article":
+      return "文档/复盘";
+    default:
+      return "业务记录";
+  }
+}
+
+export function degradationLabel(kind: DegradationKind): string | null {
+  switch (kind) {
+    case "voice_untranscribed":
+      return "语音待转写";
+    case "quote_collapsed":
+      return "引用已折叠";
+    case "forward_summary":
+      return "合并转发外层";
+    case "image_encrypted":
+      return "图片待识图";
+    default:
+      return null;
+  }
+}
+
+export function categoryLabel(cat: ActionTodo["category"]): string {
+  switch (cat) {
+    case "quote":
+      return "报价核定";
+    case "deadline":
+      return "时间节点";
+    case "mention_me":
+      return "点名待办";
+    default:
+      return "交付承诺";
+  }
+}
+
+export function channelKindLabel(kind: ChannelKind): string {
+  switch (kind) {
+    case "triage_inbox":
+      return "待归属分诊";
+    case "customer_deal":
+      return "客户与商机";
+    case "partner_ops":
+      return "伙伴与协同";
+    case "topic_radar":
+      return "机会雷达";
+    case "family_private":
+      return "家人私密锁";
+  }
+}
+
+export function laneMeta(lane: VisibilityLane): { label: string; cardClass: string; badgeClass: string } {
+  switch (lane) {
+    case "customer_facing":
+      return { label: "对客台面", cardClass: "span-lane-facing", badgeClass: "tag-accent" };
+    case "internal_backchannel":
+      return { label: "幕后底牌", cardClass: "span-lane-backchannel", badgeClass: "tag-warning" };
+    case "radar_signal":
+      return { label: "社群信号", cardClass: "", badgeClass: "" };
+  }
+}
+
+export function anchorTypeLabel(kind: AnchorType): string {
+  switch (kind) {
+    case "domain":
+      return "企业域名";
+    case "company_name":
+      return "企业简称";
+    case "external_person":
+      return "外部联系人";
+    case "file_prefix":
+      return "文件前缀";
+    case "keyword_phrase":
+      return "业务短语";
+  }
+}
+
+export function connectorDisplayName(target: string): string {
+  switch (target) {
+    case "feishu":
+      return "飞书";
+    case "wecom":
+      return "企业微信";
+    case "dingtalk":
+      return "钉钉";
+    case "notion":
+      return "Notion";
+    default:
+      return target;
+  }
+}
