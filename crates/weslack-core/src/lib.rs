@@ -17,6 +17,7 @@ pub mod local_runtime;
 pub mod mcp_bridge;
 pub mod memory;
 pub mod models;
+pub mod personal_brain;
 pub mod proactive;
 pub mod provider_config;
 pub mod rpc;

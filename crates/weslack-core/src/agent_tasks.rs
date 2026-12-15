@@ -332,7 +332,11 @@ fn is_actionable_inbound(
         return true;
     }
     let trimmed = text.trim();
-    if trimmed.is_empty() || is_pure_courtesy_ack(trimmed) || is_broadcast_blast(trimmed) {
+    if trimmed.is_empty()
+        || is_pure_courtesy_ack(trimmed)
+        || is_broadcast_blast(trimmed)
+        || crate::personal_brain::is_noise_or_closing_text(trimmed)
+    {
         return false;
     }
     true
@@ -621,10 +625,14 @@ pub fn scan_actionable_events_at(store: &HybridStore, now_ts: i64) -> Result<Vec
     // 未绑定的群聊不进这条轨：群默认圈层就是 customer_delivery，放进来会把
     // 广告群、课程群、行业群的每一条广播都变成待办，真正的客户需求反而被淹没。
     let mut delivery_session_ids: HashSet<String> = HashSet::new();
-    for session in sessions
-        .iter()
-        .filter(|s| s.whitelisted && !s.blacklisted && s.circle != CircleTier::FamilyInner)
-    {
+    for session in sessions.iter().filter(|s| {
+        s.whitelisted
+            && !s.blacklisted
+            && s.circle != CircleTier::FamilyInner
+            && s.circle != CircleTier::CommunityRadar
+            && s.session_id != "filehelper"
+            && s.session_id != "paste-archive"
+    }) {
         let binding = find_binding_for_session(&session.session_id, &session.title);
         let direct_chat = !session.is_group;
         let bound_group = session.is_group && binding.is_some();
@@ -896,7 +904,18 @@ pub fn scan_actionable_events_at(store: &HybridStore, now_ts: i64) -> Result<Vec
             break;
         }
         next_watermark = next_watermark.max(rowid);
-        if delivery_session_ids.contains(&session_id) {
+        if delivery_session_ids.contains(&session_id)
+            || session_id == "filehelper"
+            || session_id == "paste-archive"
+        {
+            continue;
+        }
+        let is_excluded_circle = sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .map(|s| matches!(s.circle, CircleTier::CommunityRadar | CircleTier::FamilyInner))
+            .unwrap_or(false);
+        if is_excluded_circle || crate::personal_brain::is_noise_or_closing_text(&text) {
             continue;
         }
         if is_self_or_internal(&sender, &sender, &global_self) {
@@ -960,6 +979,7 @@ fn build_prompt(
         .load_agent_persona()
         .map(|p| crate::memory::format_persona_for_prompt(&p))
         .unwrap_or_default();
+    let voice_section = crate::personal_brain::learn_owner_voice_profile(store).prompt_directive();
     let memory_section = crate::memory::recall_memories_for_agent(
         store,
         &task.source_session_id,
@@ -1001,17 +1021,18 @@ fn build_prompt(
         ),
     };
     format!(
-        "# 你要执行的任务\n{text}\n{persona}{ws}{mem}{skills}\n\
-         # 来源\n这条任务来自用户业务聊天「{session}」。任务是权威指令，直接开始执行。\n\n\
+        "# 你要执行的任务（严格只处理下方这批刚触发的新消息，严禁串台回答工作区或历史中已结案的旧话题）\n{text}\n{persona}{voice}{ws}{mem}{skills}\n\
+         # 来源\n这条任务来自用户微信会话「{session}」。如果上方新消息本质是群发广告、推销福利或无需回复的收尾寒暄，直接说明「无需回复」即可，不要生造回复或去答上周的旧事。\n\n\
          # 执行要求\n\
          1. 先盘点本机可用技能（~/.claude/skills 与 ~/.agents/skills），有匹配的优先复用，不要另造轮子。\n\
          2. 需要查资料、整理材料、生成文件时直接做，必须真的调用工具（Bash / Read / Write），不要只描述打算怎么做。\n\
          3. 涉及不可逆或对外提交的动作（申报提交、付款、签约、对外发送消息、覆盖生产站），最多准备到最后一屏，然后输出一行 `NEEDS_CONFIRMATION: <需要用户确认什么>` 并停止。\n\
          4. 凭据只从系统钥匙串或环境变量读取，绝不写入日志、文件或命令输出。\n\
-         5. 完成后输出简明结论：做了什么、产出物路径、剩余需要用户确认的事项；没有把握就如实说明缺什么。",
+         5. 完成后输出简明结论：做了什么、产出物路径、剩余需要用户确认的事项；建议回复必须严格使用主理人本人自然微信短句口吻，绝不用客服套话。",
         session = task.source_session_title,
         text = task.trigger_text,
         persona = persona_section,
+        voice = voice_section,
         ws = workspace_section,
         mem = memory_section,
         skills = skill_section

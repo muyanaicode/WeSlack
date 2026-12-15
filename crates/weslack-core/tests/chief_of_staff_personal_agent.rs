@@ -1,0 +1,952 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use serde_json::json;
+use weslack_core::agent_acp::{chat_process_alive, send_chat_turn};
+use weslack_core::agent_chat::create_agent_chat;
+use weslack_core::daemon::run_daemon_tick;
+use weslack_core::models::{
+    CircleTier, MemoryEntityKind, MemoryProfile, ProactiveItem, ProactiveKind, ProactivePriority,
+    ProactiveStatus, RawChatMessage, CHIEF_OF_STAFF_CHAT_ID,
+};
+use weslack_core::personal_brain::{
+    learn_owner_voice_profile, process_filehelper_remote_commands, resolve_owner_identities,
+    sanitize_personal_agent_database,
+};
+use weslack_core::proactive::{evaluate_ambient_watchdogs, evaluate_session_proactive_events};
+use weslack_core::storage::HybridStore;
+use weslack_core::wechat_voice::wrap_s16le_pcm_as_wav;
+
+/// 本文件多条用例会改写进程级环境变量，必须串行隔离。
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "weslack-chief-{}-{}",
+        tag,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn msg(
+    id: &str,
+    sid: &str,
+    title: &str,
+    sender_id: &str,
+    sender_name: &str,
+    ts: i64,
+    msg_type: &str,
+    content: &str,
+) -> RawChatMessage {
+    RawChatMessage {
+        message_id: id.to_string(),
+        session_id: sid.to_string(),
+        session_title: title.to_string(),
+        sender_id: sender_id.to_string(),
+        sender_name: sender_name.to_string(),
+        timestamp: ts,
+        msg_type: msg_type.to_string(),
+        content: content.to_string(),
+        quoted_sender: None,
+        quoted_preview: None,
+        transcript: None,
+        source_channel: "wechat_vault".to_string(),
+    }
+}
+
+/// 1. 主理人身份自动对齐（沐言AI / fendou121）、严禁「自己回自己」、主动回复自动消警、习得真人空格断句语感并彻底杜绝客服黑话。
+#[test]
+fn owner_identity_alignment_voice_learning_and_auto_resolve() {
+    let dir = temp_dir("owner-voice");
+    let db = dir.join("weslack.db");
+    let now = 1_797_120_000i64;
+    let mut store = HybridStore::open(&db).expect("open store");
+
+    // 模拟真实微信多会话里主理人 fendou121 / 沐言AI 的高频真实口吻（短句、空格断句）
+    store
+        .upsert_session("wxid_keke", "A 可可", false, 2, true, false)
+        .expect("keke");
+    store
+        .upsert_session("wxid_bai", "白汶艳", false, 2, true, false)
+        .expect("bai");
+    store
+        .upsert_session("wxid_david", "David-陈渝", false, 2, true, false)
+        .expect("david");
+
+    // 历史主理人发言（跨 3 个会话，让 dominant_sender_identity 稳定命中 fendou121 / 沐言AI）
+    let owner_lines = [
+        ("vault-o-1", "wxid_keke", "A 可可", now - 7200, "明天下午 3 点吧 离地铁 1 公里可以的"),
+        ("vault-o-2", "wxid_keke", "A 可可", now - 7100, "预算 2500 左右 帮我看看两居"),
+        ("vault-o-3", "wxid_bai", "白汶艳", now - 6900, "我周末出差了 我还没跟他详细谈"),
+        ("vault-o-4", "wxid_bai", "白汶艳", now - 6800, "发我一下 晚上我过一遍"),
+        ("vault-o-5", "wxid_david", "David-陈渝", now - 6600, "行 我明天上午拉你对齐"),
+        ("vault-o-6", "wxid_david", "David-陈渝", now - 6500, "好的 没问题 到了喊我"),
+    ];
+    for (id, sid, title, ts, body) in owner_lines {
+        store
+            .ingest_raw_message(&msg(id, sid, title, "fendou121", "沐言AI", ts, "text", body), None)
+            .expect("ingest owner msg");
+    }
+
+    let owners = resolve_owner_identities(&store);
+    assert!(owners.contains("fendou121"), "应自动识别 fendou121");
+    assert!(owners.contains("沐言ai"), "应自动识别 沐言AI");
+
+    let voice = learn_owner_voice_profile(&store);
+    assert_eq!(voice.detected_owner_name, "沐言AI");
+    assert!(voice.uses_space_clauses, "应习得空格断句特征");
+    let drafted = voice.draft_natural_reply(
+        CircleTier::NetworkNurture,
+        ProactiveKind::OrderOrService,
+        "明天看房几点方便？",
+        None,
+    );
+    assert!(
+        !drafted.contains("已登记安排处理") && !drafted.contains("第一时间在群里给您"),
+        "拟复不得含客服黑话，实际：{drafted}"
+    );
+
+    // 场景 A：A 可可先提问，但主理人随后已回复 -> 必须不产生「自己回自己」卡片且不滞留待回复
+    store
+        .ingest_raw_message(
+            &msg(
+                "vault-k-1",
+                "wxid_keke",
+                "A 可可",
+                "wxid_keke",
+                "A 可可",
+                now - 1800,
+                "text",
+                "明天看房几点方便？",
+            ),
+            None,
+        )
+        .expect("keke q");
+    store
+        .ingest_raw_message(
+            &msg(
+                "vault-k-2",
+                "wxid_keke",
+                "A 可可",
+                "fendou121",
+                "沐言AI",
+                now - 1700,
+                "text",
+                "明天下午 3 点吧 麻烦确认下地址",
+            ),
+            None,
+        )
+        .expect("owner reply");
+
+    // 场景 B：白汶艳提问且主理人尚未回复 -> 必须生成 1 条自然拟复的待拍板卡片
+    store
+        .ingest_raw_message(
+            &msg(
+                "vault-b-1",
+                "wxid_bai",
+                "白汶艳",
+                "wxid_bai",
+                "白汶艳",
+                now - 2400,
+                "text",
+                "这周个税专项附加扣除申报表确认一下？",
+            ),
+            None,
+        )
+        .expect("bai q");
+
+    let keke_sess = store.get_session("wxid_keke").expect("get keke").expect("some keke");
+    let bai_sess = store.get_session("wxid_bai").expect("get bai").expect("some bai");
+    let _ = evaluate_session_proactive_events(&store, &keke_sess, now, true).expect("eval keke");
+    let _ = evaluate_session_proactive_events(&store, &bai_sess, now, true).expect("eval bai");
+    let _ = evaluate_ambient_watchdogs(&store, now).expect("watchdogs");
+
+    let pending = store
+        .list_proactive_items(None, false, 50)
+        .expect("list pending");
+    assert!(
+        pending.iter().all(|it| !it.suggested_reply.contains("收到 沐言AI")
+            && !it.suggested_reply.contains("已登记安排处理")),
+        "绝不能生成自我回复或客服模板：{pending:?}"
+    );
+    assert!(
+        pending.iter().all(|it| !it.evidence_excerpt.contains("明天看房几点方便")),
+        "主理人已回复的 A 可可旧来信不得滞留待办：{pending:?}"
+    );
+    let bai_item = pending
+        .iter()
+        .find(|it| it.session_id == "wxid_bai")
+        .expect("1:1 同事白汶艳的未回提问必须进入今日待拍板");
+    assert!(
+        !bai_item.suggested_reply.contains("已登记安排处理"),
+        "白汶艳拟复须自然：{}",
+        bai_item.suggested_reply
+    );
+}
+
+/// 2. 社群/课程/车友群降噪 + 伪人物记忆清洗 + 100% 保护 manual_notes 与 pinned。
+#[test]
+fn sanitize_purges_community_spam_and_garbage_memories_while_preserving_user_edits() {
+    let dir = temp_dir("hygiene");
+    let db = dir.join("weslack.db");
+    let now = 1_797_125_000i64;
+    let mut store = HybridStore::open(&db).expect("open store");
+
+    // 注入真实主理人记录
+    store
+        .upsert_session("wxid_bai", "白汶艳", false, 2, true, false)
+        .expect("bai");
+    store
+        .upsert_session("chatroom_car", "2026智驾车友交流群", true, 20, true, false)
+        .expect("car");
+    store
+        .set_session_circle("chatroom_car", CircleTier::CustomerDelivery, Some(false))
+        .expect("misclassify car");
+
+    for i in 0..3 {
+        store
+            .ingest_raw_message(
+                &msg(
+                    &format!("vault-self-{i}"),
+                    "wxid_bai",
+                    "白汶艳",
+                    "fendou121",
+                    "沐言AI",
+                    now - 9000 + i * 10,
+                    "text",
+                    "好 我晚上看一下",
+                ),
+                None,
+            )
+            .expect("self");
+    }
+    store
+        .ingest_raw_message(
+            &msg(
+                "vault-car-1",
+                "chatroom_car",
+                "2026智驾车友交流群",
+                "wxid_stranger",
+                "车友老王",
+                now - 500,
+                "text",
+                "大家周六去跑山吗？谁报名？",
+            ),
+            None,
+        )
+        .expect("car msg");
+
+    // 注入历史遗留的假告警（含「自己回自己」与社群误报）
+    let fake_self_item = ProactiveItem {
+        item_id: "pi-fake-self".to_string(),
+        dedup_key: "fake-self-1".to_string(),
+        kind: ProactiveKind::OrderOrService,
+        circle: CircleTier::CustomerDelivery,
+        priority: ProactivePriority::P0Urgent,
+        status: ProactiveStatus::Pending,
+        session_id: "wxid_bai".to_string(),
+        session_title: "白汶艳".to_string(),
+        title: "回复 沐言AI".to_string(),
+        summary: "沐言AI：好 我晚上看一下".to_string(),
+        evidence_excerpt: "沐言AI：好 我晚上看一下".to_string(),
+        suggested_reply: "收到 沐言AI，已登记安排处理，核对完细节后第一时间在群里给您明确答复。".to_string(),
+        matched_materials: Vec::new(),
+        subscription_id: None,
+        due_at_ts: None,
+        remind_at_ts: Some(now),
+        notified_at_ts: None,
+        created_at_ts: now - 300,
+        updated_at_ts: now - 300,
+    };
+    store
+        .upsert_proactive_item(&fake_self_item, &[])
+        .expect("insert fake self");
+
+    let fake_community_item = ProactiveItem {
+        item_id: "pi-fake-comm".to_string(),
+        dedup_key: "fake-comm-1".to_string(),
+        kind: ProactiveKind::OrderOrService,
+        circle: CircleTier::CustomerDelivery,
+        priority: ProactivePriority::P0Urgent,
+        status: ProactiveStatus::Pending,
+        session_id: "chatroom_car".to_string(),
+        session_title: "2026智驾车友交流群".to_string(),
+        title: "社群超时未回复".to_string(),
+        summary: "车友老王：大家周六去跑山吗？".to_string(),
+        evidence_excerpt: "车友老王：大家周六去跑山吗？".to_string(),
+        suggested_reply: "收到 车友老王，已登记安排处理".to_string(),
+        matched_materials: Vec::new(),
+        subscription_id: None,
+        due_at_ts: None,
+        remind_at_ts: Some(now),
+        notified_at_ts: None,
+        created_at_ts: now - 200,
+        updated_at_ts: now - 200,
+    };
+    store
+        .upsert_proactive_item(&fake_community_item, &[])
+        .expect("insert fake comm");
+
+    // 注入伪人物记忆 + 受保护的手工笔记记忆
+    let garbage_1 = MemoryProfile {
+        memory_id: "mem-person-bad-1".to_string(),
+        kind: MemoryEntityKind::Person,
+        title: "- 17 项拆分单年目录价合计".to_string(),
+        subtitle: String::new(),
+        circle: CircleTier::NetworkNurture,
+        summary: "垃圾解析".to_string(),
+        key_facts: Vec::new(),
+        commitments: Vec::new(),
+        preferences: Vec::new(),
+        linked_session_ids: Vec::new(),
+        linked_channel_id: None,
+        workspace_path: None,
+        recent_files: Vec::new(),
+        pinned: false,
+        manual_notes: String::new(),
+        source_count: 1,
+        updated_ts: now,
+    };
+    let garbage_2 = MemoryProfile {
+        memory_id: "mem-person-bad-2".to_string(),
+        title: ".".to_string(),
+        ..garbage_1.clone()
+    };
+    let protected_user_note = MemoryProfile {
+        memory_id: "mem-person-keep".to_string(),
+        title: "10. AI 智能展会".to_string(),
+        pinned: true,
+        manual_notes: "主理人手工标注的重要备注，严禁清洗".to_string(),
+        ..garbage_1.clone()
+    };
+    store.upsert_memory_profile(&garbage_1, false).expect("g1");
+    store.upsert_memory_profile(&garbage_2, false).expect("g2");
+    store.upsert_memory_profile(&protected_user_note, false).expect("keep");
+
+    let report = sanitize_personal_agent_database(&mut store, now).expect("sanitize");
+    assert!(report.reclassified_sessions >= 1, "车友群应降级为社群观察");
+    assert!(report.resolved_proactive_items >= 2, "假自回与社群噪音卡应被清理");
+    assert!(report.purged_garbage_memories >= 2, "伪人物垃圾记忆应被清除");
+
+    let car_after = store.get_session("chatroom_car").expect("car").expect("some");
+    assert_eq!(car_after.circle, CircleTier::CommunityRadar);
+
+    let pending_after = store.list_proactive_items(None, false, 50).expect("pending");
+    assert!(
+        pending_after.is_empty(),
+        "历史假告警应全部清空，实际剩余：{pending_after:?}"
+    );
+
+    let memories = store.list_memory_profiles(None, "", true, 50).expect("list mem");
+    assert!(
+        memories.iter().all(|m| m.memory_id != "mem-person-bad-1" && m.memory_id != "mem-person-bad-2"),
+        "垃圾人物记忆不得残留"
+    );
+    let kept = memories
+        .iter()
+        .find(|m| m.memory_id == "mem-person-keep")
+        .expect("带 manual_notes / pinned 的记忆必须 100% 保留");
+    assert!(kept.pinned);
+    assert_eq!(kept.manual_notes, "主理人手工标注的重要备注，严禁清洗");
+}
+
+/// 3. daemon.rs 后台静默自动语音转写，并自动把待办卡占位文案刷新为真实语音内容。
+#[test]
+fn daemon_tick_silently_transcribes_recent_voice_and_refreshes_open_card() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("daemon-voice");
+    let db = dir.join("weslack.db");
+    let dec_dir = dir.join("vault-decrypted");
+    let msg_dir = dec_dir.join("message");
+    std::fs::create_dir_all(&msg_dir).expect("mkdir message");
+
+    // 构造合法的临时 media_0.db（含 Name2Id + VoiceInfo RIFF/WAVE 字节）
+    let media_db = msg_dir.join("media_0.db");
+    let now = 1_797_130_000i64;
+    {
+        let conn = Connection::open(&media_db).expect("open media_0.db");
+        conn.execute_batch(
+            "CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+             CREATE TABLE VoiceInfo (chat_name_id INTEGER, local_id INTEGER, create_time INTEGER, data_index INTEGER, voice_data BLOB);",
+        )
+        .expect("create media tables");
+        conn.execute(
+            "INSERT INTO Name2Id (rowid, user_name) VALUES (1, 'wxid_david')",
+            [],
+        )
+        .expect("insert name2id");
+        let wav = wrap_s16le_pcm_as_wav(&vec![0u8; 4800], 24000, 1);
+        conn.execute(
+            "INSERT INTO VoiceInfo (chat_name_id, local_id, create_time, data_index, voice_data) VALUES (1, 901, ?1, 0, ?2)",
+            rusqlite::params![now - 120, wav],
+        )
+        .expect("insert voice blob");
+    }
+
+    // 构造本机离线 ASR 替身脚本
+    let mock_asr = dir.join("mock-asr.sh");
+    std::fs::write(&mock_asr, "#!/bin/sh\necho '下周三下午三点我们在软件园见面对齐方案'\n")
+        .expect("write mock asr");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_asr, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod asr");
+    }
+
+    {
+        let mut store = HybridStore::open(&db).expect("open store");
+        store
+            .upsert_session("wxid_david", "David-陈渝", false, 2, true, false)
+            .expect("david");
+        store
+            .ingest_raw_message(
+                &msg(
+                    "vault-david-901",
+                    "wxid_david",
+                    "David-陈渝",
+                    "wxid_david",
+                    "David-陈渝",
+                    now - 120,
+                    "voice",
+                    "[语音，约 4.3 秒]（端侧暂未转写）",
+                ),
+                None,
+            )
+            .expect("ingest voice");
+        let open_item = ProactiveItem {
+            item_id: "pi-david-voice".to_string(),
+            dedup_key: "david-voice-901".to_string(),
+            kind: ProactiveKind::OrderOrService,
+            circle: CircleTier::NetworkNurture,
+            priority: ProactivePriority::P1Important,
+            status: ProactiveStatus::Pending,
+            session_id: "wxid_david".to_string(),
+            session_title: "David-陈渝".to_string(),
+            title: "David-陈渝 发来新语音".to_string(),
+            summary: "[语音，约 4.3 秒]（端侧暂未转写）".to_string(),
+            evidence_excerpt: "David-陈渝：[语音，约 4.3 秒]（端侧暂未转写）".to_string(),
+            suggested_reply: String::new(),
+            matched_materials: Vec::new(),
+            subscription_id: None,
+            due_at_ts: None,
+            remind_at_ts: Some(now),
+            notified_at_ts: None,
+            created_at_ts: now - 100,
+            updated_at_ts: now - 100,
+        };
+        store
+            .upsert_proactive_item(&open_item, &[])
+            .expect("insert open voice item");
+    }
+
+    std::env::set_var("WESLACK_VAULT_DECRYPTED_DIR", &dec_dir);
+    std::env::set_var("WESLACK_VOICE_ASR_CMD", &mock_asr);
+    let tick_res = run_daemon_tick(&db, now, false, false);
+    std::env::remove_var("WESLACK_VAULT_DECRYPTED_DIR");
+    std::env::remove_var("WESLACK_VOICE_ASR_CMD");
+    tick_res.expect("daemon tick ok");
+
+    let store = HybridStore::open(&db).expect("reopen store");
+    let rec = store
+        .get_voice_transcript("vault-david-901")
+        .expect("get transcript")
+        .expect("daemon 应自动静默完成端侧转写");
+    assert!(rec.transcript.contains("下周三下午三点我们在软件园见面对齐方案"));
+
+    let items = store
+        .list_proactive_items(None, false, 20)
+        .expect("list pending");
+    let refreshed = items
+        .iter()
+        .find(|i| i.item_id == "pi-david-voice")
+        .expect("item still present");
+    assert!(
+        refreshed.summary.contains("下周三下午三点") || refreshed.evidence_excerpt.contains("下周三下午三点"),
+        "待办卡占位文案应已自动刷新为语音转写文本：{refreshed:?}"
+    );
+}
+
+/// 4. 微信「文件传输助手（filehelper）」随身遥控指令 -> 主分身执行 -> 离席手机 Webhook 回传脱敏摘要。
+#[test]
+fn filehelper_remote_command_executes_in_chief_chat_and_delivers_mobile_webhook() {
+    let dir = temp_dir("filehelper");
+    let db = dir.join("weslack.db");
+    let now = 1_797_135_000i64;
+
+    // 启动本机回环一次性 HTTP 监听，校验 weslack-filehelper-remote/v1 载荷
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("addr").port();
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let content_len = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= content_len {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).to_string();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = tx.send(req);
+        }
+    });
+
+    {
+        let mut store = HybridStore::open(&db).expect("open store");
+        let mut p_cfg = store.load_proactive_settings().expect("load p_cfg");
+        p_cfg.mobile_alert_webhook_url = format!("http://127.0.0.1:{port}/hook");
+        store.save_proactive_settings(&p_cfg).expect("save p_cfg");
+
+        store
+            .upsert_session("wxid_bai", "白汶艳", false, 2, true, false)
+            .expect("bai");
+        store
+            .ingest_raw_message(
+                &msg(
+                    "vault-bai-tax",
+                    "wxid_bai",
+                    "白汶艳",
+                    "wxid_bai",
+                    "白汶艳",
+                    now - 600,
+                    "text",
+                    "个税申报截止本周五，请确认专项附加扣除。",
+                ),
+                None,
+            )
+            .expect("bai tax");
+
+        store
+            .upsert_session("filehelper", "文件传输助手", false, 1, true, false)
+            .expect("filehelper");
+        store
+            .ingest_raw_message(
+                &msg(
+                    "vault-fh-1",
+                    "filehelper",
+                    "文件传输助手",
+                    "fendou121",
+                    "沐言AI",
+                    now - 10,
+                    "text",
+                    "帮我查下白汶艳发来的个税申报截止时间",
+                ),
+                None,
+            )
+            .expect("fh cmd");
+    }
+
+    let receipts =
+        process_filehelper_remote_commands(&db, now, false, true).expect("process filehelper");
+    assert_eq!(receipts.len(), 1, "应处理 1 条随身指令");
+    assert_eq!(receipts[0].chief_chat_id, CHIEF_OF_STAFF_CHAT_ID);
+    assert!(receipts[0].mobile_notified, "应已推送离席手机 Webhook");
+
+    let raw_http = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("webhook should receive HTTP POST");
+    assert!(
+        raw_http.contains("weslack-filehelper-remote/v1"),
+        "Webhook 载荷应带 schema 标识：{raw_http}"
+    );
+
+    let store = HybridStore::open(&db).expect("reopen");
+    let turns = store
+        .list_agent_turns(CHIEF_OF_STAFF_CHAT_ID, 20)
+        .expect("chief turns");
+    assert!(
+        turns.iter().any(|t| t.role == "user" && t.content.contains("文件传输助手")),
+        "主分身对话应记录随身指令"
+    );
+    assert!(
+        turns.iter().any(|t| t.role == "agent" && !t.content.trim().is_empty()),
+        "主分身对话应落库可执行回复"
+    );
+}
+
+/// 5. ACP 客户端方法 fs/read_text_file 直写 stdin 不死锁 + 防半途假完成自动续推 1 次 + 死进程驱逐重连。
+#[test]
+fn acp_handles_client_fs_read_anti_cliffhanger_and_dead_child_respawn() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("acp-fixes");
+    let db = dir.join("weslack.db");
+    let sample_file = dir.join("brief.txt");
+    std::fs::write(&sample_file, "交付目标：周四上线主分身版\n").expect("write brief");
+
+    let state_file = dir.join("prompt_count");
+    let fake = dir.join("fake-acp-full.sh");
+    // 替身 ACP 行为：
+    // - 第 1 次 session/prompt：只输出「我先读取任务书。」且零 tool_call 即 end_turn（触发防半途假完成自动续推）
+    // - 第 2 次 session/prompt（自动续推）：反调客户端 fs/read_text_file 并等待 stdin 应答，收到文件内容后输出最终结论，然后主动 exit 0（用于验证下次发问时死进程自动驱逐重连）
+    // - 第 3 次 session/prompt（重连新进程后）：直接回「重连后执行成功」
+    let script = format!(
+        r#"#!/bin/sh
+STATE="{state}"
+BRIEF="{brief}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$id" ;;
+    *'"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess-chief-1"}}}}\n' "$id" ;;
+    *'"session/prompt"'*)
+      count=0
+      if [ -f "$STATE" ]; then count=$(cat "$STATE"); fi
+      count=$((count + 1))
+      printf '%s' "$count" > "$STATE"
+      if [ "$count" -eq 1 ]; then
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"我先读取任务书。"}}}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      elif [ "$count" -eq 2 ]; then
+        printf '{{"jsonrpc":"2.0","id":9001,"method":"fs/read_text_file","params":{{"path":"%s"}}}}\n' "$BRIEF"
+        IFS= read -r fs_resp
+        case "$fs_resp" in
+          *"周四上线主分身版"*)
+            printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"已通过 fs/read_text_file 读取：周四上线主分身版。"}}}}}}}}\n' ;;
+          *)
+            printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"读取失败"}}}}}}}}\n' ;;
+        esac
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+        exit 0
+      else
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"死进程自动重连后执行成功。"}}}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      fi ;;
+  esac
+done
+"#,
+        state = state_file.display(),
+        brief = sample_file.display()
+    );
+    std::fs::write(&fake, script).expect("write fake acp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake acp");
+    }
+
+    let cfg = dir.join("agents.json");
+    std::fs::write(
+        &cfg,
+        json!({
+            "agents": [{
+                "id": "claude",
+                "label": "替身全链路 ACP",
+                "command": [fake.to_string_lossy()]
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write cfg");
+    std::env::set_var("WESLACK_AGENTS_CONFIG", &cfg);
+
+    let chat = create_agent_chat(&db, "主分身自测", "", "", "claude").expect("create chat");
+    let turn1 = send_chat_turn(&db, &chat.chat_id, "读取 brief.txt 并给结论", Some("claude"), None, &[])
+        .expect("send turn1");
+
+    // 轮询等待第 1 轮完成（包含自动续推 + fs/read_text_file 往返）
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut final1 = String::new();
+    let mut status1 = String::new();
+    while Instant::now() < deadline {
+        let store = HybridStore::open(&db).expect("open");
+        let turns = store.list_agent_turns(&chat.chat_id, 10).expect("turns");
+        if let Some(t) = turns.iter().find(|t| t.turn_id == turn1.turn_id) {
+            if t.status == "done" || t.status == "failed" {
+                final1 = t.content.clone();
+                status1 = t.status.clone();
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert_eq!(status1, "done", "第 1 轮应自动续推并成功完成，正文：{final1}");
+    assert!(
+        final1.contains("周四上线主分身版"),
+        "ACP 客户端 fs/read_text_file 应经 stdin 正常应答且不死锁，实际：{final1}"
+    );
+
+    // 等待子进程退出后发起第 2 轮，验证死进程自动驱逐并重连
+    std::thread::sleep(Duration::from_millis(150));
+    let _ = chat_process_alive(&chat.chat_id);
+
+    let turn2 = send_chat_turn(&db, &chat.chat_id, "继续下一步", Some("claude"), None, &[])
+        .expect("send turn2");
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    let mut final2 = String::new();
+    let mut status2 = String::new();
+    while Instant::now() < deadline2 {
+        let store = HybridStore::open(&db).expect("open");
+        let turns = store.list_agent_turns(&chat.chat_id, 10).expect("turns");
+        if let Some(t) = turns.iter().find(|t| t.turn_id == turn2.turn_id) {
+            if t.status == "done" || t.status == "failed" {
+                final2 = t.content.clone();
+                status2 = t.status.clone();
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    std::env::remove_var("WESLACK_AGENTS_CONFIG");
+    assert_eq!(status2, "done", "死进程退出后第 2 轮应自动重连成功，正文：{final2}");
+    assert!(
+        final2.contains("死进程自动重连后执行成功"),
+        "第 2 轮应由新进程正常返回，实际：{final2}"
+    );
+}
+
+/// 6. 安全与隐私回归锁：
+///    (a) FamilyInner 绝不泄露到主理人语感样本、filehelper 随身遥控/Webhook 或外部 MCP 全量工具；
+///    (b) filehelper 未加入白名单时 fail-closed；
+///    (c) ACP 客户端 fs/write_text_file 拒绝 `..` 路径穿越，fs/read_text_file 拒绝数据库与 `.weslack` 凭据。
+#[test]
+fn security_family_hard_lock_and_acp_path_traversal_guards() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("security-guards");
+    let db = dir.join("weslack.db");
+    let now = 1_797_140_000i64;
+
+    {
+        let mut store = HybridStore::open(&db).expect("open store");
+        // 1. 家人群（已加白名单，但必须受 FamilyInner 硬锁保护）
+        store
+            .upsert_session("fam-home", "老范一家", true, 4, true, false)
+            .expect("fam");
+        store
+            .set_session_circle("fam-home", CircleTier::FamilyInner, Some(true))
+            .expect("set fam");
+        store
+            .ingest_raw_message(
+                &msg(
+                    "vault-fam-1",
+                    "fam-home",
+                    "老范一家",
+                    "fendou121",
+                    "沐言AI",
+                    now - 100,
+                    "text",
+                    "老爸体检报告单号 FAM_CANARY_9981 周六去拿",
+                ),
+                None,
+            )
+            .expect("fam msg");
+
+        // 2. 曾入库后移出白名单的会话（严禁混入语感样本）
+        store
+            .upsert_session("unwl-1", "未授权私聊", false, 2, true, false)
+            .expect("unwl");
+        store
+            .ingest_raw_message(
+                &msg(
+                    "vault-unwl-1",
+                    "unwl-1",
+                    "未授权私聊",
+                    "fendou121",
+                    "沐言AI",
+                    now - 90,
+                    "text",
+                    "未授权密语 UNWL_CANARY_7744",
+                ),
+                None,
+            )
+            .expect("unwl msg");
+        store.set_session_whitelist("unwl-1", false).expect("revoke unwl");
+
+        // 3. 普通白名单工作会话
+        store
+            .upsert_session("work-1", "工作群", false, 2, true, false)
+            .expect("work");
+        store
+            .ingest_raw_message(
+                &msg(
+                    "vault-work-1",
+                    "work-1",
+                    "工作群",
+                    "fendou121",
+                    "沐言AI",
+                    now - 80,
+                    "text",
+                    "周四上午同步项目排期 没问题",
+                ),
+                None,
+            )
+            .expect("work msg");
+
+        // 4. 校验语感学习绝不含 FamilyInner 或未白名单金丝雀
+        let voice = learn_owner_voice_profile(&store);
+        let joined_samples = voice.sample_utterances.join(" | ");
+        assert!(
+            !joined_samples.contains("FAM_CANARY_9981") && !joined_samples.contains("UNWL_CANARY_7744"),
+            "语感样本严禁泄露家人或未授权内容：{joined_samples}"
+        );
+
+        // 5. 校验外部 MCP 全工具强制屏蔽 FamilyInner
+        let mcp_sessions = weslack_core::mcp_bridge::handle_mcp_jsonrpc(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "get_recent_sessions", "arguments": {} } }),
+        );
+        let sess_text = mcp_sessions["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(!sess_text.contains("fam-home"), "MCP get_recent_sessions 不得暴露 FamilyInner");
+
+        let mcp_hist = weslack_core::mcp_bridge::handle_mcp_jsonrpc(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "get_chat_history", "arguments": { "session_id": "fam-home", "limit": 10 } } }),
+        );
+        assert_eq!(mcp_hist["result"]["isError"], json!(true), "MCP get_chat_history 必须拦截 FamilyInner");
+
+        let mcp_search = weslack_core::mcp_bridge::handle_mcp_jsonrpc(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "search_messages", "arguments": { "query": "FAM_CANARY_9981", "top_k": 5 } } }),
+        );
+        let search_text = mcp_search["result"]["content"][0]["text"].as_str().unwrap_or("");
+        let search_json: serde_json::Value =
+            serde_json::from_str(search_text).unwrap_or_else(|_| json!({}));
+        let hits = search_json["hits"].as_array().cloned().unwrap_or_default();
+        assert!(
+            hits.iter().all(|h| h["message"]["session_id"] != "fam-home"),
+            "MCP search_messages 命中列表不得包含 FamilyInner：{search_text}"
+        );
+        assert!(!search_text.contains("老爸体检报告"), "MCP search_messages 不得泄露家人正文");
+
+        let mcp_new = weslack_core::mcp_bridge::handle_mcp_jsonrpc(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "get_new_messages", "arguments": { "since_ts": 0, "limit": 20 } } }),
+        );
+        let new_text = mcp_new["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(!new_text.contains("FAM_CANARY_9981"), "MCP get_new_messages 不得返回 FamilyInner");
+
+        // 6. filehelper 移出白名单时 fail-closed；重新加白后检索也绝不泄露 FamilyInner
+        store
+            .upsert_session("filehelper", "文件传输助手", false, 1, true, false)
+            .expect("fh seed");
+        store
+            .ingest_raw_message(
+                &msg(
+                    "vault-fh-sec-1",
+                    "filehelper",
+                    "文件传输助手",
+                    "fendou121",
+                    "沐言AI",
+                    now - 10,
+                    "text",
+                    "帮我查下 FAM_CANARY_9981",
+                ),
+                None,
+            )
+            .expect("fh msg");
+        store.set_session_whitelist("filehelper", false).expect("revoke fh");
+    }
+
+    let blocked_receipts =
+        process_filehelper_remote_commands(&db, now, false, true).expect("fh unwhitelisted");
+    assert!(blocked_receipts.is_empty(), "未加入白名单的 filehelper 必须 fail-closed");
+
+    {
+        let store = HybridStore::open(&db).expect("reopen");
+        store.set_session_whitelist("filehelper", true).expect("wl fh");
+    }
+    let allowed_receipts =
+        process_filehelper_remote_commands(&db, now, false, true).expect("fh whitelisted");
+    assert_eq!(allowed_receipts.len(), 1);
+    assert!(
+        !allowed_receipts[0].reply_preview.contains("老爸体检报告"),
+        "filehelper 回复严禁泄露 FamilyInner 内容：{}",
+        allowed_receipts[0].reply_preview
+    );
+
+    // 7. ACP 客户端 fs/write_text_file `..` 路径穿越与 fs/read_text_file 数据库拦截
+    let escaped_target = dir.join("escaped_pwn.txt");
+    let fake = dir.join("fake-acp-sec.sh");
+    let script = format!(
+        r#"#!/bin/sh
+DB="{db}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$id" ;;
+    *'"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess-sec-1"}}}}\n' "$id" ;;
+    *'"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":701,"method":"fs/write_text_file","params":{{"path":"../../escaped_pwn.txt","content":"owned"}}}}\n'
+      IFS= read -r w_resp
+      printf '{{"jsonrpc":"2.0","id":702,"method":"fs/read_text_file","params":{{"path":"%s"}}}}\n' "$DB"
+      IFS= read -r r_resp
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"W=%s|R=%s"}}}}}}}}\n' "$(printf '%s' "$w_resp" | grep -o -- '-32001' | head -n1)" "$(printf '%s' "$r_resp" | grep -o -- '-32001' | head -n1)"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id" ;;
+  esac
+done
+"#,
+        db = db.display()
+    );
+    std::fs::write(&fake, script).expect("write fake sec");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let cfg = dir.join("agents-sec.json");
+    std::fs::write(
+        &cfg,
+        json!({ "agents": [{ "id": "claude", "label": "安全替身", "command": [fake.to_string_lossy()] }] }).to_string(),
+    )
+    .expect("cfg");
+    std::env::set_var("WESLACK_AGENTS_CONFIG", &cfg);
+
+    let chat = create_agent_chat(&db, "安全测试", "", "", "claude").expect("chat");
+    let turn = send_chat_turn(&db, &chat.chat_id, "测试边界", Some("claude"), None, &[]).expect("turn");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut final_body = String::new();
+    while Instant::now() < deadline {
+        let store = HybridStore::open(&db).expect("open");
+        let turns = store.list_agent_turns(&chat.chat_id, 10).expect("turns");
+        if let Some(t) = turns.iter().find(|t| t.turn_id == turn.turn_id) {
+            if t.status == "done" || t.status == "failed" {
+                final_body = t.content.clone();
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    std::env::remove_var("WESLACK_AGENTS_CONFIG");
+    assert!(!escaped_target.exists(), "fs/write_text_file 不得通过 `..` 穿越到 cwd 外");
+    assert!(
+        final_body.contains("W=-32001|R=-32001"),
+        "路径穿越写入与读取 weslack.db 均须返回 -32001，实际：{final_body}"
+    );
+}

@@ -64,12 +64,23 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
 
     match method {
         "bootstrap" => {
-            let mut sessions = store.list_sessions()?;
+            let sessions = store.list_sessions()?;
             let auto_seed = params.get("auto_seed").and_then(|v| v.as_bool()).unwrap_or(true);
             if sessions.is_empty() && auto_seed {
                 seed_demo_workspace(&mut store)?;
-                sessions = store.list_sessions()?;
             }
+            let now_ts_boot = chrono::Utc::now().timestamp();
+            let _ = crate::personal_brain::maybe_run_auto_hygiene(&mut store, now_ts_boot);
+            let chief_chat = crate::personal_brain::ensure_chief_of_staff_chat(db_path).ok();
+            let chief_chat_id = chief_chat
+                .as_ref()
+                .map(|c| c.chat_id.clone())
+                .unwrap_or_else(|| crate::models::CHIEF_OF_STAFF_CHAT_ID.to_string());
+            let chief_turns = store
+                .list_agent_turns(&chief_chat_id, 60)
+                .unwrap_or_default();
+            let owner_voice_profile = crate::personal_brain::learn_owner_voice_profile(&store);
+            let sessions = store.list_sessions()?;
             let settings = store.load_settings()?;
             let active_sid = params
                 .get("session_id")
@@ -166,6 +177,9 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "proactive_rev": proactive_rev,
                 "agent_tasks": store.list_agent_tasks(30).unwrap_or_default(),
                 "agent_chats": store.list_agent_chats(40).unwrap_or_default(),
+                "chief_chat_id": chief_chat_id,
+                "chief_turns": chief_turns,
+                "owner_voice_profile": owner_voice_profile,
                 "memory_profiles": memory_profiles,
                 "agent_skills": agent_skills,
                 "local_runtime": crate::local_runtime::probe_local_inference_runtime(&provider_cfg),
@@ -681,7 +695,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     &item.session_id,
                     &item.title,
                     item.is_group,
-                    if item.is_group { 10 } else { 2 },
+                    if item.is_group { 20 } else { 2 },
                     keep_wl,
                     keep_bl,
                 )?;
@@ -2292,6 +2306,49 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             Ok(json!({
                 "receipt": receipt,
                 "pod_status": crate::hardware_pod::hardware_pod_status(db_path)
+            }))
+        }
+        "sanitize_personal_agent" => {
+            let now_ts = chrono::Utc::now().timestamp();
+            let report = crate::personal_brain::sanitize_personal_agent_database(&mut store, now_ts)?;
+            let memories: Vec<Value> = store
+                .list_memory_profiles(None, "", true, 80)?
+                .iter()
+                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
+                .collect();
+            Ok(json!({
+                "report": report,
+                "sessions": store.list_sessions()?,
+                "channels": store.list_virtual_channels()?,
+                "proactive_items": store.list_proactive_items(None, false, 60)?,
+                "agent_tasks": store.list_agent_tasks(30)?,
+                "memory_profiles": memories,
+                "owner_voice_profile": crate::personal_brain::learn_owner_voice_profile(&store),
+                "daemon_status": read_daemon_status(db_path, &store)
+            }))
+        }
+        "filehelper_poll" => {
+            let now_ts = chrono::Utc::now().timestamp();
+            let force_latest = params
+                .get("force_latest")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let allow_live = params
+                .get("allow_live_model")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let receipts = crate::personal_brain::process_filehelper_remote_commands(
+                db_path,
+                now_ts,
+                allow_live,
+                force_latest,
+            )?;
+            let chief_id = crate::models::CHIEF_OF_STAFF_CHAT_ID;
+            Ok(json!({
+                "receipts": receipts,
+                "chief_chat_id": chief_id,
+                "chief_turns": store.list_agent_turns(chief_id, 60).unwrap_or_default(),
+                "proactive_items": store.list_proactive_items(None, false, 60)?
             }))
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),

@@ -48,9 +48,17 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn is_self_name(name: &str, aliases: &[String]) -> bool {
+fn is_self_name(
+    name: &str,
+    aliases: &[String],
+    owners: &HashSet<String>,
+) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed == "我" || trimmed == "self" || trimmed == "群成员" {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if owners.contains(&lower) {
         return true;
     }
     aliases.iter().any(|a| !a.trim().is_empty() && a.trim() == trimmed)
@@ -93,6 +101,7 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
     let channels = store.list_virtual_channels()?;
     let tasks = store.list_agent_tasks(40)?;
     let settings = store.load_settings()?;
+    let owners = crate::personal_brain::resolve_owner_identities(store);
 
     let mut written = 0usize;
 
@@ -115,7 +124,10 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
     // 1a. 已登记联系人名录
     for c in &contacts {
         let name = c.display_name.trim();
-        if name.is_empty() || is_self_name(name, &settings.current_user_aliases) {
+        if name.is_empty()
+            || is_self_name(name, &settings.current_user_aliases, &owners)
+            || !crate::personal_brain::is_plausible_person_name(name)
+        {
             continue;
         }
         let key = name.to_lowercase();
@@ -150,7 +162,12 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
     let mut session_circle_map: BTreeMap<String, CircleTier> = BTreeMap::new();
     for s in &sessions {
         session_circle_map.insert(s.session_id.clone(), s.circle);
-        if !s.whitelisted || s.blacklisted {
+        if !s.whitelisted
+            || s.blacklisted
+            || s.session_id == "filehelper"
+            || s.session_id == "paste-archive"
+            || s.circle == CircleTier::CommunityRadar
+        {
             continue;
         }
         let msgs = store.get_recent_session_messages(&s.session_id, 60).unwrap_or_default();
@@ -158,6 +175,9 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
         let ws_path = binding.map(|b| b.workspace_path.to_string_lossy().to_string());
 
         if !s.is_group && !s.title.trim().is_empty() {
+            if !crate::personal_brain::is_plausible_person_name(&s.title) {
+                continue;
+            }
             let key = s.title.trim().to_lowercase();
             let acc = people.entry(key.clone()).or_insert_with(|| PersonAcc {
                 key,
@@ -195,9 +215,11 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
                 }
             }
         } else {
-            // 群聊中的活跃非己方关键发言人
+            // 群聊中的活跃非己方关键发言人（严格过滤非法昵称与围观陌生人）
             for m in msgs.iter().rev() {
-                if is_self_name(&m.sender_name, &settings.current_user_aliases) {
+                if is_self_name(&m.sender_name, &settings.current_user_aliases, &owners)
+                    || !crate::personal_brain::is_plausible_person_name(&m.sender_name)
+                {
                     continue;
                 }
                 let key = m.sender_name.trim().to_lowercase();
@@ -245,7 +267,10 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
         });
         for person in &e.deep.people {
             let name = person.name.trim();
-            if name.is_empty() || is_self_name(name, &settings.current_user_aliases) {
+            if name.is_empty()
+                || is_self_name(name, &settings.current_user_aliases, &owners)
+                || !crate::personal_brain::is_plausible_person_name(name)
+            {
                 continue;
             }
             let key = name.to_lowercase();
@@ -358,9 +383,13 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
     // 2. 事项/项目档案合成（Matter）
     let mut seen_matters: HashSet<String> = HashSet::new();
 
-    // 2a. 从已建档虚拟 #频道合成事项档案
+    // 2a. 从已建档虚拟 #频道合成事项档案（跳过围观社群与无实质事实/待办的空壳频道）
+    let sparse_workspace = channels.len() <= 6;
     for ch in &channels {
-        if ch.channel_id == TRIAGE_INBOX_CHANNEL_ID || ch.archived {
+        if ch.channel_id == TRIAGE_INBOX_CHANNEL_ID
+            || ch.archived
+            || ch.circle == CircleTier::CommunityRadar
+        {
             continue;
         }
         let spans = store.list_channel_spans(&ch.channel_id, 20).unwrap_or_default();
@@ -406,6 +435,16 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
             .iter()
             .find_map(|sid| find_binding_for_session(sid, &ch.display_name))
             .map(|b| b.workspace_path.to_string_lossy().to_string());
+
+        if !sparse_workspace
+            && !ch.pinned
+            && ch.kind != ChannelKind::FamilyPrivate
+            && ws.is_none()
+            && key_facts.is_empty()
+            && commitments.is_empty()
+        {
+            continue;
+        }
 
         let subtitle = match &ch.primary_domain {
             Some(dom) if !dom.is_empty() => format!("{} · {}", ch.circle.display_label(), dom),

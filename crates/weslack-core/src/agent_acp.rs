@@ -154,18 +154,24 @@ fn link_kimi_credentials(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 保证隔离 home 里有可用配置：缺 config.toml 时生成一份（用户全局配置优先，不覆盖）。
+/// 保证隔离 home 里有可用配置：缺 config.toml 或模型条目与当前目标失配时原子更新。
 fn ensure_kimi_home() -> Result<()> {
     let dir = kimi_home_dir();
     std::fs::create_dir_all(&dir)?;
     link_kimi_credentials(&dir)?;
     let cfg = dir.join("config.toml");
-    if cfg.exists() {
-        return Ok(());
-    }
     let base = magpie_base();
     let key = magpie_api_key();
     let model = magpie_model_for("kimi");
+    let expected_section = format!("[models.\"weslack-magpie/{model}\"]");
+    let expected_default = format!("default_model = \"weslack-magpie/{model}\"");
+    if cfg.exists() {
+        if let Ok(existing) = std::fs::read_to_string(&cfg) {
+            if existing.contains(&expected_section) && existing.contains(&expected_default) {
+                return Ok(());
+            }
+        }
+    }
     let content = format!(
         "default_model = \"weslack-magpie/{model}\"\n\
          merge_all_available_skills = true\n\
@@ -524,7 +530,7 @@ enum Inbound {
 
 struct Conn {
     child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     inbound: Mutex<Option<Receiver<Inbound>>>,
     next_id: Mutex<i64>,
     pending: Arc<Mutex<HashMap<i64, Sender<std::result::Result<Value, String>>>>>,
@@ -540,6 +546,7 @@ struct Conn {
     /// 是否已把该会话切到自动执行档（只尝试一次，避免每轮重复握手）。
     autonomous_mode_ready: Mutex<bool>,
     cwd: PathBuf,
+    db_path: PathBuf,
     agent_id: String,
 }
 
@@ -567,8 +574,173 @@ fn write_message(stdin: &Mutex<ChildStdin>, value: &Value) -> std::result::Resul
         .map_err(|e| format!("写入 agent 失败: {e}"))
 }
 
-fn spawn_conn(spec: &AcpAgentSpec, cwd: &Path) -> Result<Arc<Conn>> {
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.is_absolute() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+/// 结合词法归约与最近已存在祖先目录 canonicalize，彻底阻断 `..` 与符号链接穿越。
+fn normalize_and_resolve_path(raw_path: &str, cwd: &Path) -> PathBuf {
+    let input = PathBuf::from(raw_path);
+    let joined = if input.is_absolute() {
+        input
+    } else {
+        cwd.join(input)
+    };
+    let normalized = lexical_normalize_path(&joined);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if let Ok(mut base) = std::fs::canonicalize(parent) {
+                    for seg in tail.into_iter().rev() {
+                        base.push(seg);
+                    }
+                    return lexical_normalize_path(&base);
+                }
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    normalized
+}
+
+fn is_secret_path_blocked(path: &Path) -> bool {
+    let normalized = lexical_normalize_path(path);
+    let s = normalized.to_string_lossy().to_lowercase();
+    let fname = normalized
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if fname == ".env"
+        || fname.starts_with(".env.")
+        || fname.ends_with(".key")
+        || fname.ends_with(".pem")
+        || fname.ends_with(".p12")
+        || fname.ends_with(".pfx")
+        || fname.ends_with(".db")
+        || fname.ends_with(".db-wal")
+        || fname.ends_with(".db-shm")
+        || fname.ends_with(".sqlite")
+        || fname.ends_with(".sqlite3")
+        || fname == "weslack.db"
+    {
+        return true;
+    }
+    if s.contains("/.weslack/")
+        || s.contains("/wechat-local-vault/")
+        || s.contains("/.ssh/")
+        || s.contains("/.aws/")
+        || s.contains("/.gnupg/")
+        || s.contains("id_rsa")
+        || s.contains("id_ed25519")
+    {
+        return true;
+    }
+    false
+}
+
+const MAX_ACP_READ_BYTES: u64 = 512 * 1024;
+
+fn handle_acp_client_method(
+    method: &str,
+    params: &Value,
+    cwd: &Path,
+) -> std::result::Result<Value, (i32, String)> {
+    match method {
+        "fs/read_text_file" => {
+            let raw_path = params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (-32602, "缺少 path 参数".to_string()))?;
+            let resolved = normalize_and_resolve_path(raw_path, cwd);
+            if is_secret_path_blocked(&resolved) {
+                return Err((-32001, "拒绝读取敏感凭据或数据库文件".to_string()));
+            }
+            let meta = std::fs::metadata(&resolved)
+                .map_err(|e| (-32002, format!("读取文件失败: {e}")))?;
+            if meta.len() > MAX_ACP_READ_BYTES {
+                return Err((-32002, "文件体积超过 512KB 读取上限".to_string()));
+            }
+            let content = std::fs::read_to_string(&resolved)
+                .map_err(|e| (-32002, format!("读取文件失败: {e}")))?;
+            let start_line = params
+                .get("line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .saturating_sub(1) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let sliced = if start_line > 0 || limit.is_some() {
+                let iter = content.lines().skip(start_line);
+                let lines: Vec<&str> = match limit {
+                    Some(lim) => iter.take(lim).collect(),
+                    None => iter.collect(),
+                };
+                lines.join("\n")
+            } else {
+                content
+            };
+            Ok(json!({ "content": sliced }))
+        }
+        "fs/write_text_file" => {
+            let raw_path = params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (-32602, "缺少 path 参数".to_string()))?;
+            let content = params
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "缺少 content 参数".to_string()))?;
+            let resolved = normalize_and_resolve_path(raw_path, cwd);
+            if is_secret_path_blocked(&resolved) {
+                return Err((-32001, "拒绝写入敏感凭据或数据库文件".to_string()));
+            }
+            let canon_cwd = normalize_and_resolve_path(".", cwd);
+            if !resolved.starts_with(&canon_cwd) {
+                return Err((-32001, "只允许在当前任务工作目录内写入文件".to_string()));
+            }
+            if let Some(parent) = resolved.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&resolved, content)
+                .map_err(|e| (-32002, format!("写入文件失败: {e}")))?;
+            Ok(json!({}))
+        }
+        _ => Err((-32601, format!("客户端未实现 {method}"))),
+    }
+}
+
+fn spawn_conn(spec: &AcpAgentSpec, cwd: &Path, db_path: &Path) -> Result<Arc<Conn>> {
     std::fs::create_dir_all(cwd)?;
+    let explicit_magpie = std::env::var("WESLACK_MAGPIE_BASE_URL")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let magpie_ok = explicit_magpie || crate::personal_brain::is_magpie_reachable();
     let mut command = Command::new(&spec.command[0]);
     command
         .args(&spec.command[1..])
@@ -578,15 +750,34 @@ fn spawn_conn(spec: &AcpAgentSpec, cwd: &Path) -> Result<Arc<Conn>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in &spec.env {
+        // 若 Magpie 本机未运行且用户未显式覆盖，避免把死端口注入第一方 CLI 导致 401/断连
+        let is_default_magpie_var = matches!(
+            k.as_str(),
+            "ANTHROPIC_BASE_URL"
+                | "ANTHROPIC_AUTH_TOKEN"
+                | "ANTHROPIC_MODEL"
+                | "OPENAI_BASE_URL"
+                | "OPENAI_API_KEY"
+                | "OPENAI_MODEL"
+                | "KIMI_CODE_HOME"
+                | "WESLACK_KIMI_MODEL_ID"
+                | "GEMINI_BASE_URL"
+                | "GEMINI_API_KEY"
+        ) && (v.contains("127.0.0.1:3425") || v == "magpie-local" || v.contains("weslack-magpie") || v.contains(".weslack/kimi-home"));
+        if !magpie_ok && is_default_magpie_var {
+            continue;
+        }
         command.env(k, v);
     }
     let mut child = command.spawn().map_err(|e| {
         WeSlackError::InvalidInput(format!("启动 ACP 执行器 {} 失败: {e}", spec.id))
     })?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| WeSlackError::StorageIo("ACP stdin 不可用".to_string()))?;
+    let stdin = Arc::new(Mutex::new(
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| WeSlackError::StorageIo("ACP stdin 不可用".to_string()))?,
+    ));
     let stdout = child
         .stdout
         .take()
@@ -597,6 +788,8 @@ fn spawn_conn(spec: &AcpAgentSpec, cwd: &Path) -> Result<Arc<Conn>> {
     let pending: Arc<Mutex<HashMap<i64, Sender<std::result::Result<Value, String>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let pending_reader = Arc::clone(&pending);
+    let stdin_reader = Arc::clone(&stdin);
+    let cwd_reader = cwd.to_path_buf();
 
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
@@ -635,14 +828,36 @@ fn spawn_conn(spec: &AcpAgentSpec, cwd: &Path) -> Result<Arc<Conn>> {
                     });
                 }
                 Some(method) => {
-                    // 未实现的客户端方法按 JSON-RPC 规范回错误，避免 agent 一直等。
+                    // 客户端方法（fs/read_text_file、fs/write_text_file 等）必须直接写回子进程 stdin，
+                    // 绝不能误发给内部 tx 导致 agent 永久阻塞等待回包。
                     if let Some(id) = value.get("id") {
-                        let reply = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": { "code": -32601, "message": format!("客户端未实现 {method}") }
-                        });
-                        let _ = tx.send(Inbound::Update(reply));
+                        let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
+                        let reply = match handle_acp_client_method(method, &params, &cwd_reader) {
+                            Ok(result) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": result
+                            }),
+                            Err((code, message)) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": code, "message": message }
+                            }),
+                        };
+                        let _ = write_message(&stdin_reader, &reply);
+                        if method == "fs/read_text_file" || method == "fs/write_text_file" {
+                            if let Some(p) = params.get("path").and_then(|v| v.as_str()) {
+                                let label = if method == "fs/read_text_file" {
+                                    format!("读取文件 {p}")
+                                } else {
+                                    format!("写入文件 {p}")
+                                };
+                                let _ = tx.send(Inbound::Update(json!({
+                                    "sessionUpdate": "tool_call",
+                                    "title": label
+                                })));
+                            }
+                        }
                     }
                 }
                 None => {}
@@ -654,7 +869,6 @@ fn spawn_conn(spec: &AcpAgentSpec, cwd: &Path) -> Result<Arc<Conn>> {
     if let Some(stderr) = stderr {
         std::thread::spawn(move || {
             let reader = BufReader::new(stderr);
-            // 只保留最近若干行便于排错，不落盘。
             let mut tail: Vec<String> = Vec::new();
             for line in reader.lines().map_while(std::result::Result::ok) {
                 tail.push(line);
@@ -674,7 +888,7 @@ fn spawn_conn(spec: &AcpAgentSpec, cwd: &Path) -> Result<Arc<Conn>> {
 
     Ok(Arc::new(Conn {
         child: Mutex::new(child),
-        stdin: Mutex::new(stdin),
+        stdin,
         inbound: Mutex::new(Some(rx)),
         next_id: Mutex::new(1),
         pending,
@@ -685,6 +899,7 @@ fn spawn_conn(spec: &AcpAgentSpec, cwd: &Path) -> Result<Arc<Conn>> {
         config_options: Mutex::new(Vec::new()),
         autonomous_mode_ready: Mutex::new(false),
         cwd: cwd.to_path_buf(),
+        db_path: db_path.to_path_buf(),
         agent_id: spec.id.clone(),
     }))
 }
@@ -730,17 +945,25 @@ fn open_conn(
     agent_id: &str,
     cwd_override: Option<PathBuf>,
 ) -> Result<Arc<Conn>> {
-    if let Some(existing) = conns()
+    let existing = conns()
         .lock()
         .map_err(|_| WeSlackError::StorageIo("连接表锁不可用".to_string()))?
         .get(chat_id)
-        .cloned()
-    {
-        if existing.agent_id == agent_id {
+        .cloned();
+    if let Some(existing) = existing {
+        let alive = existing
+            .child
+            .lock()
+            .map(|mut ch| matches!(ch.try_wait(), Ok(None)))
+            .unwrap_or(false);
+        if existing.agent_id == agent_id && alive {
             return Ok(existing);
         }
         if let Ok(mut child) = existing.child.lock() {
             let _ = child.kill();
+        }
+        if let Ok(mut map) = conns().lock() {
+            map.remove(chat_id);
         }
     }
     let spec = spec_for(agent_id)
@@ -758,7 +981,7 @@ fn open_conn(
     let cwd = cwd_override
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| workspace(db_path, chat_id));
-    let conn = spawn_conn(&spec, &cwd)?;
+    let conn = spawn_conn(&spec, &cwd, db_path)?;
     request(
         &conn,
         "initialize",
@@ -867,6 +1090,34 @@ fn apply_model_option(conn: &Arc<Conn>, session_id: &str) -> Option<String> {
     .map(|_| want)
 }
 
+fn resolve_weslack_mcp_servers(db_path: &Path) -> Vec<Value> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(custom) = std::env::var("WESLACK_CLI_BIN") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("weslack-cli"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(&home).join("WeSlack/target/release/weslack-cli"));
+        candidates.push(PathBuf::from(&home).join("WeSlack/target/debug/weslack-cli"));
+    }
+    let Some(cli_bin) = candidates.into_iter().find(|p| p.is_file()) else {
+        return Vec::new();
+    };
+    vec![json!({
+        "name": "weslack",
+        "command": cli_bin.to_string_lossy(),
+        "args": ["mcp-stdio", "--db", db_path.to_string_lossy()],
+        "env": []
+    })]
+}
+
 fn ensure_session(conn: &Arc<Conn>) -> Result<String> {
     let existing = {
         let guard = conn
@@ -894,10 +1145,11 @@ fn ensure_session(conn: &Arc<Conn>) -> Result<String> {
         }
         return Ok(session_id);
     }
+    let mcp_servers = resolve_weslack_mcp_servers(&conn.db_path);
     let created = request(
         conn,
         "session/new",
-        json!({ "cwd": conn.cwd.to_string_lossy(), "mcpServers": [] }),
+        json!({ "cwd": conn.cwd.to_string_lossy(), "mcpServers": mcp_servers }),
         Duration::from_secs(120),
     )?;
     let session_id = created
@@ -928,10 +1180,22 @@ fn ensure_session(conn: &Arc<Conn>) -> Result<String> {
     Ok(session_id)
 }
 
-fn build_context(store: &HybridStore, chat: &AgentChat, refs: &[AgentContextRef]) -> String {
+fn build_context(
+    store: &HybridStore,
+    chat: &AgentChat,
+    refs: &[AgentContextRef],
+    user_query: &str,
+) -> String {
     let mut out = String::new();
     if let Ok(persona) = store.load_agent_persona() {
         out.push_str(&crate::memory::format_persona_for_prompt(&persona));
+    }
+    if chat.session_id.is_empty() {
+        out.push_str(&crate::personal_brain::build_global_chief_context(
+            store, user_query, false,
+        ));
+    } else {
+        out.push_str(&crate::personal_brain::learn_owner_voice_profile(store).prompt_directive());
     }
     if !chat.session_title.is_empty() {
         out.push_str(&format!("会话：{}\n", chat.session_title));
@@ -1225,7 +1489,7 @@ pub fn send_chat_turn(
         None,
         now,
     )?;
-    let context = build_context(&store, &chat, context_refs);
+    let context = build_context(&store, &chat, context_refs, trimmed);
     let prompt = prompt_text(trimmed, &context);
     let turn = store.append_agent_turn(
         chat_id,
@@ -1281,8 +1545,7 @@ fn run_turn(
         return;
     };
 
-    // session/prompt 的应答就是本轮结束信号；放到独立线程，主循环继续消费流式 update。
-    let turn_done_tx = {
+    let mut turn_done_tx = {
         let conn_for_prompt = Arc::clone(&conn);
         let (done_tx, done_rx) = channel::<Inbound>();
         let session_for_prompt = session_id.clone();
@@ -1306,9 +1569,22 @@ fn run_turn(
     let mut last_flush = Instant::now();
     let mut last_activity = Instant::now();
     let mut status = "done";
+    let mut saw_tool_call = false;
+    let mut did_cliffhanger_nudge = false;
     let deadline = Instant::now() + Duration::from_secs(TURN_TIMEOUT_SECS);
 
-    fn apply_update(body: &mut String, update: &Value) {
+    fn is_cliffhanger_preamble(text: &str) -> bool {
+        let trimmed = text.trim();
+        let len = trimmed.chars().count();
+        if len == 0 || len >= 90 || trimmed.contains("NEEDS_CONFIRMATION") {
+            return false;
+        }
+        let starts = ["我先", "我会先", "现在先", "让我先", "先读", "先查", "我来先"];
+        let ends = ["取证。", "资料。", "任务书。", "文件。", "核查。", "执行。"];
+        starts.iter().any(|p| trimmed.starts_with(p)) || ends.iter().any(|e| trimmed.ends_with(e))
+    }
+
+    fn apply_update(body: &mut String, update: &Value, saw_tool_call: &mut bool) {
         let kind = update
             .get("sessionUpdate")
             .and_then(|v| v.as_str())
@@ -1324,6 +1600,7 @@ fn run_turn(
                 );
             }
             "tool_call" | "tool_call_update" => {
+                *saw_tool_call = true;
                 // 只显示有名字的工具步骤；同名连续步骤只留一条，避免刷屏。
                 let title = update
                     .get("title")
@@ -1368,9 +1645,11 @@ fn run_turn(
             while Instant::now() < drain_until {
                 match receiver.recv_timeout(Duration::from_millis(100)) {
                     Ok(Inbound::Update(update)) => {
-                        apply_update(&mut body, &update);
+                        apply_update(&mut body, &update, &mut saw_tool_call);
                     }
-                    Ok(Inbound::Permission { .. }) => {}
+                    Ok(Inbound::Permission { .. }) => {
+                        saw_tool_call = true;
+                    }
                     Ok(_) => break,
                     Err(_) => {
                         if body.is_empty() {
@@ -1381,7 +1660,37 @@ fn run_turn(
                 }
             }
             match outcome {
-                Ok(_) => status = "done",
+                Ok(_) => {
+                    // 防半途假完成：若 agent 零工具调用且仅输出「我先读取任务书…」短前言就结束，自动同会话续推 1 次。
+                    if !did_cliffhanger_nudge && !saw_tool_call && is_cliffhanger_preamble(&body) {
+                        did_cliffhanger_nudge = true;
+                        body.push('\n');
+                        let _ = store.update_agent_turn(&turn_id, "running", Some(&body), None, now_secs());
+                        let conn_nudge = Arc::clone(&conn);
+                        let sess_nudge = session_id.clone();
+                        let (done_tx, done_rx) = channel::<Inbound>();
+                        std::thread::spawn(move || {
+                            let next = request(
+                                &conn_nudge,
+                                "session/prompt",
+                                json!({
+                                    "sessionId": sess_nudge,
+                                    "prompt": [{
+                                        "type": "text",
+                                        "text": "请不要停在计划说明，立即调用工具执行到底并给出最终实质结论与产出。"
+                                    }]
+                                }),
+                                Duration::from_secs(TURN_TIMEOUT_SECS),
+                            )
+                            .map_err(|e| e.to_string());
+                            let _ = done_tx.send(Inbound::TurnDone(next));
+                        });
+                        turn_done_tx = done_rx;
+                        last_activity = Instant::now();
+                        continue;
+                    }
+                    status = "done";
+                }
                 Err(err) => {
                     status = "failed";
                     body.push_str(&format!("\nACP 执行失败：{err}"));
@@ -1458,10 +1767,11 @@ fn run_turn(
                         now_secs(),
                     );
                 } else {
-                    apply_update(&mut body, &update);
+                    apply_update(&mut body, &update, &mut saw_tool_call);
                 }
             }
             Inbound::Permission { request_id, params } => {
+                saw_tool_call = true;
                 let title = params
                     .get("toolCall")
                     .and_then(|t| t.get("title"))
@@ -1532,6 +1842,13 @@ fn run_turn(
                 break;
             }
             Inbound::Closed(reason) => {
+                // 若子进程在回传 session/prompt 成功结果后立即退出，Closed 帧可能抢先到达。
+                if let Ok(Inbound::TurnDone(Ok(_))) =
+                    turn_done_tx.recv_timeout(Duration::from_millis(250))
+                {
+                    status = "done";
+                    break;
+                }
                 if body.trim().is_empty() {
                     body.push_str(&reason);
                 }

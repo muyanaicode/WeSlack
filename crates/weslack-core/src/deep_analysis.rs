@@ -555,13 +555,17 @@ pub fn analyze_text_deterministic(
         if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("1.") || line.starts_with("2.") {
             bullet_lines += 1;
         }
-        if let Some((left, right)) = line.split_once('：').or_else(|| line.split_once(':')) {
-            let speaker = left.trim();
-            if !speaker.is_empty() && speaker.chars().count() <= 16 && !right.trim().is_empty() {
-                speaker_lines += 1;
-                let (name, role) = split_name_role(speaker);
-                if people_seen.insert(name.clone()) {
-                    people_map.push(PersonRolePair { name, role });
+        if !line.starts_with("- ") && !line.starts_with("* ") && !line.starts_with("• ") {
+            if let Some((left, right)) = line.split_once('：').or_else(|| line.split_once(':')) {
+                let speaker = left.trim();
+                if !speaker.is_empty() && speaker.chars().count() <= 16 && !right.trim().is_empty() {
+                    let (name, role) = split_name_role(speaker);
+                    if crate::personal_brain::is_plausible_person_name(&name) {
+                        speaker_lines += 1;
+                        if people_seen.insert(name.clone()) {
+                            people_map.push(PersonRolePair { name, role });
+                        }
+                    }
                 }
             }
         }

@@ -480,7 +480,13 @@ pub fn rebuild_virtual_channels(store: &mut HybridStore) -> Result<Vec<VirtualCh
         Vec::new();
 
     for sess in sessions.into_iter().filter(|s| s.whitelisted && !s.blacklisted) {
-        if sess.session_id == "paste-archive" {
+        if sess.session_id == "paste-archive" || sess.session_id == "filehelper" {
+            continue;
+        }
+        if sess.circle == CircleTier::CommunityRadar
+            && sess.routing_mode == SessionRoutingMode::Auto
+            && sess.bound_channel_id.is_none()
+        {
             continue;
         }
         let msgs = store.get_session_messages(&sess.session_id, 400)?;

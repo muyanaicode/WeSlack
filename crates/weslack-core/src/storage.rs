@@ -2007,7 +2007,7 @@ impl HybridStore {
                        COALESCE(remind_at_ts, created_at_ts) DESC
               LIMIT ?",
         );
-        bind_vals.push(rusqlite::types::Value::Integer(limit.clamp(1, 200) as i64));
+        bind_vals.push(rusqlite::types::Value::Integer(limit.clamp(1, 5000) as i64));
 
         let mut stmt = self.conn.prepare(&sql)?;
         let raw_rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), map_proactive_row)?;
@@ -2047,10 +2047,26 @@ impl HybridStore {
             return Err(WeSlackError::InvalidInput(format!("未找到主动简报条目 {}", item_id)));
         }
         let _ = self.bump_proactive_rev();
-        self.list_proactive_items(None, true, 200)?
-            .into_iter()
-            .find(|i| i.item_id == item_id)
-            .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到主动简报条目 {}", item_id)))
+        let (mut item, asset_ids) = self
+            .conn
+            .query_row(
+                "SELECT item_id, dedup_key, kind, circle, priority, status,
+                        session_id, session_title, title, summary, evidence_excerpt,
+                        suggested_reply, matched_asset_ids_json, subscription_id,
+                        due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts
+                 FROM proactive_items WHERE item_id = ?1 LIMIT 1",
+                params![item_id],
+                map_proactive_row,
+            )
+            .map_err(|_| WeSlackError::InvalidInput(format!("未找到主动简报条目 {}", item_id)))?;
+        let mut materials = Vec::new();
+        for aid in asset_ids {
+            if let Ok(Some(asset)) = self.get_material(&aid) {
+                materials.push(asset);
+            }
+        }
+        item.matched_materials = materials;
+        Ok(item)
     }
 
     /// 当我方在会话发出后续消息时，自动将此前待回复/待履约条目静默消警为 `auto_resolved`。
@@ -4023,7 +4039,7 @@ impl HybridStore {
         include_family: bool,
         limit: usize,
     ) -> Result<Vec<MemoryProfile>> {
-        let lim = limit.clamp(1, 200) as i64;
+        let lim = limit.clamp(1, 5000) as i64;
         let mut stmt = self.conn.prepare(
             "SELECT memory_id, kind, title, subtitle, circle, summary,
                     key_facts_json, commitments_json, preferences_json,
@@ -4077,6 +4093,315 @@ impl HybridStore {
             params![memory_id],
         )?;
         Ok(changed > 0)
+    }
+
+    /// 检测库中是否存在真实 `wechat_vault` 同步来的消息（区分真实主理人库与合成单元测试夹具库）。
+    pub fn has_real_vault_messages(&self) -> Result<bool> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE source_channel = 'wechat_vault' AND message_id LIKE 'vault-%'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(cnt > 0)
+    }
+
+    /// 提取主理人最近发出的纯文本样本（用于习得本人真实微信说话口吻）。
+    pub fn list_recent_owner_messages(
+        &self,
+        owner_identities: &std::collections::HashSet<String>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if owner_identities.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT m.sender_id, m.sender_name, m.display_text
+             FROM messages m
+             JOIN sessions s ON s.session_id = m.session_id
+             WHERE s.whitelisted = 1
+               AND s.blacklisted = 0
+               AND s.circle != 'family_inner'
+               AND m.msg_type = 'text'
+               AND m.degradation = 'none'
+               AND m.session_id != 'filehelper'
+               AND m.session_id != 'paste-archive'
+             ORDER BY m.timestamp DESC
+             LIMIT 400",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            let (sid, sname, text) = row;
+            let sid_l = sid.trim().to_lowercase();
+            let sname_l = sname.trim().to_lowercase();
+            if !owner_identities.contains(&sid_l) && !owner_identities.contains(&sname_l) {
+                continue;
+            }
+            let cleaned = text.trim();
+            let len = cleaned.chars().count();
+            if !(4..=96).contains(&len) {
+                continue;
+            }
+            if cleaned.starts_with('[')
+                || cleaned.contains("http://")
+                || cleaned.contains("https://")
+                || cleaned.contains("引用 @")
+                || cleaned.contains("```")
+            {
+                continue;
+            }
+            out.push(cleaned.to_string());
+            if out.len() >= limit.clamp(1, 50) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// 统计单个会话在指定时间窗内的「主理人发言数」与「去重发言人数」。
+    pub fn session_activity_stats(
+        &self,
+        session_id: &str,
+        owner_identities: &std::collections::HashSet<String>,
+        since_ts: i64,
+    ) -> Result<(usize, usize)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sender_id, sender_name FROM messages
+             WHERE session_id = ?1 AND timestamp >= ?2
+             ORDER BY timestamp DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map(params![session_id, since_ts], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut owner_msgs = 0usize;
+        let mut senders = std::collections::HashSet::new();
+        for (sid, sname) in rows.flatten() {
+            let sid_l = sid.trim().to_lowercase();
+            let sname_l = sname.trim().to_lowercase();
+            if owner_identities.contains(&sid_l) || owner_identities.contains(&sname_l) {
+                owner_msgs += 1;
+            }
+            let key = if !sname_l.is_empty() && sname_l != "群成员" {
+                sname_l
+            } else {
+                sid_l
+            };
+            if !key.is_empty() {
+                senders.insert(key);
+            }
+        }
+        Ok((owner_msgs, senders.len()))
+    }
+
+    /// 拉取近窗内优先会话（1:1 私聊、filehelper、家人、活跃交付群）尚未转写的语音消息。
+    pub fn list_recent_priority_untranscribed_voices(
+        &self,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<NormalizedMessage>> {
+        let lim = limit.clamp(1, 20) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT m.message_id, m.session_id, m.session_title, m.sender_id, m.sender_name,
+                    m.timestamp, m.msg_type, m.display_text, m.segmented_terms, m.degradation, m.source_channel
+             FROM messages m
+             JOIN sessions s ON s.session_id = m.session_id
+             WHERE s.whitelisted = 1 AND s.blacklisted = 0
+               AND (s.is_group = 0 OR s.session_id = 'filehelper' OR s.circle IN ('family_inner', 'customer_delivery', 'prospect_followup'))
+               AND m.timestamp >= ?1
+               AND (m.msg_type IN ('voice', 'audio') OR m.display_text LIKE '[语音%')
+               AND (m.degradation = 'voice_untranscribed' OR m.display_text LIKE '%暂未转写%')
+               AND NOT EXISTS (SELECT 1 FROM voice_transcripts vt WHERE vt.message_id = m.message_id)
+             ORDER BY m.timestamp DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_ts, lim], map_message_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 拉取近窗内优先会话尚未执行端侧 OCR 的图片消息。
+    pub fn list_recent_unocrd_image_messages(
+        &self,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<NormalizedMessage>> {
+        let lim = limit.clamp(1, 20) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT m.message_id, m.session_id, m.session_title, m.sender_id, m.sender_name,
+                    m.timestamp, m.msg_type, m.display_text, m.segmented_terms, m.degradation, m.source_channel
+             FROM messages m
+             JOIN sessions s ON s.session_id = m.session_id
+             WHERE s.whitelisted = 1 AND s.blacklisted = 0
+               AND (s.is_group = 0 OR s.session_id = 'filehelper' OR s.circle IN ('family_inner', 'customer_delivery'))
+               AND m.timestamp >= ?1
+               AND m.msg_type = 'image'
+               AND NOT EXISTS (SELECT 1 FROM image_ocr_records ocr WHERE ocr.message_id = m.message_id)
+             ORDER BY m.timestamp DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_ts, lim], map_message_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 语音转写或图片 OCR 落地后，顺手刷新引用该消息的未决任务与主动卡片文案。
+    pub fn update_open_items_for_transcribed_message(
+        &self,
+        message_id: &str,
+        new_display_text: &str,
+    ) -> Result<()> {
+        let clean = new_display_text.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let like_pat = format!("%{}%", message_id);
+        let short_clean: String = clean.chars().take(120).collect();
+        let _ = self.conn.execute(
+            "UPDATE agent_tasks
+             SET title = CASE
+                     WHEN title LIKE '%暂未转写%' OR title LIKE '%未解密%' THEN ?2
+                     ELSE title
+                 END,
+                 trigger_text = CASE
+                     WHEN trigger_text LIKE '%暂未转写%' OR trigger_text LIKE '%未解密%' THEN ?3
+                     ELSE trigger_text
+                 END
+             WHERE status IN ('proposed', 'needs_confirmation')
+               AND source_message_ids_json LIKE ?1",
+            params![like_pat, short_clean, clean],
+        );
+        let session_id: String = self
+            .conn
+            .query_row(
+                "SELECT session_id FROM messages WHERE message_id = ?1 LIMIT 1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let _ = self.conn.execute(
+            "UPDATE proactive_items
+             SET title = CASE
+                     WHEN title LIKE '%暂未转写%' OR title LIKE '%未解密%' THEN ?2
+                     ELSE title
+                 END,
+                 summary = CASE
+                     WHEN summary LIKE '%暂未转写%' OR summary LIKE '%未解密%' THEN ?3
+                     ELSE summary
+                 END,
+                 evidence_excerpt = CASE
+                     WHEN evidence_excerpt LIKE '%暂未转写%' OR evidence_excerpt LIKE '%未解密%' THEN ?3
+                     ELSE evidence_excerpt
+                 END
+             WHERE status IN ('pending', 'notified', 'snoozed')
+               AND (
+                   item_id LIKE ?1
+                   OR dedup_key LIKE ?1
+                   OR (
+                       ?4 != ''
+                       AND session_id = ?4
+                       AND (
+                           title LIKE '%暂未转写%'
+                           OR summary LIKE '%暂未转写%'
+                           OR evidence_excerpt LIKE '%暂未转写%'
+                           OR title LIKE '%未解密%'
+                           OR summary LIKE '%未解密%'
+                           OR evidence_excerpt LIKE '%未解密%'
+                       )
+                   )
+               )",
+            params![like_pat, short_clean, clean, session_id],
+        );
+        let _ = self.bump_proactive_rev();
+        Ok(())
+    }
+
+    /// 清理非置顶、非内建、无人工锁定话轮的冗余噪声虚拟频道。
+    pub fn delete_non_pinned_virtual_channel(&self, channel_id: &str) -> Result<bool> {
+        if channel_id == TRIAGE_INBOX_CHANNEL_ID || channel_id == crate::models::FAMILY_PRIVATE_CHANNEL_ID {
+            return Ok(false);
+        }
+        let locked_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM message_spans WHERE channel_id = ?1 AND manually_locked = 1",
+            params![channel_id],
+            |r| r.get(0),
+        )?;
+        if locked_cnt > 0 {
+            return Ok(false);
+        }
+        let _ = self.conn.execute(
+            "DELETE FROM span_messages WHERE span_id IN (SELECT span_id FROM message_spans WHERE channel_id = ?1)",
+            params![channel_id],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM message_spans WHERE channel_id = ?1",
+            params![channel_id],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM channel_anchors WHERE channel_id = ?1",
+            params![channel_id],
+        );
+        let changed = self.conn.execute(
+            "DELETE FROM virtual_channels WHERE channel_id = ?1 AND pinned = 0",
+            params![channel_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// 批量更新待办任务计划与预查结果（用于泛个人事务自动预办至待拍板态）。
+    pub fn update_agent_task_prepared(
+        &self,
+        task_id: &str,
+        title: &str,
+        plan: &str,
+        result: &str,
+        status: &str,
+        updated_ts: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_tasks
+             SET title = ?2, plan = ?3, result = ?4, status = ?5, updated_ts = ?6
+             WHERE task_id = ?1",
+            params![task_id, title, plan, result, status, updated_ts],
+        )?;
+        let _ = self.bump_proactive_rev();
+        Ok(())
+    }
+
+    /// 拉取指定会话最近一次主理人发言时间戳。
+    pub fn latest_owner_reply_ts(
+        &self,
+        session_id: &str,
+        owner_identities: &std::collections::HashSet<String>,
+    ) -> Result<Option<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sender_id, sender_name, timestamp FROM messages
+             WHERE session_id = ?1 ORDER BY timestamp DESC LIMIT 40",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for (sid, sname, ts) in rows.flatten() {
+            let sid_l = sid.trim().to_lowercase();
+            let sname_l = sname.trim().to_lowercase();
+            if owner_identities.contains(&sid_l) || owner_identities.contains(&sname_l) {
+                return Ok(Some(ts));
+            }
+        }
+        Ok(None)
     }
 }
 

@@ -148,24 +148,59 @@ pub fn handle_mcp_jsonrpc(store: &HybridStore, request: &Value) -> Value {
 }
 
 fn dispatch_mcp_tool(store: &HybridStore, tool_name: &str, args: &Value) -> Result<Value> {
+    // 外部只读 MCP 通道全域强制执行家人与至亲（FamilyInner）硬隐私锁
+    let family_sids: std::collections::HashSet<String> = store
+        .list_sessions()?
+        .into_iter()
+        .filter(|s| s.circle == crate::models::CircleTier::FamilyInner)
+        .map(|s| s.session_id)
+        .collect();
     match tool_name {
-        "get_recent_sessions" => Ok(serde_json::to_value(store.list_sessions()?).unwrap_or_default()),
+        "get_recent_sessions" => {
+            let safe_sessions: Vec<_> = store
+                .list_sessions()?
+                .into_iter()
+                .filter(|s| s.circle != crate::models::CircleTier::FamilyInner)
+                .collect();
+            Ok(serde_json::to_value(safe_sessions).unwrap_or_default())
+        }
         "get_chat_history" => {
             let sid = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+            if family_sids.contains(sid) {
+                return Err(crate::error::WeSlackError::InvalidInput(
+                    "家人与至亲会话启用本机硬隐私锁，禁止外部 MCP 读取".to_string(),
+                ));
+            }
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
             Ok(serde_json::to_value(store.get_session_messages(sid, limit)?).unwrap_or_default())
         }
         "search_messages" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let sid = args.get("session_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            if sid.map(|id| family_sids.contains(id)).unwrap_or(false) {
+                return Err(crate::error::WeSlackError::InvalidInput(
+                    "家人与至亲会话启用本机硬隐私锁，禁止外部 MCP 检索".to_string(),
+                ));
+            }
             let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-            Ok(serde_json::to_value(store.hybrid_search(query, sid, top_k)?).unwrap_or_default())
+            let mut result = store.hybrid_search(query, sid, top_k.saturating_mul(2).max(10))?;
+            result
+                .hits
+                .retain(|h| !family_sids.contains(&h.message.session_id));
+            result.hits.truncate(top_k);
+            Ok(serde_json::to_value(result).unwrap_or_default())
         }
         "get_contacts" => Ok(serde_json::to_value(store.list_contacts()?).unwrap_or_default()),
         "get_new_messages" => {
             let since_ts = args.get("since_ts").and_then(|v| v.as_i64()).unwrap_or(0);
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-            Ok(serde_json::to_value(store.get_new_messages(since_ts, limit)?).unwrap_or_default())
+            let safe_msgs: Vec<_> = store
+                .get_new_messages(since_ts, limit.saturating_mul(2).max(50))?
+                .into_iter()
+                .filter(|m| !family_sids.contains(&m.session_id))
+                .take(limit)
+                .collect();
+            Ok(serde_json::to_value(safe_msgs).unwrap_or_default())
         }
         "get_memory_profiles" => {
             let kind = args

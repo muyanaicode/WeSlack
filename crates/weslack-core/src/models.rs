@@ -123,8 +123,10 @@ impl CircleTier {
             return Self::ProspectFollowup;
         }
         let community_hints = [
-            "社群", "交流群", "联盟", "协会", "俱乐部", "出海群", "创业群", "资源群", "大会",
-            "行业群", "同城", "羽毛球", "约球", "community",
+            "社群", "交流群", "交流", "开源", "社区", "答疑", "课程", "学习", "联盟", "协会",
+            "俱乐部", "出海群", "创业群", "资源群", "大会", "行业群", "同城", "羽毛球", "约球",
+            "community", "水果", "团购", "福利", "出口", "汽车", "训练营", "讲座", "生活笔记",
+            "粉丝", "读者",
         ];
         if is_group && (participant_count >= 15 || community_hints.iter().any(|k| lower.contains(k)))
         {
@@ -1301,4 +1303,46 @@ pub struct AgentDeliverables {
     pub artifact_paths: Vec<String>,
     #[serde(default)]
     pub confirmation_note: Option<String>,
+}
+
+/// 唯一持久主分身对话固定 ID。
+pub const CHIEF_OF_STAFF_CHAT_ID: &str = "chat-chief-of-staff";
+
+/// 从主理人真实微信历史中习得的本人回复语感画像（仅本机使用，不含隐私凭据）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwnerVoiceProfile {
+    pub detected_owner_name: String,
+    #[serde(default)]
+    pub owner_aliases: Vec<String>,
+    pub uses_space_clauses: bool,
+    pub avg_chars: usize,
+    pub sample_count: usize,
+    #[serde(default)]
+    pub sample_utterances: Vec<String>,
+    pub style_summary: String,
+}
+
+/// 实库自我身份对齐与真降噪洗库结果汇总。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersonalHygieneReport {
+    pub reclassified_sessions: usize,
+    pub resolved_proactive_items: usize,
+    pub dismissed_noise_tasks: usize,
+    pub purged_garbage_memories: usize,
+    pub pruned_noise_channels: usize,
+    pub remaining_open_proactive: usize,
+    pub remaining_open_tasks: usize,
+    pub remaining_memories: usize,
+    pub detected_owner_name: String,
+}
+
+/// 微信「文件传输助手（filehelper）」随身遥控指令执行回执。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FilehelperCommandReceipt {
+    pub message_id: String,
+    pub command_text: String,
+    pub chief_chat_id: String,
+    pub reply_preview: String,
+    pub mobile_notified: bool,
+    pub processed_at: i64,
 }

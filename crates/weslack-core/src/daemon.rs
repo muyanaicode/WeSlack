@@ -260,6 +260,7 @@ pub fn run_daemon_tick(
     send_os_notification: bool,
 ) -> Result<DaemonTickReport> {
     let mut store = HybridStore::open(db_path)?;
+    let _ = crate::personal_brain::maybe_run_auto_hygiene(&mut store, now_ts);
     let p_cfg = store.load_proactive_settings()?;
     let app_settings = store.load_settings()?;
     let prev_status = read_daemon_status(db_path, &store);
@@ -407,6 +408,47 @@ pub fn run_daemon_tick(
         }
     }
 
+    // 1.8 全模态后台静默感知：自动对近 48h 优先会话（私聊/文件传输助手/家人/交付群）语音转写与图片 OCR
+    if p_cfg.daemon_enabled {
+        let recent_media_since = now_ts - 48 * 3600;
+        if crate::wechat_voice::has_fast_offline_asr() {
+            if let Ok(voices) = store.list_recent_priority_untranscribed_voices(recent_media_since, 3) {
+                for vmsg in voices {
+                    if let Ok((_, updated)) =
+                        crate::wechat_voice::transcribe_voice_message(&store, &vmsg.message_id)
+                    {
+                        let _ = store.update_open_items_for_transcribed_message(
+                            &vmsg.message_id,
+                            &updated.display_text,
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok(images) = store.list_recent_unocrd_image_messages(recent_media_since, 2) {
+            for imsg in images {
+                if let Ok((_, updated)) =
+                    crate::wechat_ocr::extract_message_image_ocr(&store, &imsg.message_id, None)
+                {
+                    let _ = store.update_open_items_for_transcribed_message(
+                        &imsg.message_id,
+                        &updated.display_text,
+                    );
+                }
+            }
+        }
+    }
+
+    // 1.9 微信「文件传输助手（filehelper）」随身遥控指令闭环
+    if p_cfg.daemon_enabled {
+        let _ = crate::personal_brain::process_filehelper_remote_commands(
+            db_path,
+            now_ts,
+            true,
+            false,
+        );
+    }
+
     // 3. 逐个白名单会话运行主动事件分诊（仅近 7 天活跃 + 全局积压封顶，避免全量会话洪泛）
     let mut new_proactive_items = 0usize;
     let sessions = store.list_sessions()?;
@@ -426,11 +468,12 @@ pub fn run_daemon_tick(
     // 4. 运行双向 SLA、商机跟进与好友保温巡检
     new_proactive_items += evaluate_ambient_watchdogs(&store, now_ts)?;
 
-    // 4.5 事件驱动本地智能体：回收完成结果 → 扫描新消息聚合成单 → 已绑定客户交付群自动单飞派单
+    // 4.5 事件驱动本地智能体：回收完成结果 → 扫描新消息聚合成单 → 已绑定客户交付群自动单飞派单 → 泛个人事务预办
     if p_cfg.daemon_enabled {
         let _ = crate::agent_tasks::refresh_agent_tasks(db_path);
         let _ = crate::agent_tasks::scan_actionable_events(&store);
         let _ = crate::agent_tasks::auto_dispatch_bound_delivery_tasks(db_path);
+        let _ = crate::personal_brain::auto_prepare_personal_tasks(db_path, true);
         let _ = crate::agent_tasks::refresh_agent_tasks(db_path);
     }
 
