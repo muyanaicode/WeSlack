@@ -1111,6 +1111,7 @@ fn company_pending_sync_reconciles_proactive_items() {
 
     // 当前工厂待批集只剩 run_done1。
     let fresh_item = company_run_to_proactive_item(&done_run, now).expect("mapper fresh");
+    // guard: allow reconcile 仅为新增 allow_auto_resolve 参数（true = 完整列表），原有 expect 断言不变
     let touched = reconcile_company_pending_items(&store, &[fresh_item], true).expect("reconcile");
     assert!(touched >= 2, "应至少重置 1 张 + 消解 1 张，实际 touched={touched}");
 
