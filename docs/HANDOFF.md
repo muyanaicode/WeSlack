@@ -2,6 +2,15 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-16 · D-031 个人层↔AI Native 公司驱动桥（真实端到端跑通，专项 9/9，全仓 76/76）
+
+- **上行桥**：微信 filehelper 指令原子写入公司既有 `auto-queue/ws-filehelper-<msg_id>.json`（与 Telegram `tg-lcmd_*` 同契约），由 `company_daemon` 消费为 `work_items` 并派发本机工厂 `run`，写成功才 fire-and-forget 触发一轮 tick；**下行桥**：工厂 `awaiting_human` 运行对账为分身 `proactive_items`（`dedup_key=company-run:<run_id>`），分身点「办妥/忽略」即回写 `POST /v1/runs/<id>/approval`（`actor=weslack:boss`），卡片只是视图、真源在工厂。
+- **真实端到端**：注入 `e2e-fh-20261216-1` → `ws-filehelper-e2e-fh-20261216-1.json` → `work_items#30384` → `run_8713ae3315da4384a7f76b44da3456e9`（两次验收失败转 `awaiting_human`）→ 分身卡 `company-run:run_8713…` → 点办妥 → 工厂 `approval_decision={actor: weslack:boss, decision: approve}` → `rolled_back` 回执 + 工单 `needs_human/ROLLED_BACK`；全程无手改数据库。
+- **修复三处**：测试必须隔离 `WESLACK_COMPANY_AUTO_QUEUE_DIR`（曾把 vault 测试消息写进真队列，已清理）；tick 解释器改用 launchd 同款 `python3.11`（`/opt/homebrew/bin/python3` 缺 numpy）；新增 `prune_ingested_filehelper_queue` 把已消费 `ws-filehelper-*.json` 归档 `processed/`，防挤占 daemon 按文件名取前 20 的名额。
+- **个人真源（P1）**：`~/.agents/personal/` 人/事/承诺三册 + `INDEX.md`；新增 `~/.agents/scripts/personal-brain-sync.py` 幂等导出（53 people + 1 pinned matter，565 普通群聊 matter 留在运行时），`## 人工备注` 段经实测永不被覆盖。
+- **门禁**：专项 9/9、全仓 76/76、`npm test` 11/11、`factory-guard` 审计 PASS（基线 `a04ce7c`，避开他人 v0.3.0 发布提交）；已重建安装 `/Applications/WeSlack.app` 并拉起。
+- **下一步**：P2 云端 Needs You 回程（本机单点解除，Cloud Runtime 状态/待批同步进 WeSlack）；agy 独立复核结论见 `docs/HANDOFF` 追加行或 `.agent-context/agy-bridge-review-report.txt`。
+
 ## 2026-12-16 · WeSlack v0.3.0 Universal macOS DMG 正式发布与官网下载同步
 
 - **版本统一与原生 DMG 打包**：将 `package.json`、`Cargo.toml`、`src-tauri/Cargo.toml` 统一升至 `0.3.0`，升级 `scripts/bundle-macos-app.mjs` 支持 `--universal`（同步编译 `aarch64` + `x86_64` 并防旧跨架构产物误合）与 `--dmg`（生成含 `/Applications` 软链的 UDZO DMG、`WeSlack Local Signer` 签名、`hdiutil verify` 与 SHA-256 校验），`scripts/build-landing-site.mjs` 改为直接从 `package.json` 动态读取版本号。
