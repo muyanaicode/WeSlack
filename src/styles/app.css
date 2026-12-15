@@ -2298,3 +2298,79 @@ dialog.modal-sheet::backdrop {
   background-color: var(--color-accent-soft);
   text-align: start;
 }
+
+/* Chief of Staff Unified Cockpit (Persistent Chief Chat + 3-7 Focus Decisions) */
+.chief-cockpit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+  min-inline-size: 0;
+}
+
+@media (min-width: 1024px) {
+  .chief-cockpit-grid {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  }
+}
+
+.chief-chat-column,
+.chief-focus-column {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-inline-size: 0;
+}
+
+.chief-status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.chief-empty-welcome {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface-subtle);
+}
+
+.chief-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.chief-chip-btn {
+  max-inline-size: 100%;
+  white-space: normal;
+  text-align: start;
+  height: auto;
+  padding-block: var(--space-1-5);
+}
+
+.chief-turn-scroll {
+  max-block-size: var(--layout-scroll-max);
+  overflow-y: auto;
+}
+
+.backlog-fold {
+  margin-block-start: var(--space-1);
+}
+
+@media (max-width: 480px) {
+  .btn,
+  .tab-btn,
+  .pill-filter-btn,
+  .select-control,
+  .entry-summary,
+  .overflow-menu-trigger {
+    min-block-size: calc(var(--control-height-lg) + var(--space-2));
+    min-inline-size: calc(var(--control-height-lg) + var(--space-2));
+  }
+}

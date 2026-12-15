@@ -15,6 +15,7 @@ import type {
   CircleTier,
   ContactMomentItem,
   DaemonRuntimeStatus,
+  FilehelperCommandReceipt,
   HardwarePodStatus,
   HybridSearchResponse,
   ImageOcrRecord,
@@ -24,8 +25,10 @@ import type {
   MemoryProfile,
   MessageSpan,
   NormalizedMessage,
+  OwnerVoiceProfile,
   PersonalAgentPersona,
   PersonalBriefReport,
+  PersonalHygieneReport,
   PodRehearsalReceipt,
   ProactiveItem,
   ProactiveSettings,
@@ -863,7 +866,110 @@ export function createWeSlackActions(s: StateHandle) {
     );
   };
 
+  const handleSanitizePersonalAgent = async () => {
+    s.setBusyAction("sanitize-pa");
+    const res = await callBackendRpc<{
+      report: PersonalHygieneReport;
+      sessions: ChatSession[];
+      channels: VirtualChannel[];
+      proactive_items: ProactiveItem[];
+      agent_tasks: AgentTask[];
+      memory_profiles: MemoryProfile[];
+      owner_voice_profile: OwnerVoiceProfile;
+      daemon_status: DaemonRuntimeStatus;
+    }>("sanitize_personal_agent", {});
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.setErrorState(res.error);
+      return;
+    }
+    s.setSessions(res.data.sessions);
+    s.setChannels(res.data.channels);
+    s.setProactiveItems(res.data.proactive_items);
+    s.setAgentTasks(res.data.agent_tasks);
+    s.setMemoryProfiles(res.data.memory_profiles);
+    s.setOwnerVoiceProfile(res.data.owner_voice_profile);
+    s.setDaemonStatus(res.data.daemon_status);
+    const r = res.data.report;
+    s.pushToast(
+      `已清净 ${r.resolved_proactive_items + r.dismissed_noise_tasks} 项噪音、净化 ${r.purged_garbage_memories} 条伪记忆`,
+    );
+  };
+
+  const handlePollFilehelper = async () => {
+    s.setBusyAction("filehelper-poll");
+    const res = await callBackendRpc<{
+      receipts: FilehelperCommandReceipt[];
+      chief_chat_id: string;
+      chief_turns: AgentChatTurn[];
+      proactive_items: ProactiveItem[];
+    }>("filehelper_poll", { force_latest: true, allow_live_model: true });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.setErrorState(res.error);
+      return;
+    }
+    if (res.data.chief_chat_id) s.setActiveChatId(res.data.chief_chat_id);
+    if (res.data.chief_turns) s.setAgentTurns(res.data.chief_turns);
+    if (res.data.proactive_items) s.setProactiveItems(res.data.proactive_items);
+    s.pushToast(
+      res.data.receipts.length > 0
+        ? `已承接 ${res.data.receipts.length} 条文件传输助手随身指令`
+        : "文件传输助手暂无新增随身指令",
+    );
+  };
+
+  const handleSendChiefDirectPrompt = async (promptText: string) => {
+    const trimmed = promptText.trim();
+    if (!trimmed) return;
+    const looksLikeQuestion = /[？?]|(?:谁|什么|哪|怎么|为何|为什么|多少|几条|有没有)/.test(trimmed);
+    const isReminder =
+      !looksLikeQuestion &&
+      /^(?:提醒我?|记得|(?:明早|明天|今晚|下午|上午|半小时后|\d+分钟后|\d+小时后).*(?:提醒|记得|开会|跟进|发|回|交|看房|联系))/.test(
+        trimmed,
+      );
+    if (isReminder) {
+      s.setBusyAction("create-reminder");
+      const rem = await callBackendRpc<{
+        item: ProactiveItem;
+        items: ProactiveItem[];
+        daemon_status: DaemonRuntimeStatus;
+      }>("create_manual_reminder", {
+        title: trimmed,
+        session_id: s.activeSessionId || undefined,
+      });
+      s.setBusyAction(null);
+      if (!rem.ok) {
+        s.setErrorState(rem.error);
+        return;
+      }
+      s.setAgentDraft("");
+      s.setProactiveItems(rem.data.items);
+      s.setDaemonStatus(rem.data.daemon_status);
+      s.pushToast(`已设定提醒：${rem.data.item.title}`);
+      return;
+    }
+    const targetChatId = s.activeChatId || s.chiefChatId || "chat-chief-of-staff";
+    s.setActiveChatId(targetChatId);
+    s.setBusyAction("agent-send");
+    const res = await callBackendRpc<{ turns: AgentChatTurn[]; chats: AgentChat[] }>(
+      "agent_chat_send",
+      { chat_id: targetChatId, text: trimmed, agent: s.agentChoice },
+    );
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.setErrorState(res.error);
+      return;
+    }
+    s.setAgentDraft("");
+    s.setAgentTurns(res.data.turns);
+    s.setAgentChats(res.data.chats);
+  };
+
   return {
+    handleSanitizePersonalAgent,
+    handlePollFilehelper,
+    handleSendChiefDirectPrompt,
     handleCopyDraft,
     handleControlLocalRuntime,
     handleRefreshLocalRuntime,

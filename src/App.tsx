@@ -9,8 +9,8 @@ import {
   IconSidebarMode,
 } from "./components/Icons";
 import { AgentChatView } from "./features/AgentChatView";
-import { AgentInboxView } from "./features/AgentInboxView";
 import { ChannelsView } from "./features/ChannelsView";
+import { ChiefOfStaffView } from "./features/ChiefOfStaffView";
 import { CommandPaletteDialog } from "./features/CommandPaletteDialog";
 import { HelpAndPlansDialogs } from "./features/HelpAndPlansDialogs";
 import { MemoryHubView } from "./features/MemoryHubView";
@@ -156,8 +156,8 @@ export function App(): ReactElement {
               <span className="snap-live-dot" aria-hidden="true" />
               <span>
                 {s.daemonStatus?.running
-                  ? `守护中 · 待拍板 ${s.decisionItems.length}`
-                  : `待命 · 待拍板 ${s.decisionItems.length}`}
+                  ? `分身在线 · 今日待拍板 ${s.focusItems.length}`
+                  : `待命 · 今日待拍板 ${s.focusItems.length}`}
               </span>
             </span>
             {s.shellMode === "studio" && (
@@ -217,7 +217,7 @@ export function App(): ReactElement {
           </div>
         </div>
 
-        <nav className="segmented-nav" role="tablist" aria-label="个人分身三层主视图">
+        <nav className="segmented-nav" role="tablist" aria-label="主分身与底层可查账本">
           <button
             type="button"
             role="tab"
@@ -226,11 +226,12 @@ export function App(): ReactElement {
             data-testid="tab-agent"
             onClick={() => {
               s.setTab("agent");
+              s.setAgentSubView("inbox");
               s.setContextExpanded(false);
             }}
           >
-            <span>分身</span>
-            <span className="count-pill">{s.decisionItems.length}</span>
+            <span>主分身</span>
+            <span className="count-pill">{s.focusItems.length}</span>
             <span className="tab-kbd" aria-hidden="true">⌘1</span>
           </button>
           <button
@@ -244,7 +245,7 @@ export function App(): ReactElement {
               s.setContextExpanded(false);
             }}
           >
-            <span>#频道</span>
+            <span>脉络账本</span>
             <span className="count-pill">{channelsBadgeCount}</span>
             <span className="tab-kbd" aria-hidden="true">⌘2</span>
           </button>
@@ -259,7 +260,7 @@ export function App(): ReactElement {
               s.setContextExpanded(false);
             }}
           >
-            <span>记忆与资料</span>
+            <span>记忆账本</span>
             <span className="count-pill">{s.memoryProfiles.length}</span>
             <span className="tab-kbd" aria-hidden="true">⌘3</span>
           </button>
@@ -318,68 +319,100 @@ export function App(): ReactElement {
           <div className="primary-column">
             {s.tab === "agent" && (
               <>
-                <div className="subview-bar">
-                  <div className="pill-filter-bar" role="group" aria-label="分身主控台子视图">
-                    <button
-                      type="button"
-                      className="pill-filter-btn"
-                      data-testid="subtab-agent-inbox"
-                      aria-pressed={s.agentSubView === "inbox"}
-                      onClick={() => s.setAgentSubView("inbox")}
-                    >
-                      待拍板流（{s.decisionItems.length}）
-                    </button>
-                    <button
-                      type="button"
-                      className="pill-filter-btn"
-                      data-testid="subtab-agent-chat"
-                      aria-pressed={s.agentSubView === "chat"}
-                      onClick={() => s.setAgentSubView("chat")}
-                    >
-                      直接对话（{s.agentChats.length}）
-                    </button>
-                  </div>
-                  {s.shellMode === "studio" && (
-                    <span className="muted-copy">j/k 选卡 · ⌘⏎ 一键回传或批准 · E 办妥 · ⌘Z 撤销</span>
-                  )}
-                </div>
-
-                {s.agentSubView === "inbox" ? (
-                  <AgentInboxView
+                {s.agentSubView === "chat" ? (
+                  <>
+                    <div className="subview-bar">
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        data-testid="back-to-chief-btn"
+                        onClick={() => {
+                          s.setAgentSubView("inbox");
+                          void a.handleSelectAgentChat(s.chiefChatId);
+                        }}
+                      >
+                        返回主分身驾驶舱
+                      </button>
+                      <span className="muted-copy">历史专项子对话（共 {s.agentChats.length} 个）</span>
+                    </div>
+                    <AgentChatView
+                      shellMode={s.shellMode}
+                      sessions={s.sessions}
+                      activeSessionId={s.activeSessionId}
+                      activeChannelId={s.activeChannelId}
+                      agentChats={s.agentChats}
+                      activeChatId={s.activeChatId}
+                      agentTurns={s.agentTurns}
+                      agentDraft={s.agentDraft}
+                      agentContext={s.agentContext}
+                      agentAlwaysAllowed={s.agentAlwaysAllowed}
+                      agentExecutors={s.agentExecutors}
+                      agentChoice={s.agentChoice}
+                      busyAction={s.busyAction}
+                      onSelectSession={(sid) => void s.handleSelectSession(sid)}
+                      onSelectChat={(cid) => void a.handleSelectAgentChat(cid)}
+                      onCreateChat={(sid, cid) => void a.handleCreateAgentChat(sid, cid)}
+                      onAgentChoiceChange={s.setAgentChoice}
+                      onAgentDraftChange={s.setAgentDraft}
+                      onSendMessage={(e) => void a.handleSendAgentMessage(e)}
+                      onRespondPermission={(d) => void a.handleRespondPermission(d)}
+                      onClearAlwaysAllowed={() => void a.handleClearAlwaysAllowed()}
+                      onTranscribeSessionVoices={(sid) => void a.handleTranscribeSessionVoices(sid)}
+                      onStageHandoff={(m, t, f, act) => void s.handleStageAgentHandoff(m, t, f, act)}
+                    />
+                  </>
+                ) : (
+                  <ChiefOfStaffView
                     shellMode={s.shellMode}
-                    decisionItems={s.decisionItems}
-                    focusedIdx={s.focusedDecisionIdx}
-                    onSelectFocusedIdx={s.setFocusedDecisionIdx}
-                    filter={s.decisionFilter}
-                    onFilterChange={(next) => {
-                      s.setDecisionFilter(next);
-                      s.setFocusedDecisionIdx(0);
-                    }}
-                    quickCommand={s.quickCommand}
-                    onQuickCommandChange={s.setQuickCommand}
-                    onQuickCommandSubmit={(e) => void s.handleQuickCommandOrReminder(e)}
-                    agentPersona={s.agentPersona}
-                    onAgentPersonaChange={s.setAgentPersona}
-                    onSavePersona={(e) => void a.handleSavePersona(e)}
-                    personalBrief={s.personalBrief}
-                    onGenerateBrief={() => void a.handleGenerateBrief()}
-                    onPushBrief={(target) => void s.handlePushPersonalBrief(target)}
-                    agentSkills={s.agentSkills}
+                    chiefChatId={s.chiefChatId}
+                    activeChatId={s.activeChatId}
+                    agentChats={s.agentChats}
+                    agentTurns={s.agentTurns}
+                    agentDraft={s.agentDraft}
+                    agentAlwaysAllowed={s.agentAlwaysAllowed}
                     agentExecutors={s.agentExecutors}
                     agentChoice={s.agentChoice}
-                    onAgentChoiceChange={s.setAgentChoice}
+                    ownerVoiceProfile={s.ownerVoiceProfile}
+                    agentPersona={s.agentPersona}
+                    agentSkills={s.agentSkills}
+                    personalBrief={s.personalBrief}
+                    focusItems={s.focusItems}
+                    backlogItems={s.backlogItems}
+                    focusedIdx={s.focusedDecisionIdx}
+                    decisionFilter={s.decisionFilter}
+                    quickCommand={s.quickCommand}
                     taskDeliverables={s.taskDeliverables}
                     subscriptions={s.subscriptions}
                     subName={s.subName}
                     subQuery={s.subQuery}
                     subExclude={s.subExclude}
+                    busyAction={s.busyAction}
+                    onSelectChat={(cid) => void a.handleSelectAgentChat(cid)}
+                    onOpenDedicatedChats={() => s.setAgentSubView("chat")}
+                    onAgentChoiceChange={s.setAgentChoice}
+                    onAgentDraftChange={s.setAgentDraft}
+                    onSendDirectPrompt={(txt) => void a.handleSendChiefDirectPrompt(txt)}
+                    onRespondPermission={(d) => void a.handleRespondPermission(d)}
+                    onClearAlwaysAllowed={() => void a.handleClearAlwaysAllowed()}
+                    onAgentPersonaChange={s.setAgentPersona}
+                    onSavePersona={(e) => void a.handleSavePersona(e)}
+                    onGenerateBrief={() => void a.handleGenerateBrief()}
+                    onPushBrief={(target) => void s.handlePushPersonalBrief(target)}
+                    onSanitizeWorkspace={() => void a.handleSanitizePersonalAgent()}
+                    onPollFilehelper={() => void a.handlePollFilehelper()}
+                    onSelectFocusedIdx={s.setFocusedDecisionIdx}
+                    onFilterChange={(next) => {
+                      s.setDecisionFilter(next);
+                      s.setFocusedDecisionIdx(0);
+                    }}
+                    onQuickCommandChange={s.setQuickCommand}
+                    onQuickCommandSubmit={(e) => void s.handleQuickCommandOrReminder(e)}
                     onSubNameChange={s.setSubName}
                     onSubQueryChange={s.setSubQuery}
                     onSubExcludeChange={s.setSubExclude}
                     onAddSubscription={(e) => void a.handleAddSubscription(e)}
                     onToggleSubscription={(sub) => void a.handleToggleSubscription(sub)}
                     onDeleteSubscription={(id) => void a.handleDeleteSubscription(id)}
-                    busyAction={s.busyAction}
                     onScanAll={() => void s.handleScanAll()}
                     onRefreshTasks={() => void s.handleRefreshAgentTasks()}
                     onPruneTasks={() => void a.handlePruneTasks()}
@@ -399,32 +432,6 @@ export function App(): ReactElement {
                     onRehearseHardwarePod={(sid, reply, file) =>
                       void a.handleRehearseHardwarePod(sid, reply, file, false)
                     }
-                  />
-                ) : (
-                  <AgentChatView
-                    shellMode={s.shellMode}
-                    sessions={s.sessions}
-                    activeSessionId={s.activeSessionId}
-                    activeChannelId={s.activeChannelId}
-                    agentChats={s.agentChats}
-                    activeChatId={s.activeChatId}
-                    agentTurns={s.agentTurns}
-                    agentDraft={s.agentDraft}
-                    agentContext={s.agentContext}
-                    agentAlwaysAllowed={s.agentAlwaysAllowed}
-                    agentExecutors={s.agentExecutors}
-                    agentChoice={s.agentChoice}
-                    busyAction={s.busyAction}
-                    onSelectSession={(sid) => void s.handleSelectSession(sid)}
-                    onSelectChat={(cid) => void a.handleSelectAgentChat(cid)}
-                    onCreateChat={(sid, cid) => void a.handleCreateAgentChat(sid, cid)}
-                    onAgentChoiceChange={s.setAgentChoice}
-                    onAgentDraftChange={s.setAgentDraft}
-                    onSendMessage={(e) => void a.handleSendAgentMessage(e)}
-                    onRespondPermission={(d) => void a.handleRespondPermission(d)}
-                    onClearAlwaysAllowed={() => void a.handleClearAlwaysAllowed()}
-                    onTranscribeSessionVoices={(sid) => void a.handleTranscribeSessionVoices(sid)}
-                    onStageHandoff={(m, t, f, act) => void s.handleStageAgentHandoff(m, t, f, act)}
                   />
                 )}
               </>

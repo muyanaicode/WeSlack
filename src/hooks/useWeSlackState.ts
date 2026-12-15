@@ -3,6 +3,7 @@ import cloudCatalogJson from "../catalog/plans.json";
 import { callBackendRpc, subscribeProactiveEvents } from "../lib/bridge";
 import {
   buildUnifiedDecisionStream,
+  partitionFocusStream,
   pickOnboardingAhaCard,
   type DecisionFilter,
 } from "../lib/decisionStream";
@@ -53,6 +54,7 @@ import type {
   MemoryProfile,
   MessageSpan,
   NormalizedMessage,
+  OwnerVoiceProfile,
   PersonalAgentPersona,
   PersonalBriefReport,
   ProactiveItem,
@@ -119,7 +121,9 @@ export function useWeSlackState() {
   const [agentExecutors, setAgentExecutors] = useState<AgentExecutor[]>([]);
   const [agentChoice, setAgentChoice] = useState("claude");
   const [agentChats, setAgentChats] = useState<AgentChat[]>([]);
-  const [activeChatId, setActiveChatId] = useState<string>("");
+  const [chiefChatId, setChiefChatId] = useState<string>("chat-chief-of-staff");
+  const [activeChatId, setActiveChatId] = useState<string>("chat-chief-of-staff");
+  const [ownerVoiceProfile, setOwnerVoiceProfile] = useState<OwnerVoiceProfile | null>(null);
   const [agentTurns, setAgentTurns] = useState<AgentChatTurn[]>([]);
   const [agentDraft, setAgentDraft] = useState<string>("");
   const [agentContext, setAgentContext] = useState<AgentContextRef[]>([]);
@@ -323,6 +327,11 @@ export function useWeSlackState() {
     setProactiveItems(d.proactive_items ?? []);
     setAgentTasks(d.agent_tasks ?? []);
     setAgentChats(d.agent_chats ?? []);
+    const resolvedChiefId = d.chief_chat_id || "chat-chief-of-staff";
+    setChiefChatId(resolvedChiefId);
+    setActiveChatId((prev) => prev || resolvedChiefId);
+    if (d.chief_turns) setAgentTurns(d.chief_turns);
+    if (d.owner_voice_profile) setOwnerVoiceProfile(d.owner_voice_profile);
     setMemoryProfiles(d.memory_profiles ?? []);
     setAgentSkills(d.agent_skills ?? []);
     if (d.local_runtime) setLocalRuntime(d.local_runtime);
@@ -486,6 +495,11 @@ export function useWeSlackState() {
         executors: agentExecutors,
       }),
     [agentTasks, todayEvents, proactiveItems, decisionFilter, agentExecutors],
+  );
+
+  const { focusItems, backlogItems } = useMemo(
+    () => partitionFocusStream(decisionItems),
+    [decisionItems],
   );
 
   const onboardingAhaCard = useMemo(
@@ -682,7 +696,7 @@ export function useWeSlackState() {
           return;
         }
         if (ev.key === "Enter" && tab === "agent" && agentSubView === "inbox") {
-          const item = decisionItems[focusedDecisionIdx];
+          const item = focusItems[focusedDecisionIdx];
           if (!item) return;
           ev.preventDefault();
           if (item.task?.status === "proposed") {
@@ -699,18 +713,18 @@ export function useWeSlackState() {
         return;
       }
 
-      if (tab === "agent" && agentSubView === "inbox" && decisionItems.length > 0) {
+      if (tab === "agent" && agentSubView === "inbox" && focusItems.length > 0) {
         if (key === "j") {
           ev.preventDefault();
           setTelemetry(recordUxSignal("keyboardNavSteps"));
-          setFocusedDecisionIdx((prev) => (prev + 1) % decisionItems.length);
+          setFocusedDecisionIdx((prev) => (prev + 1) % focusItems.length);
         } else if (key === "k") {
           ev.preventDefault();
           setTelemetry(recordUxSignal("keyboardNavSteps"));
-          setFocusedDecisionIdx((prev) => (prev - 1 + decisionItems.length) % decisionItems.length);
+          setFocusedDecisionIdx((prev) => (prev - 1 + focusItems.length) % focusItems.length);
         } else if (key === "e") {
           ev.preventDefault();
-          const item = decisionItems[focusedDecisionIdx];
+          const item = focusItems[focusedDecisionIdx];
           if (item?.task) void handleCompleteAgentTask(item.task.task_id);
           else if (item?.proactive) void handleActProactiveItem(item.proactive.item_id, "done");
         }
@@ -1196,7 +1210,9 @@ export function useWeSlackState() {
     setMessages, todos, setTodos, settings, setSettings, providerSettings, setProviderSettings,
     providerDraft, setProviderDraft, entries, setEntries, proactiveItems, setProactiveItems,
     todayEvents, agentTasks, setAgentTasks, agentExecutors, agentChoice, setAgentChoice,
-    agentChats, setAgentChats, activeChatId, setActiveChatId, agentTurns, setAgentTurns,
+    agentChats, setAgentChats, chiefChatId, setChiefChatId, activeChatId, setActiveChatId,
+    ownerVoiceProfile, setOwnerVoiceProfile, agentTurns, setAgentTurns,
+    focusItems, backlogItems,
     agentDraft, setAgentDraft, agentContext, setAgentContext, agentAlwaysAllowed,
     setAgentAlwaysAllowed, agentSkills, quickCommand, setQuickCommand, taskDeliverables,
     setTaskDeliverables, memoryProfiles, setMemoryProfiles, memoryKindFilter, setMemoryKindFilter,

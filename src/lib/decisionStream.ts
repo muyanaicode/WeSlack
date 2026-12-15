@@ -44,12 +44,32 @@ export interface OnboardingAhaHighlight {
   suggestedReply: string | null;
 }
 
+export const DAILY_FOCUS_CAP = 7;
+
+export interface FocusStreamPartition {
+  focusItems: UnifiedDecisionItem[];
+  backlogItems: UnifiedDecisionItem[];
+}
+
 function normalizeTitleKey(sessionId: string, title: string): string {
   const head = title
     .toLowerCase()
     .replace(/[\s\p{P}\p{S}]+/gu, "")
     .slice(0, 14);
   return `${sessionId}::${head}`;
+}
+
+export function partitionFocusStream(
+  items: UnifiedDecisionItem[],
+  cap = DAILY_FOCUS_CAP,
+): FocusStreamPartition {
+  if (items.length <= cap) {
+    return { focusItems: items, backlogItems: [] };
+  }
+  return {
+    focusItems: items.slice(0, cap),
+    backlogItems: items.slice(cap),
+  };
 }
 
 export function buildUnifiedDecisionStream(input: {
@@ -155,23 +175,29 @@ export function buildUnifiedDecisionStream(input: {
           ? "urgent"
           : "followup";
     const rank = isFamily
-      ? 92
-      : tier === "ready"
-        ? 95
-        : isUrgent
-          ? 80
-          : item.kind === "fact_conflict"
-            ? 88
-            : item.kind === "scheduled_reminder"
-              ? 76
-              : 55;
+      ? 96
+      : item.session_id === "filehelper"
+        ? 98
+        : tier === "ready"
+          ? 95
+          : isUrgent
+            ? 86
+            : item.kind === "fact_conflict"
+              ? 88
+              : item.kind === "scheduled_reminder"
+                ? 82
+                : item.circle === "network_nurture" && item.kind !== "friend_nurture"
+                  ? 78
+                  : 50;
     const badgeText = isFamily
       ? "家人私密"
-      : item.kind === "fact_conflict"
-        ? "口径冲突"
-        : isUrgent
-          ? "今日必回"
-          : proactiveKindLabel(item.kind);
+      : item.session_id === "filehelper"
+        ? "随身指令"
+        : item.kind === "fact_conflict"
+          ? "口径冲突"
+          : isUrgent
+            ? "今日必回"
+            : proactiveKindLabel(item.kind);
 
     items.push({
       id: `pro:${item.item_id}`,
@@ -179,7 +205,10 @@ export function buildUnifiedDecisionStream(input: {
       tier,
       rank,
       badgeText,
-      circleBadge: CIRCLE_META[item.circle]?.badge ?? "重点跟进",
+      circleBadge:
+        item.session_id === "filehelper"
+          ? "文件传输助手"
+          : (CIRCLE_META[item.circle]?.badge ?? "重点跟进"),
       circle: item.circle,
       sessionId: item.session_id,
       sessionTitle: item.session_title || "微信会话",
@@ -194,8 +223,32 @@ export function buildUnifiedDecisionStream(input: {
     });
   }
 
-  // 3. Apply filter
-  const filtered = items.filter((entry) => {
+  // 3. Sort then collapse duplicate routine cards per session so 1 person/group = 1 live focus card
+  items.sort((a, b) => b.rank - a.rank || b.timestamp - a.timestamp);
+  const consolidated: UnifiedDecisionItem[] = [];
+  const seenSessionIndex = new Map<string, number>();
+  for (const entry of items) {
+    const isDistinctReminder =
+      entry.proactive?.kind === "scheduled_reminder" && Boolean(entry.remindAtTs);
+    if (entry.sessionId && !isDistinctReminder && entry.sessionId !== "filehelper") {
+      const prevIdx = seenSessionIndex.get(entry.sessionId);
+      if (prevIdx !== undefined) {
+        const primary = consolidated[prevIdx];
+        if (!primary.suggestedReply && entry.suggestedReply) {
+          primary.suggestedReply = entry.suggestedReply;
+        }
+        if (primary.matchedMaterials.length === 0 && entry.matchedMaterials.length > 0) {
+          primary.matchedMaterials = entry.matchedMaterials;
+        }
+        continue;
+      }
+      seenSessionIndex.set(entry.sessionId, consolidated.length);
+    }
+    consolidated.push(entry);
+  }
+
+  // 4. Apply filter
+  const filtered = consolidated.filter((entry) => {
     if (filter === "all") return true;
     if (filter === "actionable") {
       return entry.tier === "ready" || entry.tier === "urgent" || entry.tier === "running";

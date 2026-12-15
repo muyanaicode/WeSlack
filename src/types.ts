@@ -503,6 +503,9 @@ export interface BootstrapPayload {
   daemon_status?: DaemonRuntimeStatus;
   agent_tasks?: AgentTask[];
   agent_chats?: AgentChat[];
+  chief_chat_id?: string;
+  chief_turns?: AgentChatTurn[];
+  owner_voice_profile?: OwnerVoiceProfile;
   memory_profiles?: MemoryProfile[];
   agent_skills?: AgentSkillSummary[];
   local_runtime?: LocalRuntimeStatus;
@@ -773,6 +776,37 @@ export interface HardwarePodStatus {
   hourly_limit: number;
   firmware_sketch: string;
   recent_receipts: PodRehearsalReceipt[];
+}
+
+export interface OwnerVoiceProfile {
+  detected_owner_name: string;
+  owner_aliases: string[];
+  uses_space_clauses: boolean;
+  avg_chars: number;
+  sample_count: number;
+  sample_utterances: string[];
+  style_summary: string;
+}
+
+export interface PersonalHygieneReport {
+  reclassified_sessions: number;
+  resolved_proactive_items: number;
+  dismissed_noise_tasks: number;
+  purged_garbage_memories: number;
+  pruned_noise_channels: number;
+  remaining_open_proactive: number;
+  remaining_open_tasks: number;
+  remaining_memories: number;
+  detected_owner_name: string;
+}
+
+export interface FilehelperCommandReceipt {
+  message_id: string;
+  command_text: string;
+  chief_chat_id: string;
+  reply_preview: string;
+  mobile_notified: boolean;
+  processed_at: number;
 }
 
 export interface CloudCatalog {

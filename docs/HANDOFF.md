@@ -2,6 +2,13 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-16 · 真 Personal Agent（唯一主分身 · Chief of Staff）全链路重构与实库净化
+
+- **自我身份对齐、语感学习与实库大扫除**：新增 `crates/weslack-core/src/personal_brain.rs` 并打通 `proactive.rs` / `memory.rs` / `channels.rs` / `storage.rs` / `rpc.rs`（新增 `sanitize_personal_agent` / `filehelper_poll` RPC）；自动识别主理人身份（`fendou121` / `沐言AI`）、从 30 条真实消息习得空格短句口吻（彻底废除“收到 XXX，已登记安排处理”客服套话）、修复 `storage.rs` 200 行截断与 `update_proactive_item_status` 主键直查；实库备份 `.weslack-data/weslack.db.bak-20261216` 后净化：`AFTER_PENDING` 由 503/276 降至 28 条真实事项、`AFTER_SELF_REPLY` 68→0、100% 保留 `pinned`/`manual_notes`、清退 53 个噪声虚拟频道。
+- **后台静默听音识图、随身遥控与 ACP 根治**：`daemon.rs` 接入近 48h 离线语音转写 + Apple Vision 识图自动刷新待办卡、泛个人事务 Magpie 语义预办与微信「文件传输助手（`filehelper`）」只读遥控回传（`weslack-filehelper-remote/v1`，严守 `FamilyInner` 硬锁）；`agent_acp.rs` 根治 `fs/read_text_file` 误发内部通道死锁、`open_conn` `if let` 临时锁自死锁、`Inbound::Closed` 退出竞态，挂载 `weslack-cli mcp-stdio`、接入主分身跨微信召回与防半途假完成自动续推 1 次，同步修正 `~/.weslack/kimi-home/config.toml` 至 `auto/deepseek-v4-pro`。
+- **主分身（Chief of Staff）主屏与全门禁**：新增 `src/features/ChiefOfStaffView.tsx` 与 `partitionFocusStream`（工作+生活同权、按会话归并、主屏聚焦 Top 7 + 折叠积压、一键净化与遥控巡检），顶栏展示「分身在线 · 今日待拍板 N」与「主分身 ⌘1 / 脉络账本 ⌘2 / 记忆账本 ⌘3」；新增 `crates/weslack-core/tests/chief_of_staff_personal_agent.rs`（5 项）与 `tests/chief-of-staff-agent.test.mjs`，全量 Rust 72/72、Node 11/11、`lint-invariants` 0 违规（19/19 自检）、`design doctor --strict`、`verify-modern-web`、`ego-browser` 5 视口 + `--break-ui` 0 破损全绿，已静默重签安装 `/Applications/WeSlack.app` 并拉起生效。
+- **下一步**：可在主分身直接跨全微信提问或通过手机微信「文件传输助手」下发指令测试随身闭环；如需离席手机推送，在设置填入企微/飞书/钉钉或手机 Webhook 即可。
+
 ## 2026-12-13 · weslack.paibaowork.com 硅谷极简落地页上线与 GitHub 双向导流
 
 - **静态产物与商业事实源同源构建**：新增 `scripts/build-landing-site.mjs`（接入 `npm run build:site`），直接消费 `src/catalog/plans.json` 与 `design/tokens.css` 生成 `docs/site/public/{index.html,styles.css,app.js,tokens.css,llms.txt,robots.txt,sitemap.xml,assets/*}`；按「痛点 → 特性 → 优势 → 价值与方案」重构买家叙事，内置 3 场景微信旁路演练交互卡与真实工作台实拍图，零硬编码价格/原色/渐变/Emoji。

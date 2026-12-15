@@ -36,8 +36,10 @@ const FILTER_TABS: ReadonlyArray<readonly [DecisionFilter, string]> = [
 ];
 
 export function AgentInboxView({
+  embeddedInChief = false,
   shellMode,
   decisionItems,
+  backlogItems = [],
   focusedIdx,
   onSelectFocusedIdx,
   filter,
@@ -80,9 +82,13 @@ export function AgentInboxView({
   onStageMaterial,
   onJumpToSession,
   onRehearseHardwarePod,
+  onBringToChief,
+  onSanitizeWorkspace,
 }: {
+  embeddedInChief?: boolean;
   shellMode: ShellMode;
   decisionItems: UnifiedDecisionItem[];
+  backlogItems?: UnifiedDecisionItem[];
   focusedIdx: number;
   onSelectFocusedIdx: (idx: number) => void;
   filter: DecisionFilter;
@@ -130,6 +136,8 @@ export function AgentInboxView({
   onStageMaterial: (asset: MaterialAsset, mode: "copy_text" | "clipboard_file" | "reveal_finder") => void;
   onJumpToSession: (sessionId: string) => void;
   onRehearseHardwarePod: (sessionId: string, replyText?: string, filePath?: string) => void;
+  onBringToChief?: (item: UnifiedDecisionItem) => void;
+  onSanitizeWorkspace?: () => void;
 }): ReactElement {
   const executorLabel =
     agentExecutors.find((e) => e.id === agentChoice)?.label ?? agentChoice;
@@ -145,6 +153,13 @@ export function AgentInboxView({
     const primaryFile = deliverables[0];
 
     const overflowItems: OverflowMenuItem[] = [];
+    if (onBringToChief) {
+      overflowItems.push({
+        id: `${item.id}-bring-chief`,
+        label: "带入主分身继续深办",
+        onSelect: () => onBringToChief(item),
+      });
+    }
     if (item.suggestedReply) {
       overflowItems.push({
         id: `${item.id}-copy-only`,
@@ -385,8 +400,8 @@ export function AgentInboxView({
 
   return (
     <>
-      {/* Surface 1: Compact Omnibar Composer + Collapsible Persona & Brief */}
-      <section className="surface-card" data-testid="agent-quick-command">
+      {!embeddedInChief && (
+        <section className="surface-card" data-testid="agent-quick-command">
         <div className="card-header">
           <h2 className="card-title">吩咐你的微信分身</h2>
           <button
@@ -533,34 +548,37 @@ export function AgentInboxView({
           />
         )}
       </section>
+      )}
 
-      {/* Surface 2: Unified Decision Stream */}
+      {/* Surface 2: Today's 3-7 Focus Decisions */}
       <section className="surface-card" data-testid="unified-decision-stream">
         <div className="card-header">
           <div className="topbar-row">
-            <h2 className="card-title">待你拍板</h2>
+            <h2 className="card-title">{embeddedInChief ? "今日仅需你拍板" : "待你拍板"}</h2>
             <span className="count-pill">{decisionItems.length}</span>
           </div>
           <div className="topbar-row">
-            <div className="select-wrap">
-              <label htmlFor="agent-executor-choice" className="visually-hidden">
-                选择本地执行智能体
-              </label>
-              <select
-                id="agent-executor-choice"
-                className="select-control"
-                value={agentChoice}
-                onChange={(e) => onAgentChoiceChange(e.target.value)}
-              >
-                {agentExecutors.map((executor) => (
-                  <option key={executor.id} value={executor.id} disabled={!executor.available}>
-                    {executor.label}
-                    {executor.available ? "" : "（未安装）"}
-                  </option>
-                ))}
-              </select>
-              <IconChevronDown size={16} className="select-chevron" />
-            </div>
+            {!embeddedInChief && (
+              <div className="select-wrap">
+                <label htmlFor="agent-executor-choice" className="visually-hidden">
+                  选择本地执行智能体
+                </label>
+                <select
+                  id="agent-executor-choice"
+                  className="select-control"
+                  value={agentChoice}
+                  onChange={(e) => onAgentChoiceChange(e.target.value)}
+                >
+                  {agentExecutors.map((executor) => (
+                    <option key={executor.id} value={executor.id} disabled={!executor.available}>
+                      {executor.label}
+                      {executor.available ? "" : "（未安装）"}
+                    </option>
+                  ))}
+                </select>
+                <IconChevronDown size={16} className="select-chevron" />
+              </div>
+            )}
             <button
               type="button"
               className="btn btn-compact"
@@ -573,6 +591,16 @@ export function AgentInboxView({
             <ActionOverflowMenu
               label="拍板流维护动作"
               items={[
+                ...(onSanitizeWorkspace
+                  ? [
+                      {
+                        id: "stream-sanitize",
+                        label: "一键洗净群噪音与伪记忆",
+                        disabled: busyAction === "sanitize-pa",
+                        onSelect: onSanitizeWorkspace,
+                      },
+                    ]
+                  : []),
                 { id: "stream-refresh", label: "刷新任务执行状态", onSelect: onRefreshTasks },
                 {
                   id: "stream-prune",
@@ -630,6 +658,21 @@ export function AgentInboxView({
           <div className="decision-stream-list">
             {decisionItems.map((item, idx) => renderDecisionCard(item, idx))}
           </div>
+        )}
+
+        {backlogItems.length > 0 && (
+          <details className="entry-details backlog-fold" data-testid="decision-backlog-fold">
+            <summary className="entry-summary">
+              <div className="card-header">
+                <span className="field-label">其余 {backlogItems.length} 项低优动态（已静默收纳）</span>
+              </div>
+            </summary>
+            <div className="entry-body decision-stream-list">
+              {backlogItems.slice(0, 12).map((item, idx) =>
+                renderDecisionCard(item, decisionItems.length + idx),
+              )}
+            </div>
+          </details>
         )}
 
         <details className="entry-details" data-testid="subscriptions-panel">
