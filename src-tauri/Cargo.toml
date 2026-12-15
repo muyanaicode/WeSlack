@@ -2,7 +2,7 @@
 
 [package]
 name = "weslack-desktop"
-version = "0.1.0"
+version = "0.3.0"
 description = "WeSlack Tauri 2.0 Sidecar Desktop Host"
 edition = "2021"
 license = "MIT"

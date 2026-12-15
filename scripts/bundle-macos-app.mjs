@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   accessSync,
   chmodSync,
@@ -10,6 +11,8 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -20,7 +23,8 @@ const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const DIST_INDEX = join(ROOT, "dist", "index.html");
 const TAURI_DIR = join(ROOT, "src-tauri");
 const TAURI_BIN = join(TAURI_DIR, "target", "release", "weslack-desktop");
-const OTHER_ARCH_BIN = join(TAURI_DIR, "target", process.arch === "arm64" ? "x86_64-apple-darwin" : "aarch64-apple-darwin", "release", "weslack-desktop");
+const OTHER_ARCH_TRIPLE = process.arch === "arm64" ? "x86_64-apple-darwin" : "aarch64-apple-darwin";
+const OTHER_ARCH_BIN = join(TAURI_DIR, "target", OTHER_ARCH_TRIPLE, "release", "weslack-desktop");
 const VERSION = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
 const ICON_SRC = join(TAURI_DIR, "icons", "icon.png");
 const BUNDLE_DIR = join(TAURI_DIR, "target", "release", "bundle", "macos");
@@ -28,6 +32,8 @@ const APP_BUNDLE = join(BUNDLE_DIR, "WeSlack.app");
 
 const shouldInstall = process.argv.includes("--install");
 const skipBuild = process.argv.includes("--skip-build");
+const buildUniversal = process.argv.includes("--universal");
+const buildDmg = process.argv.includes("--dmg");
 
 if (!existsSync(DIST_INDEX)) {
   console.error("[bundle-macos-app] dist/index.html missing; run `npm run build` first.");
@@ -48,6 +54,23 @@ if (!skipBuild) {
     ],
     { cwd: ROOT, stdio: "inherit" },
   );
+  if (buildUniversal) {
+    execFileSync(
+      "cargo",
+      [
+        "build",
+        "--release",
+        "--target",
+        OTHER_ARCH_TRIPLE,
+        "--manifest-path",
+        join(TAURI_DIR, "Cargo.toml"),
+        "--features",
+        "tauri/custom-protocol",
+        "--offline",
+      ],
+      { cwd: ROOT, stdio: "inherit" },
+    );
+  }
 }
 
 if (!existsSync(TAURI_BIN)) {
@@ -63,12 +86,22 @@ mkdirSync(resourcesDir, { recursive: true });
 
 const destBin = join(macosDir, "weslack-desktop");
 let appBinary = TAURI_BIN;
+let isUniversal = false;
 if (existsSync(OTHER_ARCH_BIN)) {
-  const universalBin = join(TAURI_DIR, "target", "release", "weslack-desktop-universal");
-  execFileSync("/usr/bin/lipo", ["-create", TAURI_BIN, OTHER_ARCH_BIN, "-output", universalBin], {
-    stdio: "inherit",
-  });
-  appBinary = universalBin;
+  const freshCrossArch =
+    buildUniversal ||
+    Math.abs(statSync(OTHER_ARCH_BIN).mtimeMs - statSync(TAURI_BIN).mtimeMs) < 300_000;
+  if (freshCrossArch) {
+    const universalBin = join(TAURI_DIR, "target", "release", "weslack-desktop-universal");
+    execFileSync("/usr/bin/lipo", ["-create", TAURI_BIN, OTHER_ARCH_BIN, "-output", universalBin], {
+      stdio: "inherit",
+    });
+    appBinary = universalBin;
+    isUniversal = true;
+  }
+} else if (buildUniversal) {
+  console.error(`[bundle-macos-app] Universal requested but missing cross-arch binary: ${OTHER_ARCH_BIN}`);
+  process.exit(1);
 }
 copyFileSync(appBinary, destBin);
 chmodSync(destBin, 0o755);
@@ -203,6 +236,54 @@ if (shouldInstall) {
   }
 }
 
+let dmgPath = null;
+let dmgSha256 = null;
+const archTag = isUniversal ? "universal" : process.arch;
+if (buildDmg) {
+  dmgPath = join(BUNDLE_DIR, `WeSlack-${VERSION}-macos-${archTag}.dmg`);
+  rmSync(dmgPath, { force: true });
+  const stageDir = mkdtempSync(join(tmpdir(), "weslack-dmg-stage-"));
+  try {
+    cpSync(APP_BUNDLE, join(stageDir, "WeSlack.app"), { recursive: true });
+    symlinkSync("/Applications", join(stageDir, "Applications"));
+    execFileSync(
+      "/usr/bin/hdiutil",
+      [
+        "create",
+        "-volname",
+        `WeSlack ${VERSION}`,
+        "-srcfolder",
+        stageDir,
+        "-ov",
+        "-format",
+        "UDZO",
+        dmgPath,
+      ],
+      { stdio: "inherit" },
+    );
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+  execFileSync("/usr/bin/codesign", ["--force", "--sign", SIGN_IDENTITY, dmgPath], {
+    stdio: "inherit",
+  });
+  execFileSync("/usr/bin/hdiutil", ["verify", dmgPath], { stdio: "inherit" });
+  dmgSha256 = createHash("sha256").update(readFileSync(dmgPath)).digest("hex");
+}
+
 console.log(
-  JSON.stringify({ ok: true, bundlePath: APP_BUNDLE, installedPath, signingIdentity: SIGN_IDENTITY }, null, 2),
+  JSON.stringify(
+    {
+      ok: true,
+      version: VERSION,
+      arch: archTag,
+      bundlePath: APP_BUNDLE,
+      dmgPath,
+      dmgSha256,
+      installedPath,
+      signingIdentity: SIGN_IDENTITY,
+    },
+    null,
+    2,
+  ),
 );

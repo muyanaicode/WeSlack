@@ -4,9 +4,9 @@
 
 ## Official Links
 - Website: https://weslack.paibaowork.com/
-- macOS Download (v0.2.0): https://weslack.paibaowork.com/download/macos
+- macOS Download (v0.3.0): https://weslack.paibaowork.com/download/macos
 - GitHub Repository (MIT Open Source): https://github.com/muyanaicode/WeSlack
-- GitHub Releases: https://github.com/muyanaicode/WeSlack/releases/tag/v0.2.0
+- GitHub Releases: https://github.com/muyanaicode/WeSlack/releases/tag/v0.3.0
 
 ## Core Value
 - Read-only local ingestion for explicitly whitelisted WeChat work chats (text, offline voice transcription, local image text recognition, nested forwarded threads, attachments).

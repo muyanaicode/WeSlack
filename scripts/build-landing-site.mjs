@@ -16,8 +16,9 @@ const SITE_DIR = join(REPO_ROOT, "docs/site");
 const PUBLIC_DIR = join(SITE_DIR, "public");
 const ASSETS_DIR = join(PUBLIC_DIR, "assets");
 
-export const RELEASE_VERSION = "v0.2.0";
-export const RELEASE_ASSET_NAME = "WeSlack-0.2.0-macos-arm64.zip";
+const PKG_VERSION = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")).version;
+export const RELEASE_VERSION = `v${PKG_VERSION}`;
+export const RELEASE_ASSET_NAME = `WeSlack-${PKG_VERSION}-macos-universal.dmg`;
 export const SITE_ORIGIN = "https://weslack.paibaowork.com";
 export const GITHUB_REPO_URL = "https://github.com/muyanaicode/WeSlack";
 export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases/tag/${RELEASE_VERSION}`;

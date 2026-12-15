@@ -1,7 +1,7 @@
 {
   "name": "weslack",
   "private": true,
-  "version": "0.0.1",
+  "version": "0.3.0",
   "description": "WeSlack — 强绑定微信的本地优先 Personal Agent（全模态只读感知 · 长期记忆 · ACP 分身执行 · Tauri 2.0）",
   "type": "module",
   "scripts": {

@@ -2,6 +2,13 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-16 · WeSlack v0.3.0 Universal macOS DMG 正式发布与官网下载同步
+
+- **版本统一与原生 DMG 打包**：将 `package.json`、`Cargo.toml`、`src-tauri/Cargo.toml` 统一升至 `0.3.0`，升级 `scripts/bundle-macos-app.mjs` 支持 `--universal`（同步编译 `aarch64` + `x86_64` 并防旧跨架构产物误合）与 `--dmg`（生成含 `/Applications` 软链的 UDZO DMG、`WeSlack Local Signer` 签名、`hdiutil verify` 与 SHA-256 校验），`scripts/build-landing-site.mjs` 改为直接从 `package.json` 动态读取版本号。
+- **制品实测与门禁**：`npm test` 11/11、`lint-invariants` 0/19、`npm run build`、`lipo -archs`（`x86_64 arm64`）、`codesign --verify --deep --strict`、`hdiutil verify` 与只读挂载校验（`CFBundleShortVersionString = 0.3.0`、`Applications -> /Applications`）全部通过；制品 `WeSlack-0.3.0-macos-universal.dmg`（20 MB，SHA-256 `2c4ed57bff5091cff053864e1b813c9ded19a4541e5952e96dda000992527565`），本机 `/Applications/WeSlack.app` 已同步安装生效。
+- **发布与回滚锚**：即将发布 GitHub Release `v0.3.0`（Latest）并经 Vault 注入部署 `weslack.paibaowork.com` Worker 使 `/download/macos` 302 指向 `WeSlack-0.3.0-macos-universal.dmg`；如需回滚至上一版，执行 `gh release edit v0.2.0 --latest --repo muyanaicode/WeSlack` 并回退 `docs/site/worker.mjs` 至 `v0.2.0` 后重部署 Worker 即可。
+- **下一步**：持续在日常微信中实测主分身跨会话检索、近 48h 语音/截图静默感知与「文件传输助手」随身遥控闭环。
+
 ## 2026-12-16 · 真 Personal Agent（唯一主分身 · Chief of Staff）全链路重构与实库净化
 
 - **自我身份对齐、语感学习与实库大扫除**：新增 `crates/weslack-core/src/personal_brain.rs` 并打通 `proactive.rs` / `memory.rs` / `channels.rs` / `storage.rs` / `rpc.rs`（新增 `sanitize_personal_agent` / `filehelper_poll` RPC）；自动识别主理人身份（`fendou121` / `沐言AI`）、从 30 条真实消息习得空格短句口吻（彻底废除“收到 XXX，已登记安排处理”客服套话）、修复 `storage.rs` 200 行截断与 `update_proactive_item_status` 主键直查；实库备份 `.weslack-data/weslack.db.bak-20261216` 后净化：`AFTER_PENDING` 由 503/276 降至 28 条真实事项、`AFTER_SELF_REPLY` 68→0、100% 保留 `pinned`/`manual_notes`、清退 53 个噪声虚拟频道。

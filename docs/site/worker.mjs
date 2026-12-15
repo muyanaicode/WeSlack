@@ -1,6 +1,6 @@
-const RELEASE_TAG = "v0.2.0";
+const RELEASE_TAG = "v0.3.0";
 const GITHUB_REPO = "https://github.com/muyanaicode/WeSlack";
-const MACOS_DOWNLOAD_URL = `${GITHUB_REPO}/releases/download/${RELEASE_TAG}/WeSlack-0.2.0-macos-arm64.zip`;
+const MACOS_DOWNLOAD_URL = `${GITHUB_REPO}/releases/download/${RELEASE_TAG}/WeSlack-0.3.0-macos-universal.dmg`;
 
 function withSecurityHeaders(response, pathname) {
   const headers = new Headers(response.headers);
