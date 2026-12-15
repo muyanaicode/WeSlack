@@ -16,8 +16,9 @@ use weslack_core::models::{
 };
 use weslack_core::personal_brain::{
     company_run_to_proactive_item, enqueue_company_work_from_filehelper,
-    learn_owner_voice_profile, process_filehelper_remote_commands, reconcile_company_pending_items,
-    resolve_owner_identities, sanitize_personal_agent_database,
+    learn_owner_voice_profile, process_filehelper_remote_commands,
+    prune_ingested_filehelper_queue, reconcile_company_pending_items, resolve_owner_identities,
+    sanitize_personal_agent_database,
 };
 use weslack_core::proactive::{evaluate_ambient_watchdogs, evaluate_session_proactive_events};
 use weslack_core::storage::HybridStore;
@@ -481,8 +482,11 @@ fn daemon_tick_silently_transcribes_recent_voice_and_refreshes_open_card() {
 /// 4. 微信「文件传输助手（filehelper）」随身遥控指令 -> 主分身执行 -> 离席手机 Webhook 回传脱敏摘要。
 #[test]
 fn filehelper_remote_command_executes_in_chief_chat_and_delivers_mobile_webhook() {
+    // D-031 上行桥会把指令写入公司 auto-queue：测试必须隔离到临时目录，严禁污染真队列。
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("filehelper");
     let db = dir.join("weslack.db");
+    std::env::set_var("WESLACK_COMPANY_AUTO_QUEUE_DIR", dir.join("company-queue"));
     let now = 1_797_135_000i64;
 
     // 启动本机回环一次性 HTTP 监听，校验 weslack-filehelper-remote/v1 载荷
@@ -596,6 +600,7 @@ fn filehelper_remote_command_executes_in_chief_chat_and_delivers_mobile_webhook(
         turns.iter().any(|t| t.role == "agent" && !t.content.trim().is_empty()),
         "主分身对话应落库可执行回复"
     );
+    std::env::remove_var("WESLACK_COMPANY_AUTO_QUEUE_DIR");
 }
 
 /// 5. ACP 客户端方法 fs/read_text_file 直写 stdin 不死锁 + 防半途假完成自动续推 1 次 + 死进程驱逐重连。
@@ -740,6 +745,7 @@ fn security_family_hard_lock_and_acp_path_traversal_guards() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("security-guards");
     let db = dir.join("weslack.db");
+    std::env::set_var("WESLACK_COMPANY_AUTO_QUEUE_DIR", dir.join("company-queue"));
     let now = 1_797_140_000i64;
 
     {
@@ -945,6 +951,7 @@ done
         std::thread::sleep(Duration::from_millis(60));
     }
     std::env::remove_var("WESLACK_AGENTS_CONFIG");
+    std::env::remove_var("WESLACK_COMPANY_AUTO_QUEUE_DIR");
     assert!(!escaped_target.exists(), "fs/write_text_file 不得通过 `..` 穿越到 cwd 外");
     assert!(
         final_body.contains("W=-32001|R=-32001"),
@@ -999,6 +1006,52 @@ fn filehelper_command_enqueues_into_company_auto_queue_idempotently() {
     assert_eq!(files_after, 1, "重复入队不得新增文件");
 
     std::env::remove_var("WESLACK_COMPANY_AUTO_QUEUE_DIR");
+}
+
+/// D-031 队列卫生：已被公司消费的 ws-filehelper 文件必须归档，未消费的绝不移动（防挤占前 20 名额）。
+#[test]
+fn ingested_filehelper_queue_files_are_archived() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("company-prune");
+    let queue_dir = dir.join("auto-queue");
+    let runtime_dir = dir.join("runtime");
+    std::fs::create_dir_all(&queue_dir).expect("queue dir");
+    std::fs::create_dir_all(&runtime_dir).expect("runtime dir");
+    std::env::set_var("WESLACK_COMPANY_AUTO_QUEUE_DIR", &queue_dir);
+    std::env::set_var("COMPANY_RUNTIME_DIR", &runtime_dir);
+
+    std::fs::write(
+        queue_dir.join("ws-filehelper-ingested-1.json"),
+        r#"{"dedup_key":"ws-filehelper-ingested-1","objective":"已消费"}"#,
+    )
+    .expect("ingested file");
+    std::fs::write(
+        queue_dir.join("ws-filehelper-pending-1.json"),
+        r#"{"dedup_key":"ws-filehelper-pending-1","objective":"未消费"}"#,
+    )
+    .expect("pending file");
+    {
+        let conn = Connection::open(runtime_dir.join("company_daemon.db")).expect("company db");
+        conn.execute_batch(
+            "CREATE TABLE work_items (id INTEGER PRIMARY KEY, dedup_key TEXT NOT NULL);
+             INSERT INTO work_items(dedup_key) VALUES ('ws-filehelper-ingested-1');",
+        )
+        .expect("seed work item");
+    }
+
+    let moved = prune_ingested_filehelper_queue();
+    assert_eq!(moved, 1, "仅已消费文件应被归档");
+    assert!(queue_dir
+        .join("processed")
+        .join("ws-filehelper-ingested-1.json")
+        .exists());
+    assert!(
+        queue_dir.join("ws-filehelper-pending-1.json").exists(),
+        "未消费文件必须留在队列等待公司消费"
+    );
+
+    std::env::remove_var("WESLACK_COMPANY_AUTO_QUEUE_DIR");
+    std::env::remove_var("COMPANY_RUNTIME_DIR");
 }
 
 /// D-031 下行同步：awaiting_human 运行成卡、已办结仍待批时重置 Pending、离集卡置 AutoResolved。

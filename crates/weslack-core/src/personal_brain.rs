@@ -1240,6 +1240,19 @@ pub fn company_auto_queue_dir() -> PathBuf {
     ))
 }
 
+fn company_runtime_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("COMPANY_RUNTIME_DIR") {
+        let clean = v.trim().to_string();
+        if !clean.is_empty() {
+            return PathBuf::from(clean);
+        }
+    }
+    PathBuf::from(format!(
+        "{}/.agents/company/runtime",
+        home_dir_string()
+    ))
+}
+
 fn company_daemon_base_url() -> String {
     let v = std::env::var("WESLACK_LOCAL_DAEMON_URL")
         .unwrap_or_default()
@@ -1349,11 +1362,17 @@ fn spawn_company_daemon_tick() {
     if !Path::new(&script).exists() {
         return;
     }
-    let python = if Path::new("/opt/homebrew/bin/python3").exists() {
-        "/opt/homebrew/bin/python3".to_string()
-    } else {
-        "python3".to_string()
-    };
+    // company_daemon 依赖 numpy 等站点包，必须用 launchd 同款解释器；/opt/homebrew/bin/python3 会 ModuleNotFound。
+    let candidates = [
+        "/opt/homebrew/opt/python@3.11/bin/python3.11",
+        "/opt/homebrew/bin/python3.11",
+        "/opt/homebrew/bin/python3",
+    ];
+    let python = candidates
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "python3".to_string());
     let _ = Command::new(&python)
         .arg(&script)
         .args(["--tick", "--sync-console", "--daemon-url"])
@@ -1429,6 +1448,60 @@ pub fn company_run_to_proactive_item(run: &Value, now_ts: i64) -> Option<Proacti
     })
 }
 
+/// 清理已被公司消费的 ws-filehelper 队列文件（对齐 Python 桥 prune_ingested_auto_queue）：
+/// 仅当 company_daemon.db 已有同 dedup_key 工单才移入 processed/；未消费或库不可达一律保留，
+/// 防止队列文件无界增长挤占 auto-queue 前 20 个读取名额（company_daemon 按文件名排序取前 20）。
+pub fn prune_ingested_filehelper_queue() -> usize {
+    let dir = company_auto_queue_dir();
+    if !dir.is_dir() {
+        return 0;
+    }
+    let db_path = company_runtime_dir().join("company_daemon.db");
+    if !db_path.is_file() {
+        return 0;
+    }
+    let conn = match rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    let processed = dir.join("processed");
+    let mut moved = 0usize;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("ws-filehelper-") || !name.ends_with(".json") {
+            continue;
+        }
+        let dedup_key = name.trim_end_matches(".json").to_string();
+        let ingested: bool = conn
+            .query_row(
+                "SELECT 1 FROM work_items WHERE dedup_key = ?1 LIMIT 1",
+                rusqlite::params![dedup_key],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if !ingested {
+            continue;
+        }
+        if std::fs::create_dir_all(&processed).is_err() {
+            continue;
+        }
+        if std::fs::rename(&path, processed.join(name)).is_ok() {
+            moved += 1;
+        }
+    }
+    moved
+}
+
 /// 待拍板对账（无网络）：新运行入卡、仍待批的已办结卡重置 Pending（裁决未落工厂时自愈）、
 /// 已离开待批集的卡置 AutoResolved。真源在工厂运行状态，本函数只是视图对齐。
 pub fn reconcile_company_pending_items(
@@ -1475,6 +1548,8 @@ pub fn reconcile_company_pending_items(
 
 /// 拉取本机工厂 awaiting_human 运行并对账进分身待拍板流。工厂不可达/无令牌时静默跳过（返回 0）。
 pub fn sync_company_pending_approvals(db_path: &Path, now_ts: i64) -> Result<usize> {
+    // 已消费的 ws-filehelper 队列文件先归档，避免挤占 auto-queue 前 20 个名额。
+    let _ = prune_ingested_filehelper_queue();
     let token = company_daemon_token();
     if token.is_empty() {
         return Ok(0);
