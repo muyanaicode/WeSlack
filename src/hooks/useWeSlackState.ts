@@ -631,6 +631,15 @@ export function useWeSlackState() {
         : action === "done"
           ? "已标记办妥"
           : "已移出待办";
+    // 公司待批卡的裁决已 POST 到工厂，不可撤销；不展示假「撤销」。
+    const isCompanyDecision =
+      proactiveItems.some(
+        (item) => item.item_id === itemId && item.dedup_key.startsWith("company-run:"),
+      ) && (action === "done" || action === "dismiss");
+    if (isCompanyDecision) {
+      pushToast(label);
+      return;
+    }
     pushToast(label, {
       label: "撤销",
       onUndo: () => {

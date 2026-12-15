@@ -15,8 +15,8 @@ use weslack_core::models::{
     ProactiveStatus, RawChatMessage, CHIEF_OF_STAFF_CHAT_ID,
 };
 use weslack_core::personal_brain::{
-    company_run_to_proactive_item, enqueue_company_work_from_filehelper,
-    learn_owner_voice_profile, process_filehelper_remote_commands,
+    company_run_to_proactive_item, decide_company_run, enqueue_company_work_from_filehelper,
+    learn_owner_voice_profile, looks_like_company_intent, process_filehelper_remote_commands,
     prune_ingested_filehelper_queue, reconcile_company_pending_items, resolve_owner_identities,
     sanitize_personal_agent_database,
 };
@@ -26,6 +26,46 @@ use weslack_core::wechat_voice::wrap_s16le_pcm_as_wav;
 
 /// 本文件多条用例会改写进程级环境变量，必须串行隔离。
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// 测试隔离：拦住真实公司运行时（队列、daemon token、工厂 URL、tick 子进程），Drop 时恢复环境。
+/// 任何断言 panic 都不会把真实队列/守护进程暴露给同进程后续测试。
+struct CompanyEnvIsolation {
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl CompanyEnvIsolation {
+    fn new(base: &std::path::Path) -> Self {
+        const KEYS: [&str; 5] = [
+            "WESLACK_COMPANY_AUTO_QUEUE_DIR",
+            "COMPANY_RUNTIME_DIR",
+            "WESLACK_LOCAL_DAEMON_URL",
+            "WESLACK_LOCAL_DAEMON_TOKEN",
+            "WESLACK_COMPANY_DAEMON_SCRIPT",
+        ];
+        let prev = KEYS
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect::<Vec<_>>();
+        std::env::set_var("WESLACK_COMPANY_AUTO_QUEUE_DIR", base.join("company-queue"));
+        std::env::set_var("COMPANY_RUNTIME_DIR", base.join("company-runtime"));
+        std::env::set_var("WESLACK_LOCAL_DAEMON_URL", "http://127.0.0.1:1");
+        std::env::set_var("WESLACK_LOCAL_DAEMON_TOKEN", "test-token");
+        // tick 子进程替换为 /usr/bin/true：绝不能从测试里拉起真实 company_daemon。
+        std::env::set_var("WESLACK_COMPANY_DAEMON_SCRIPT", "/usr/bin/true");
+        Self { prev }
+    }
+}
+
+impl Drop for CompanyEnvIsolation {
+    fn drop(&mut self) {
+        for (k, v) in self.prev.drain(..) {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -367,6 +407,7 @@ fn sanitize_purges_community_spam_and_garbage_memories_while_preserving_user_edi
 fn daemon_tick_silently_transcribes_recent_voice_and_refreshes_open_card() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("daemon-voice");
+    let _company = CompanyEnvIsolation::new(&dir);
     let db = dir.join("weslack.db");
     let dec_dir = dir.join("vault-decrypted");
     let msg_dir = dec_dir.join("message");
@@ -482,11 +523,11 @@ fn daemon_tick_silently_transcribes_recent_voice_and_refreshes_open_card() {
 /// 4. 微信「文件传输助手（filehelper）」随身遥控指令 -> 主分身执行 -> 离席手机 Webhook 回传脱敏摘要。
 #[test]
 fn filehelper_remote_command_executes_in_chief_chat_and_delivers_mobile_webhook() {
-    // D-031 上行桥会把指令写入公司 auto-queue：测试必须隔离到临时目录，严禁污染真队列。
+    // D-031 上行桥会把指令写入公司 auto-queue：测试必须隔离到临时目录，严禁污染真队列/拉起真守护。
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("filehelper");
+    let _company = CompanyEnvIsolation::new(&dir);
     let db = dir.join("weslack.db");
-    std::env::set_var("WESLACK_COMPANY_AUTO_QUEUE_DIR", dir.join("company-queue"));
     let now = 1_797_135_000i64;
 
     // 启动本机回环一次性 HTTP 监听，校验 weslack-filehelper-remote/v1 载荷
@@ -600,7 +641,6 @@ fn filehelper_remote_command_executes_in_chief_chat_and_delivers_mobile_webhook(
         turns.iter().any(|t| t.role == "agent" && !t.content.trim().is_empty()),
         "主分身对话应落库可执行回复"
     );
-    std::env::remove_var("WESLACK_COMPANY_AUTO_QUEUE_DIR");
 }
 
 /// 5. ACP 客户端方法 fs/read_text_file 直写 stdin 不死锁 + 防半途假完成自动续推 1 次 + 死进程驱逐重连。
@@ -744,8 +784,8 @@ done
 fn security_family_hard_lock_and_acp_path_traversal_guards() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("security-guards");
+    let _company = CompanyEnvIsolation::new(&dir);
     let db = dir.join("weslack.db");
-    std::env::set_var("WESLACK_COMPANY_AUTO_QUEUE_DIR", dir.join("company-queue"));
     let now = 1_797_140_000i64;
 
     {
@@ -951,7 +991,6 @@ done
         std::thread::sleep(Duration::from_millis(60));
     }
     std::env::remove_var("WESLACK_AGENTS_CONFIG");
-    std::env::remove_var("WESLACK_COMPANY_AUTO_QUEUE_DIR");
     assert!(!escaped_target.exists(), "fs/write_text_file 不得通过 `..` 穿越到 cwd 外");
     assert!(
         final_body.contains("W=-32001|R=-32001"),
@@ -964,8 +1003,8 @@ done
 fn filehelper_command_enqueues_into_company_auto_queue_idempotently() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("company-queue");
-    let queue_dir = dir.join("auto-queue");
-    std::env::set_var("WESLACK_COMPANY_AUTO_QUEUE_DIR", &queue_dir);
+    let _company = CompanyEnvIsolation::new(&dir);
+    let queue_dir = dir.join("company-queue");
 
     let ok = enqueue_company_work_from_filehelper(
         "filehelper/msg 2026-12-16/1",
@@ -1005,7 +1044,6 @@ fn filehelper_command_enqueues_into_company_auto_queue_idempotently() {
         .count();
     assert_eq!(files_after, 1, "重复入队不得新增文件");
 
-    std::env::remove_var("WESLACK_COMPANY_AUTO_QUEUE_DIR");
 }
 
 /// D-031 队列卫生：已被公司消费的 ws-filehelper 文件必须归档，未消费的绝不移动（防挤占前 20 名额）。
@@ -1017,6 +1055,7 @@ fn ingested_filehelper_queue_files_are_archived() {
     let runtime_dir = dir.join("runtime");
     std::fs::create_dir_all(&queue_dir).expect("queue dir");
     std::fs::create_dir_all(&runtime_dir).expect("runtime dir");
+    let _company = CompanyEnvIsolation::new(&dir);
     std::env::set_var("WESLACK_COMPANY_AUTO_QUEUE_DIR", &queue_dir);
     std::env::set_var("COMPANY_RUNTIME_DIR", &runtime_dir);
 
@@ -1050,8 +1089,6 @@ fn ingested_filehelper_queue_files_are_archived() {
         "未消费文件必须留在队列等待公司消费"
     );
 
-    std::env::remove_var("WESLACK_COMPANY_AUTO_QUEUE_DIR");
-    std::env::remove_var("COMPANY_RUNTIME_DIR");
 }
 
 /// D-031 下行同步：awaiting_human 运行成卡、已办结仍待批时重置 Pending、离集卡置 AutoResolved。
@@ -1074,7 +1111,7 @@ fn company_pending_sync_reconciles_proactive_items() {
 
     // 当前工厂待批集只剩 run_done1。
     let fresh_item = company_run_to_proactive_item(&done_run, now).expect("mapper fresh");
-    let touched = reconcile_company_pending_items(&store, &[fresh_item]).expect("reconcile");
+    let touched = reconcile_company_pending_items(&store, &[fresh_item], true).expect("reconcile");
     assert!(touched >= 2, "应至少重置 1 张 + 消解 1 张，实际 touched={touched}");
 
     let items = store
@@ -1098,4 +1135,156 @@ fn company_pending_sync_reconciles_proactive_items() {
     // 映射器纪律：非待批/无 run_id 不成卡。
     assert!(company_run_to_proactive_item(&json!({"run_id":"r1","status":"running"}), now).is_none());
     assert!(company_run_to_proactive_item(&json!({"status":"awaiting_human"}), now).is_none());
+}
+
+
+/// D-031 隐私与安全边界：私密问答不得入公司队列；公司指令必须先脱敏、写 0600。
+#[test]
+fn company_bridge_gates_intent_redacts_and_locks_file_mode() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("company-privacy");
+    let _company = CompanyEnvIsolation::new(&dir);
+    let queue_dir = dir.join("company-queue");
+
+    assert!(!looks_like_company_intent("帮我查下白汶艳发来的个税申报截止时间"));
+    assert!(looks_like_company_intent("公司：生成今日双域狗粮简报"));
+    assert!(looks_like_company_intent("交给公司 修复发布流程"));
+    assert!(!looks_like_company_intent(""));
+
+    let ok = enqueue_company_work_from_filehelper(
+        "fh-privacy-1",
+        "公司：用 sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345 调接口，联系人 13800138000",
+    );
+    assert!(ok);
+    let file = queue_dir.join("ws-filehelper-fh-privacy-1.json");
+    assert!(file.exists(), "公司意图指令应入队");
+    let raw = std::fs::read_to_string(&file).expect("read queue");
+    assert!(!raw.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"), "密钥必须脱敏后入队：{raw}");
+    assert!(!raw.contains("13800138000"), "手机号必须脱敏后入队：{raw}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "队列文件权限必须为 0600，实际 {mode:o}");
+    }
+}
+
+/// D-031 归档后幂等：文件已进 processed/ 时同 msg_id 重放不得再次入队/再次触发 tick。
+#[test]
+fn archived_queue_file_keeps_enqueue_idempotent() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("company-idempotent");
+    let _company = CompanyEnvIsolation::new(&dir);
+    let queue_dir = dir.join("company-queue");
+
+    assert!(enqueue_company_work_from_filehelper("fh-arch-1", "公司：生成简报"));
+    let file = queue_dir.join("ws-filehelper-fh-arch-1.json");
+    let processed = queue_dir.join("processed");
+    std::fs::create_dir_all(&processed).expect("processed dir");
+    std::fs::rename(&file, processed.join("ws-filehelper-fh-arch-1.json")).expect("archive");
+
+    assert!(enqueue_company_work_from_filehelper("fh-arch-1", "公司：生成简报"));
+    assert!(
+        !file.exists(),
+        "已归档的同 msg_id 重放不得重新落盘（否则每次重放都会拉起一轮真实 tick）"
+    );
+}
+
+/// D-031 滑窗安全阀与延后卡：列表疑似截断时不许推断关单；Snoozed 也要能被对账为 AutoResolved。
+#[test]
+fn company_reconcile_respects_window_and_snoozed() {
+    let dir = temp_dir("company-window");
+    let db = dir.join("weslack.db");
+    let now = 1_797_210_000i64;
+    let store = HybridStore::open(&db).expect("open store");
+    let run = json!({"run_id":"run_snoozed1","status":"awaiting_human","objective":"待批","approval":{"title":"待批"}});
+    let mut item = company_run_to_proactive_item(&run, now).expect("mapper");
+    item.status = ProactiveStatus::Snoozed;
+    store.upsert_proactive_item(&item, &[]).expect("seed snoozed");
+
+    reconcile_company_pending_items(&store, &[], false).expect("reconcile saturated");
+    let status = store
+        .list_proactive_items(None, true, 10)
+        .expect("list")
+        .into_iter()
+        .find(|i| i.dedup_key == "company-run:run_snoozed1")
+        .map(|i| i.status)
+        .expect("item");
+    assert_eq!(status, ProactiveStatus::Snoozed, "饱和窗口不得误置 AutoResolved");
+
+    reconcile_company_pending_items(&store, &[], true).expect("reconcile full");
+    let status = store
+        .list_proactive_items(None, true, 10)
+        .expect("list")
+        .into_iter()
+        .find(|i| i.dedup_key == "company-run:run_snoozed1")
+        .map(|i| i.status)
+        .expect("item");
+    assert_eq!(status, ProactiveStatus::AutoResolved);
+}
+
+/// D-031 陈旧归档豁免：company-run 卡不得被 7 天归档器误杀（待批真源在工厂）。
+#[test]
+fn company_cards_are_exempt_from_stale_archiving() {
+    let dir = temp_dir("company-stale");
+    let db = dir.join("weslack.db");
+    let old = 1_796_000_000i64;
+    let store = HybridStore::open(&db).expect("open store");
+    let run = json!({"run_id":"run_old1","status":"awaiting_human","objective":"旧待批","approval":{"title":"旧待批"}});
+    let item = company_run_to_proactive_item(&run, old).expect("mapper");
+    store.upsert_proactive_item(&item, &[]).expect("seed old company card");
+    let human = ProactiveItem {
+        item_id: "pi-human-old".to_string(),
+        dedup_key: "human-old".to_string(),
+        kind: ProactiveKind::FollowupNudge,
+        circle: CircleTier::CustomerDelivery,
+        priority: ProactivePriority::P2Digest,
+        status: ProactiveStatus::Pending,
+        session_id: "wxid_x".to_string(),
+        session_title: "旧会话".to_string(),
+        title: "旧人类待办".to_string(),
+        summary: String::new(),
+        evidence_excerpt: String::new(),
+        suggested_reply: String::new(),
+        matched_materials: Vec::new(),
+        subscription_id: None,
+        due_at_ts: None,
+        remind_at_ts: None,
+        notified_at_ts: None,
+        created_at_ts: old,
+        updated_at_ts: old,
+    };
+    store.upsert_proactive_item(&human, &[]).expect("seed human");
+
+    let changed = store
+        .archive_stale_proactive_items(old + 7 * 86400)
+        .expect("archive stale");
+    assert_eq!(changed, 1, "只应归档人类陈旧项");
+    let items = store.list_proactive_items(None, true, 10).expect("list");
+    let company_status = items
+        .iter()
+        .find(|i| i.dedup_key == "company-run:run_old1")
+        .map(|i| &i.status)
+        .expect("company card");
+    assert_eq!(
+        company_status,
+        &ProactiveStatus::Pending,
+        "company-run 待批卡必须豁免陈旧归档"
+    );
+}
+
+/// D-031 裁决入参防线：空/非法 run_id 与缺令牌一律 Err，绝不返回假成功。
+#[test]
+fn decide_company_run_rejects_empty_ids_and_missing_token() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(decide_company_run("", true).is_err());
+    assert!(decide_company_run("../../etc/passwd", true).is_err());
+    std::env::remove_var("WESLACK_LOCAL_DAEMON_TOKEN");
+    let empty_runtime = temp_dir("decide-token");
+    std::env::set_var("COMPANY_RUNTIME_DIR", &empty_runtime);
+    let err = decide_company_run("run_abc123", true).expect_err("missing token must error");
+    assert!(
+        err.to_string().contains("missing_local_daemon_token"),
+        "缺令牌必须显式报错，实际：{err}"
+    );
 }

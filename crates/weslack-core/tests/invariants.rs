@@ -20,6 +20,44 @@ use weslack_core::provider_config::{to_public_settings, update_provider_config_a
 use weslack_core::rpc::dispatch_rpc;
 use weslack_core::storage::HybridStore;
 
+/// 测试隔离：拦住真实公司运行时（队列 / daemon token / 工厂 URL / tick 子进程），Drop 时恢复。
+struct CompanyEnvGuard {
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl CompanyEnvGuard {
+    fn new(base: &std::path::Path) -> Self {
+        const KEYS: [&str; 5] = [
+            "WESLACK_COMPANY_AUTO_QUEUE_DIR",
+            "COMPANY_RUNTIME_DIR",
+            "WESLACK_LOCAL_DAEMON_URL",
+            "WESLACK_LOCAL_DAEMON_TOKEN",
+            "WESLACK_COMPANY_DAEMON_SCRIPT",
+        ];
+        let prev = KEYS
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect::<Vec<_>>();
+        std::env::set_var("WESLACK_COMPANY_AUTO_QUEUE_DIR", base.join("company-queue"));
+        std::env::set_var("COMPANY_RUNTIME_DIR", base.join("company-runtime"));
+        std::env::set_var("WESLACK_LOCAL_DAEMON_URL", "http://127.0.0.1:1");
+        std::env::set_var("WESLACK_LOCAL_DAEMON_TOKEN", "test-token");
+        std::env::set_var("WESLACK_COMPANY_DAEMON_SCRIPT", "/usr/bin/true");
+        Self { prev }
+    }
+}
+
+impl Drop for CompanyEnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in self.prev.drain(..) {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
 fn collect_object_keys(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::Object(map) => {
@@ -381,6 +419,7 @@ fn invariant_family_inner_circle_blocks_all_external_business_exports() {
 #[test]
 fn invariant_proactive_daemon_never_ingests_or_notifies_unwhitelisted_sessions() {
     let dir = temp_dir("daemon-optin");
+    let _company = CompanyEnvGuard::new(&dir);
     let db_path = dir.join("weslack.db");
     let store = HybridStore::open(&db_path).expect("open store");
     store

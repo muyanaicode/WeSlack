@@ -486,6 +486,7 @@ pub fn sanitize_personal_agent_database(
             false
         };
         let stale_routine = item.circle != CircleTier::FamilyInner
+            && !item.dedup_key.starts_with("company-run:")
             && item.due_at_ts.map(|d| d < now_ts - 86400).unwrap_or(true)
             && now_ts.saturating_sub(item.created_at_ts) > 3 * 86400;
 
@@ -1159,9 +1160,10 @@ pub fn process_filehelper_remote_commands(
         };
         let _ = store.upsert_proactive_item(&item, &[]);
 
-        // D-031 上行桥：同一指令文件化写入公司 auto-queue（best-effort，失败不影响本地回执；
-        // 定时巡检的 company_daemon 也会消费已落盘文件）。写成功才尽力触发一轮 tick 加速。
-        let company_queued = enqueue_company_work_from_filehelper(&msg_id, &command_text);
+        // D-031 上行桥：只有显式「对公司」的指令才文件化写入公司 auto-queue（普通私密问答不出个人层）；
+        // 入队函数内部强制脱敏 + 0600 原子写。写成功才尽力触发一轮 tick 加速。
+        let company_queued = looks_like_company_intent(&command_text)
+            && enqueue_company_work_from_filehelper(&msg_id, &command_text);
         if company_queued {
             spawn_company_daemon_tick();
         }
@@ -1205,6 +1207,8 @@ pub fn process_filehelper_remote_commands(
     if max_rowid > cursor {
         store.engine_set(FILEHELPER_CURSOR_KEY, &max_rowid.to_string())?;
     }
+    // 手动 filehelper_poll 路径也要归档已消费队列，避免只靠 daemon tick 时无界增长。
+    let _ = prune_ingested_filehelper_queue();
     Ok(receipts)
 }
 
@@ -1261,7 +1265,13 @@ fn company_daemon_base_url() -> String {
     if v.is_empty() {
         DEFAULT_LOCAL_DAEMON_URL.to_string()
     } else {
-        v.trim_end_matches('/').to_string()
+        let clean = v.trim_end_matches('/').to_string();
+        // 令牌只允许发往本机回环；WESLACK_LOCAL_DAEMON_URL 被改成非回环时回退默认值。
+        if crate::security::is_loopback_url(&clean, false) {
+            clean
+        } else {
+            DEFAULT_LOCAL_DAEMON_URL.to_string()
+        }
     }
 }
 
@@ -1272,10 +1282,7 @@ fn company_daemon_token() -> String {
             return clean;
         }
     }
-    let token_path = PathBuf::from(format!(
-        "{}/.agents/company/runtime/local-daemon/daemon.token",
-        home_dir_string()
-    ));
+    let token_path = company_runtime_dir().join("local-daemon").join("daemon.token");
     std::fs::read_to_string(&token_path)
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
@@ -1301,10 +1308,25 @@ fn sanitize_queue_token(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// 把一条 filehelper 随身指令写入公司 auto-queue（原子写：临时文件 + rename；同 dedup 不重复落盘）。
-/// kind 固定 dogfood_growth_draft（D-019 三类真实 Work 之一，与 Telegram 桥 tg-lcmd 同口径）。
+/// 是否为公司意图指令（防把私密问答/截图 OCR 全量灌进公司队列）：
+/// 必须是显式对公司的指令前缀，普通 personal 问答只留在个人层。
+pub fn looks_like_company_intent(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    ["公司", "#公司", "交给公司", "让公司", "工厂", "ai native", "company:"]
+        .iter()
+        .any(|m| lower.starts_with(m))
+}
+
+static QUEUE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 把一条 filehelper 随身指令写入公司 auto-queue（原子写：0600 临时文件 + rename；同 dedup 不重复落盘）。
+/// 入队前强制脱敏（redact_sensitive_for_llm），kind 固定 dogfood_growth_draft（D-019 三类真实 Work 之一）。
 pub fn enqueue_company_work_from_filehelper(msg_id: &str, command_text: &str) -> bool {
-    let objective = command_text.trim();
+    let objective = redact_sensitive_for_llm(command_text);
+    let objective = objective.trim();
     if objective.is_empty() {
         return false;
     }
@@ -1317,7 +1339,8 @@ pub fn enqueue_company_work_from_filehelper(msg_id: &str, command_text: &str) ->
     }
     let dedup_key = format!("ws-filehelper-{}", sanitize_queue_token(msg_id, 64));
     let target = dir.join(format!("{dedup_key}.json"));
-    if target.exists() {
+    // 幂等：仍在队列、已被公司归档 processed/、或公司库已有工单，均视为已入队，避免重放再触发 tick。
+    if target.exists() || dir.join("processed").join(format!("{dedup_key}.json")).exists() {
         return true;
     }
     let doc = json!({
@@ -1335,12 +1358,33 @@ pub fn enqueue_company_work_from_filehelper(msg_id: &str, command_text: &str) ->
             "message_id": msg_id,
         },
     });
-    let tmp = dir.join(format!(".{dedup_key}.tmp-{}", std::process::id()));
-    let body = format!("{}\n", doc.to_string());
-    if std::fs::write(&tmp, body).is_err() {
-        return false;
-    }
-    if std::fs::rename(&tmp, &target).is_err() {
+    let seq = QUEUE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{dedup_key}.tmp-{}-{}",
+        std::process::id(),
+        seq
+    ));
+    let body = format!("{}\n", doc);
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp);
         return target.exists();
     }
@@ -1499,14 +1543,46 @@ pub fn prune_ingested_filehelper_queue() -> usize {
             moved += 1;
         }
     }
+    cap_processed_queue(&processed, PROCESSED_KEEP_MAX);
     moved
+}
+
+/// `processed/` 保留上限：只留最近 N 个归档文件，防止无界增长（按修改时间淘汰最旧）。
+const PROCESSED_KEEP_MAX: usize = 200;
+
+fn cap_processed_queue(dir: &std::path::Path, keep: usize) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str())?;
+            if !name.ends_with(".json") {
+                return None;
+            }
+            let mtime = entry.metadata().ok()?.modified().ok()?;
+            Some((mtime, path))
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    for (_, path) in files.iter().take(files.len() - keep) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// 待拍板对账（无网络）：新运行入卡、仍待批的已办结卡重置 Pending（裁决未落工厂时自愈）、
 /// 已离开待批集的卡置 AutoResolved。真源在工厂运行状态，本函数只是视图对齐。
+/// `allow_auto_resolve=false`（工厂列表疑似截断）时只增/自愈，不做「消失即关单」推断。
 pub fn reconcile_company_pending_items(
     store: &HybridStore,
     items: &[ProactiveItem],
+    allow_auto_resolve: bool,
 ) -> Result<usize> {
     let mut touched = 0usize;
     let pending_dedups: HashSet<String> = items.iter().map(|i| i.dedup_key.clone()).collect();
@@ -1535,8 +1611,12 @@ pub fn reconcile_company_pending_items(
         }
     }
     for ex in &existing {
-        if ex.dedup_key.starts_with(COMPANY_RUN_DEDUP_PREFIX)
-            && matches!(ex.status, ProactiveStatus::Pending | ProactiveStatus::Notified)
+        if allow_auto_resolve
+            && ex.dedup_key.starts_with(COMPANY_RUN_DEDUP_PREFIX)
+            && matches!(
+                ex.status,
+                ProactiveStatus::Pending | ProactiveStatus::Notified | ProactiveStatus::Snoozed
+            )
             && !pending_dedups.contains(&ex.dedup_key)
         {
             store.update_proactive_item_status(&ex.item_id, ProactiveStatus::AutoResolved, None)?;
@@ -1554,7 +1634,7 @@ pub fn sync_company_pending_approvals(db_path: &Path, now_ts: i64) -> Result<usi
     if token.is_empty() {
         return Ok(0);
     }
-    let url = format!("{}/v1/runs?limit=25", company_daemon_base_url());
+    let url = format!("{}/v1/runs?limit=50", company_daemon_base_url());
     let agent = company_http_agent();
     let resp = match agent.get(&url).set("Authorization", &format!("Bearer {token}")).call() {
         Ok(r) => r,
@@ -1570,23 +1650,35 @@ pub fn sync_company_pending_approvals(db_path: &Path, now_ts: i64) -> Result<usi
     let Some(runs) = data.as_array() else {
         return Ok(0);
     };
+    // 滑窗安全阀：返回条数达到上限说明列表可能截断（待批运行可能不在本页），
+    // 此时绝不把「本页没出现」推断为「工厂已关单」，避免误置 AutoResolved。
+    let saturated = runs.len() >= 50;
     let items: Vec<ProactiveItem> = runs
         .iter()
         .filter_map(|run| company_run_to_proactive_item(run, now_ts))
         .collect();
     let store = HybridStore::open(db_path)?;
-    reconcile_company_pending_items(&store, &items)
+    reconcile_company_pending_items(&store, &items, !saturated)
 }
 
 /// 在分身侧办妥/忽略公司待批卡后，回写工厂裁决（与 Telegram 桥同一 HTTP 契约）。
 pub fn decide_company_run(run_id: &str, approve: bool) -> Result<String> {
     let run_id = run_id.trim();
     if run_id.is_empty() {
-        return Ok("missing_run_id".to_string());
+        return Err(WeSlackError::InvalidInput("missing_run_id".to_string()));
+    }
+    if run_id.len() > 80
+        || !run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(WeSlackError::InvalidInput("invalid_run_id".to_string()));
     }
     let token = company_daemon_token();
     if token.is_empty() {
-        return Ok("missing_local_daemon_token".to_string());
+        return Err(WeSlackError::McpSourceOffline(
+            "missing_local_daemon_token".to_string(),
+        ));
     }
     let base = company_daemon_base_url();
     let agent = company_http_agent();

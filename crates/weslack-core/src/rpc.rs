@@ -1145,6 +1145,29 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let item_id = req_str(params, "item_id")?;
             let action = req_str(params, "action")?;
             let now_ts = chrono::Utc::now().timestamp();
+            // D-031 下行桥回程：公司待批卡先向工厂裁决，成功后才落本地状态（失败保持原状，绝不假办妥）；
+            // snooze 不裁决。
+            let dedup_key = store.proactive_item_dedup_key(&item_id)?;
+            let mut company_decision: Option<serde_json::Value> = None;
+            if dedup_key
+                .as_deref()
+                .map(|d| d.starts_with("company-run:"))
+                .unwrap_or(false)
+                && matches!(action.as_str(), "done" | "dismiss")
+            {
+                let run_id = dedup_key
+                    .as_deref()
+                    .and_then(|d| d.strip_prefix("company-run:"))
+                    .unwrap_or("")
+                    .to_string();
+                let approve = action == "done";
+                let note = crate::personal_brain::decide_company_run(&run_id, approve)?;
+                company_decision = Some(json!({
+                    "ok": true,
+                    "run_id": run_id,
+                    "note": note,
+                }));
+            }
             let updated = match action.as_str() {
                 "done" => store.update_proactive_item_status(&item_id, ProactiveStatus::Done, None)?,
                 "dismiss" => {
@@ -1169,34 +1192,6 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     )))
                 }
             };
-            // D-031 下行桥回程：公司待批卡办妥/忽略即回写工厂裁决（snooze 不裁决）。
-            let mut company_decision: Option<serde_json::Value> = None;
-            if updated.dedup_key.starts_with("company-run:")
-                && matches!(action.as_str(), "done" | "dismiss")
-            {
-                let run_id = updated
-                    .dedup_key
-                    .strip_prefix("company-run:")
-                    .unwrap_or("")
-                    .to_string();
-                let approve = action == "done";
-                match crate::personal_brain::decide_company_run(&run_id, approve) {
-                    Ok(note) => {
-                        company_decision = Some(json!({
-                            "ok": true,
-                            "run_id": run_id,
-                            "note": note,
-                        }));
-                    }
-                    Err(e) => {
-                        company_decision = Some(json!({
-                            "ok": false,
-                            "run_id": run_id,
-                            "note": e.to_string(),
-                        }));
-                    }
-                }
-            }
             Ok(json!({
                 "item": updated,
                 "items": store.list_proactive_items(None, false, 60)?,

@@ -2026,6 +2026,19 @@ impl HybridStore {
         Ok(out)
     }
 
+    /// 只读 dedup_key（下行桥在落本地状态前先确认是否公司待批卡，避免先改后调接口产生假办妥）。
+    pub fn proactive_item_dedup_key(&self, item_id: &str) -> Result<Option<String>> {
+        let key = self
+            .conn
+            .query_row(
+                "SELECT dedup_key FROM proactive_items WHERE item_id = ?1 LIMIT 1",
+                params![item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(key)
+    }
+
     pub fn update_proactive_item_status(
         &self,
         item_id: &str,
@@ -3349,7 +3362,8 @@ impl HybridStore {
         let now_ts = chrono::Utc::now().timestamp();
         let changed = self.conn.execute(
             "UPDATE proactive_items SET status = 'dismissed', updated_at_ts = ?1
-             WHERE created_at_ts < ?2 AND status IN ('pending', 'notified', 'snoozed')",
+             WHERE created_at_ts < ?2 AND status IN ('pending', 'notified', 'snoozed')
+               AND dedup_key NOT LIKE 'company-run:%'",
             params![now_ts, cutoff_ts],
         )?;
         Ok(changed)
