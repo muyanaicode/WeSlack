@@ -6,7 +6,7 @@
 //! 5. 微信「文件传输助手（filehelper）」随身遥控指令闭环。
 
 use crate::connectors::deliver_webhook_json;
-use crate::error::Result;
+use crate::error::{Result, WeSlackError};
 use crate::models::{
     AgentChat, ChatSession, CircleTier, FilehelperCommandReceipt, MemoryEntityKind,
     OwnerVoiceProfile, PersonalHygieneReport, ProactiveItem, ProactiveKind, ProactivePriority,
@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const HYGIENE_FLAG_KEY: &str = "pa_hygiene_v2_done";
@@ -1158,6 +1159,13 @@ pub fn process_filehelper_remote_commands(
         };
         let _ = store.upsert_proactive_item(&item, &[]);
 
+        // D-031 上行桥：同一指令文件化写入公司 auto-queue（best-effort，失败不影响本地回执；
+        // 定时巡检的 company_daemon 也会消费已落盘文件）。写成功才尽力触发一轮 tick 加速。
+        let company_queued = enqueue_company_work_from_filehelper(&msg_id, &command_text);
+        if company_queued {
+            spawn_company_daemon_tick();
+        }
+
         // 推送脱敏摘要到离席手机 Webhook（优先 mobile_alert_webhook_url，次选企微/飞书/钉钉）
         let webhook_url = [
             p_cfg.mobile_alert_webhook_url.as_str(),
@@ -1189,6 +1197,7 @@ pub fn process_filehelper_remote_commands(
             chief_chat_id: chief_chat.chat_id.clone(),
             reply_preview: truncate_chars(&reply, 180),
             mobile_notified,
+            company_queued,
             processed_at: now_ts,
         });
     }
@@ -1197,6 +1206,363 @@ pub fn process_filehelper_remote_commands(
         store.engine_set(FILEHELPER_CURSOR_KEY, &max_rowid.to_string())?;
     }
     Ok(receipts)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// D-031 个人层 ↔ AI Native 公司驱动桥（Personal → Company）
+//
+// L-1 个人层（WeSlack 主分身）与 L0 公司经营平面之间原无回程通道：filehelper 指令
+// 只在本机答复、公司待拍板只在 Telegram/Console。本节补齐双向桥，且不新建队列：
+// - 上行：filehelper 指令文件化写入公司既有 auto-queue（与 Telegram tg-lcmd 同契约），
+//   由 company_daemon 消费并经工厂 Harness 执行，随后尽力触发一轮 tick 加速交付；
+// - 下行：本机工厂 (:8798) awaiting_human 运行同步为分身待拍板卡（dedup=company-run:<run_id>），
+//   在分身侧办妥/忽略即回写裁决（见 rpc act_proactive_item），状态机自愈防双写漂移。
+// ─────────────────────────────────────────────────────────────────────────────
+
+const COMPANY_SESSION_ID: &str = "company-daemon";
+const COMPANY_RUN_DEDUP_PREFIX: &str = "company-run:";
+const DEFAULT_LOCAL_DAEMON_URL: &str = "http://127.0.0.1:8798";
+
+fn home_dir_string() -> String {
+    std::env::var("HOME").unwrap_or_default()
+}
+
+pub fn company_auto_queue_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("WESLACK_COMPANY_AUTO_QUEUE_DIR") {
+        let clean = v.trim().to_string();
+        if !clean.is_empty() {
+            return PathBuf::from(clean);
+        }
+    }
+    PathBuf::from(format!(
+        "{}/.agents/company/runtime/auto-queue",
+        home_dir_string()
+    ))
+}
+
+fn company_daemon_base_url() -> String {
+    let v = std::env::var("WESLACK_LOCAL_DAEMON_URL")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if v.is_empty() {
+        DEFAULT_LOCAL_DAEMON_URL.to_string()
+    } else {
+        v.trim_end_matches('/').to_string()
+    }
+}
+
+fn company_daemon_token() -> String {
+    if let Ok(v) = std::env::var("WESLACK_LOCAL_DAEMON_TOKEN") {
+        let clean = v.trim().to_string();
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    let token_path = PathBuf::from(format!(
+        "{}/.agents/company/runtime/local-daemon/daemon.token",
+        home_dir_string()
+    ));
+    std::fs::read_to_string(&token_path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn sanitize_queue_token(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    let clean = out.trim_matches('-').to_string();
+    if clean.is_empty() {
+        "x".to_string()
+    } else {
+        clean
+    }
+}
+
+/// 把一条 filehelper 随身指令写入公司 auto-queue（原子写：临时文件 + rename；同 dedup 不重复落盘）。
+/// kind 固定 dogfood_growth_draft（D-019 三类真实 Work 之一，与 Telegram 桥 tg-lcmd 同口径）。
+pub fn enqueue_company_work_from_filehelper(msg_id: &str, command_text: &str) -> bool {
+    let objective = command_text.trim();
+    if objective.is_empty() {
+        return false;
+    }
+    let dir = company_auto_queue_dir();
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let dedup_key = format!("ws-filehelper-{}", sanitize_queue_token(msg_id, 64));
+    let target = dir.join(format!("{dedup_key}.json"));
+    if target.exists() {
+        return true;
+    }
+    let doc = json!({
+        "dedup_key": dedup_key,
+        "team": "plg_growth",
+        "kind": "dogfood_growth_draft",
+        "title": truncate_chars(objective, 100),
+        "objective": truncate_chars(objective, 2000),
+        "s_before": 1.0,
+        "priority": 10,
+        "spec": {
+            "target_domain": "paibaowork.com",
+            "locale": "zh",
+            "source": "weslack-filehelper",
+            "message_id": msg_id,
+        },
+    });
+    let tmp = dir.join(format!(".{dedup_key}.tmp-{}", std::process::id()));
+    let body = format!("{}\n", doc.to_string());
+    if std::fs::write(&tmp, body).is_err() {
+        return false;
+    }
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return target.exists();
+    }
+    true
+}
+
+/// 写队列后尽力触发一轮 company_daemon tick（fire-forget；定时巡检兜底消费，失败不影响回执）。
+fn spawn_company_daemon_tick() {
+    let script = std::env::var("WESLACK_COMPANY_DAEMON_SCRIPT")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "{}/Dev/ai-native-core/src/company_daemon.py",
+                home_dir_string()
+            )
+        });
+    if !Path::new(&script).exists() {
+        return;
+    }
+    let python = if Path::new("/opt/homebrew/bin/python3").exists() {
+        "/opt/homebrew/bin/python3".to_string()
+    } else {
+        "python3".to_string()
+    };
+    let _ = Command::new(&python)
+        .arg(&script)
+        .args(["--tick", "--sync-console", "--daemon-url"])
+        .arg(company_daemon_base_url())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn company_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout_read(Duration::from_secs(8))
+        .build()
+}
+
+/// run JSON → 待拍板卡（纯映射）：仅 awaiting_human 且 run_id 非空时成卡，dedup 与运行强绑定。
+pub fn company_run_to_proactive_item(run: &Value, now_ts: i64) -> Option<ProactiveItem> {
+    if run.get("status").and_then(|v| v.as_str()) != Some("awaiting_human") {
+        return None;
+    }
+    let run_id = run
+        .get("run_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if run_id.is_empty() {
+        return None;
+    }
+    let approval = run.get("approval").cloned().unwrap_or_else(|| json!({}));
+    let objective = run
+        .get("objective")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let approval_title = approval
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let title_basis = if !approval_title.is_empty() {
+        approval_title.as_str()
+    } else if !objective.is_empty() {
+        objective.as_str()
+    } else {
+        run_id.as_str()
+    };
+    let run_kind = run.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    Some(ProactiveItem {
+        item_id: format!("pi-company-{}", sanitize_queue_token(&run_id, 48)),
+        dedup_key: format!("{COMPANY_RUN_DEDUP_PREFIX}{run_id}"),
+        kind: ProactiveKind::OrderOrService,
+        circle: CircleTier::NetworkNurture,
+        priority: ProactivePriority::P0Urgent,
+        status: ProactiveStatus::Pending,
+        session_id: COMPANY_SESSION_ID.to_string(),
+        session_title: "AI Native 公司 · 待拍板".to_string(),
+        title: format!("公司待批：{}", truncate_chars(title_basis, 60)),
+        summary: truncate_chars(&objective, 180),
+        evidence_excerpt: truncate_chars(&format!("run={run_id} kind={run_kind}"), 140),
+        suggested_reply: String::new(),
+        matched_materials: Vec::new(),
+        subscription_id: None,
+        due_at_ts: None,
+        remind_at_ts: Some(now_ts),
+        notified_at_ts: None,
+        created_at_ts: now_ts,
+        updated_at_ts: now_ts,
+    })
+}
+
+/// 待拍板对账（无网络）：新运行入卡、仍待批的已办结卡重置 Pending（裁决未落工厂时自愈）、
+/// 已离开待批集的卡置 AutoResolved。真源在工厂运行状态，本函数只是视图对齐。
+pub fn reconcile_company_pending_items(
+    store: &HybridStore,
+    items: &[ProactiveItem],
+) -> Result<usize> {
+    let mut touched = 0usize;
+    let pending_dedups: HashSet<String> = items.iter().map(|i| i.dedup_key.clone()).collect();
+    let existing = store.list_proactive_items(None, true, 5000)?;
+    let existing_by_dedup: std::collections::HashMap<String, ProactiveItem> = existing
+        .iter()
+        .map(|i| (i.dedup_key.clone(), i.clone()))
+        .collect();
+    for item in items {
+        match existing_by_dedup.get(&item.dedup_key) {
+            None => {
+                if store.upsert_proactive_item(item, &[])? {
+                    touched += 1;
+                }
+            }
+            Some(ex)
+                if matches!(
+                    ex.status,
+                    ProactiveStatus::Done | ProactiveStatus::Dismissed | ProactiveStatus::AutoResolved
+                ) =>
+            {
+                store.update_proactive_item_status(&ex.item_id, ProactiveStatus::Pending, None)?;
+                touched += 1;
+            }
+            _ => {}
+        }
+    }
+    for ex in &existing {
+        if ex.dedup_key.starts_with(COMPANY_RUN_DEDUP_PREFIX)
+            && matches!(ex.status, ProactiveStatus::Pending | ProactiveStatus::Notified)
+            && !pending_dedups.contains(&ex.dedup_key)
+        {
+            store.update_proactive_item_status(&ex.item_id, ProactiveStatus::AutoResolved, None)?;
+            touched += 1;
+        }
+    }
+    Ok(touched)
+}
+
+/// 拉取本机工厂 awaiting_human 运行并对账进分身待拍板流。工厂不可达/无令牌时静默跳过（返回 0）。
+pub fn sync_company_pending_approvals(db_path: &Path, now_ts: i64) -> Result<usize> {
+    let token = company_daemon_token();
+    if token.is_empty() {
+        return Ok(0);
+    }
+    let url = format!("{}/v1/runs?limit=25", company_daemon_base_url());
+    let agent = company_http_agent();
+    let resp = match agent.get(&url).set("Authorization", &format!("Bearer {token}")).call() {
+        Ok(r) => r,
+        Err(_) => return Ok(0),
+    };
+    if !(200..300).contains(&resp.status()) {
+        return Ok(0);
+    }
+    let data: Value = match resp.into_json() {
+        Ok(v) => v,
+        Err(_) => return Ok(0),
+    };
+    let Some(runs) = data.as_array() else {
+        return Ok(0);
+    };
+    let items: Vec<ProactiveItem> = runs
+        .iter()
+        .filter_map(|run| company_run_to_proactive_item(run, now_ts))
+        .collect();
+    let store = HybridStore::open(db_path)?;
+    reconcile_company_pending_items(&store, &items)
+}
+
+/// 在分身侧办妥/忽略公司待批卡后，回写工厂裁决（与 Telegram 桥同一 HTTP 契约）。
+pub fn decide_company_run(run_id: &str, approve: bool) -> Result<String> {
+    let run_id = run_id.trim();
+    if run_id.is_empty() {
+        return Ok("missing_run_id".to_string());
+    }
+    let token = company_daemon_token();
+    if token.is_empty() {
+        return Ok("missing_local_daemon_token".to_string());
+    }
+    let base = company_daemon_base_url();
+    let agent = company_http_agent();
+    let auth = format!("Bearer {token}");
+    let view_url = format!("{base}/v1/runs/{run_id}");
+    let view: Value = agent
+        .get(&view_url)
+        .set("Authorization", &auth)
+        .call()
+        .map_err(|e| WeSlackError::McpSourceOffline(format!("get_run_failed: {e}")))?
+        .into_json()
+        .map_err(|e| WeSlackError::McpSourceOffline(format!("get_run_parse_failed: {e}")))?;
+    let approval_id = view
+        .get("approval")
+        .and_then(|a| a.get("approval_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if approval_id.is_empty() {
+        return Ok(format!(
+            "already_terminal:{}",
+            view.get("status").and_then(|v| v.as_str()).unwrap_or("unknown")
+        ));
+    }
+    let decision = if approve { "approve" } else { "reject" };
+    let payload = json!({
+        "approval_id": approval_id,
+        "decision": decision,
+        "actor": "weslack:boss",
+        "note": "Decided via WeSlack Chief of Staff",
+    });
+    let approval_url = format!("{base}/v1/runs/{run_id}/approval");
+    let resp = agent
+        .post(&approval_url)
+        .set("Authorization", &auth)
+        .send_json(payload)
+        .map_err(|e| WeSlackError::McpSourceOffline(format!("approval_post_failed: {e}")))?;
+    if !(200..300).contains(&resp.status()) {
+        return Err(WeSlackError::McpSourceOffline(format!(
+            "approval_http_{}",
+            resp.status()
+        )));
+    }
+    let body: Value = resp.into_json().unwrap_or_else(|_| json!({}));
+    let final_status = body
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("updated")
+        .to_string();
+    Ok(format!("{decision}_ok:{final_status}"))
 }
 
 fn synthesize_filehelper_reply(

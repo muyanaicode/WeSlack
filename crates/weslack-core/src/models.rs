@@ -1344,5 +1344,7 @@ pub struct FilehelperCommandReceipt {
     pub chief_chat_id: String,
     pub reply_preview: String,
     pub mobile_notified: bool,
+    /// true = 已写入 AI Native 公司 auto-queue（ws-filehelper-*），等待 company_daemon 消费执行。
+    pub company_queued: bool,
     pub processed_at: i64,
 }

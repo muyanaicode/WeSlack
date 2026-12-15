@@ -449,6 +449,11 @@ pub fn run_daemon_tick(
         );
     }
 
+    // 1.10 D-031 公司待拍板下行同步：本机工厂 awaiting_human 运行对账进分身待拍板流
+    if p_cfg.daemon_enabled {
+        let _ = crate::personal_brain::sync_company_pending_approvals(db_path, now_ts);
+    }
+
     // 3. 逐个白名单会话运行主动事件分诊（仅近 7 天活跃 + 全局积压封顶，避免全量会话洪泛）
     let mut new_proactive_items = 0usize;
     let sessions = store.list_sessions()?;

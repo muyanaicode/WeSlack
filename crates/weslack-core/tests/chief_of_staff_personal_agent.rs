@@ -15,8 +15,9 @@ use weslack_core::models::{
     ProactiveStatus, RawChatMessage, CHIEF_OF_STAFF_CHAT_ID,
 };
 use weslack_core::personal_brain::{
-    learn_owner_voice_profile, process_filehelper_remote_commands, resolve_owner_identities,
-    sanitize_personal_agent_database,
+    company_run_to_proactive_item, enqueue_company_work_from_filehelper,
+    learn_owner_voice_profile, process_filehelper_remote_commands, reconcile_company_pending_items,
+    resolve_owner_identities, sanitize_personal_agent_database,
 };
 use weslack_core::proactive::{evaluate_ambient_watchdogs, evaluate_session_proactive_events};
 use weslack_core::storage::HybridStore;
@@ -949,4 +950,99 @@ done
         final_body.contains("W=-32001|R=-32001"),
         "路径穿越写入与读取 weslack.db 均须返回 -32001，实际：{final_body}"
     );
+}
+
+/// D-031 上行桥：filehelper 指令须以 Telegram tg-lcmd 同契约落入公司 auto-queue 且幂等。
+#[test]
+fn filehelper_command_enqueues_into_company_auto_queue_idempotently() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("company-queue");
+    let queue_dir = dir.join("auto-queue");
+    std::env::set_var("WESLACK_COMPANY_AUTO_QUEUE_DIR", &queue_dir);
+
+    let ok = enqueue_company_work_from_filehelper(
+        "filehelper/msg 2026-12-16/1",
+        "生成今日双域狗粮状态简报",
+    );
+    assert!(ok, "首次入队应成功");
+
+    let files: Vec<_> = std::fs::read_dir(&queue_dir)
+        .expect("queue dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
+        .collect();
+    assert_eq!(files.len(), 1, "应只有一张队列文件，实际：{files:?}");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&files[0]).expect("read queue doc"))
+            .expect("queue doc json");
+    assert_eq!(doc["kind"], "dogfood_growth_draft");
+    assert_eq!(doc["team"], "plg_growth");
+    assert_eq!(doc["objective"], "生成今日双域狗粮状态简报");
+    assert_eq!(doc["spec"]["source"], "weslack-filehelper");
+    assert!(
+        doc["dedup_key"].as_str().expect("dedup").starts_with("ws-filehelper-"),
+        "dedup_key 须以 ws-filehelper- 起头，实际：{}",
+        doc["dedup_key"]
+    );
+
+    // 同一 msg_id 重放：不重复落盘、不覆盖内容。
+    let ok2 = enqueue_company_work_from_filehelper(
+        "filehelper/msg 2026-12-16/1",
+        "生成今日双域狗粮状态简报",
+    );
+    assert!(ok2);
+    let files_after = std::fs::read_dir(&queue_dir)
+        .expect("queue dir after")
+        .flatten()
+        .count();
+    assert_eq!(files_after, 1, "重复入队不得新增文件");
+
+    std::env::remove_var("WESLACK_COMPANY_AUTO_QUEUE_DIR");
+}
+
+/// D-031 下行同步：awaiting_human 运行成卡、已办结仍待批时重置 Pending、离集卡置 AutoResolved。
+#[test]
+fn company_pending_sync_reconciles_proactive_items() {
+    let dir = temp_dir("company-sync");
+    let db = dir.join("weslack.db");
+    let now = 1_797_200_000i64;
+    let store = HybridStore::open(&db).expect("open store");
+
+    // 先种一张已办结（模拟分身侧点了办妥但裁决未回工厂）与一张仍待批的旧卡。
+    let done_run = json!({"run_id":"run_done1","status":"awaiting_human","kind":"dogfood_growth_draft","objective":"生成简报","approval":{"title":"生成简报待批"}});
+    let mut done_item = company_run_to_proactive_item(&done_run, now).expect("mapper done");
+    done_item.status = ProactiveStatus::Done;
+    store.upsert_proactive_item(&done_item, &[]).expect("seed done");
+
+    let stale_run = json!({"run_id":"run_stale1","status":"awaiting_human","kind":"repo_guarded_patch","objective":"旧审批","approval":{"title":"旧审批"}});
+    let stale_item = company_run_to_proactive_item(&stale_run, now).expect("mapper stale");
+    store.upsert_proactive_item(&stale_item, &[]).expect("seed stale");
+
+    // 当前工厂待批集只剩 run_done1。
+    let fresh_item = company_run_to_proactive_item(&done_run, now).expect("mapper fresh");
+    let touched = reconcile_company_pending_items(&store, &[fresh_item]).expect("reconcile");
+    assert!(touched >= 2, "应至少重置 1 张 + 消解 1 张，实际 touched={touched}");
+
+    let items = store
+        .list_proactive_items(None, true, 100)
+        .expect("list items");
+    let by_dedup: std::collections::HashMap<&str, &ProactiveStatus> = items
+        .iter()
+        .map(|i| (i.dedup_key.as_str(), &i.status))
+        .collect();
+    assert_eq!(
+        by_dedup.get("company-run:run_done1").copied(),
+        Some(&ProactiveStatus::Pending),
+        "仍待批的已办结卡必须重置回 Pending 等待真裁决"
+    );
+    assert_eq!(
+        by_dedup.get("company-run:run_stale1").copied(),
+        Some(&ProactiveStatus::AutoResolved),
+        "已离开待批集的旧卡必须置 AutoResolved"
+    );
+
+    // 映射器纪律：非待批/无 run_id 不成卡。
+    assert!(company_run_to_proactive_item(&json!({"run_id":"r1","status":"running"}), now).is_none());
+    assert!(company_run_to_proactive_item(&json!({"status":"awaiting_human"}), now).is_none());
 }
