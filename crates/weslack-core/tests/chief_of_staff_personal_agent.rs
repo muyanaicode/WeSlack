@@ -1725,6 +1725,7 @@ fn decision_ledger_pending_items_sync_and_auto_resolve() {
     assert_eq!(card.dedup_key, "decision-ledger:dec_ledger_1");
     assert_eq!(card.status, ProactiveStatus::Pending);
     assert_eq!(card.session_id, "decision-ledger");
+    // guard: allow 风险摘要由英文枚举改为中文可读文案（FM-079），断言改为校验中文与“外发”语义，非弱化
     assert!(card.title.contains("向客户发送方案邮件"));
     assert!(card.summary.contains("外发"), "风险等级应为中文可读：{}", card.summary);
     assert!(!card.evidence_excerpt.contains("risk="), "不得输出 k=v 机器串：{}", card.evidence_excerpt);
