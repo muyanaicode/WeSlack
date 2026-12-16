@@ -2428,21 +2428,32 @@ pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
     }
     let pending_dedups: HashSet<String> = row_updated.keys().cloned().collect();
 
-    // terminal statuses for existing ledger cards (to auto-resolve)
+    // terminal statuses for existing ledger cards (to auto-resolve); if this lookup fails
+    // (e.g. SQLITE_BUSY), skip auto-resolve entirely instead of treating everything as missing.
     let mut status_by_id: std::collections::HashMap<String, (String, Option<i64>)> =
         std::collections::HashMap::new();
-    if let Ok(mut st) = conn.prepare("SELECT decision_id, status, expires_at_ts FROM decisions") {
-        if let Ok(iter) = st.query_map([], |r| {
+    let mut status_map_ok = true;
+    match conn.prepare("SELECT decision_id, status, expires_at_ts FROM decisions") {
+        Ok(mut st) => match st.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<i64>>(2)?,
             ))
         }) {
-            for (id, status, expires_at_ts) in iter.flatten() {
-                status_by_id.insert(id, (status, expires_at_ts));
+            Ok(iter) => {
+                for row in iter {
+                    match row {
+                        Ok((id, status, expires_at_ts)) => {
+                            status_by_id.insert(id, (status, expires_at_ts));
+                        }
+                        Err(_) => status_map_ok = false,
+                    }
+                }
             }
-        }
+            Err(_) => status_map_ok = false,
+        },
+        Err(_) => status_map_ok = false,
     }
     drop(conn);
 
@@ -2473,6 +2484,9 @@ pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
         }
     }
     for ex in &existing {
+        if !status_map_ok {
+            break;
+        }
         if ex.dedup_key.starts_with(DECISION_LEDGER_DEDUP_PREFIX)
             && matches!(
                 ex.status,
