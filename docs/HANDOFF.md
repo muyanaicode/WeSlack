@@ -2,6 +2,11 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-16 · D-031 P2 云端回程复核修复（agy 首轮 FAIL → 5 项全修，专项 19/19，全仓 89/89）
+
+- **修复 5 项复核缺陷**：① `reconcile_cloud_pending_items` 增加 `snapshot_ts` 与 `complete` 参数：本地 Done/Dismissed 晚于快照 synced_at 时不再被旧快照复活；只有云端 `complete=true` 才允许缺席即 AutoResolved（桥/云单壳异常或截断时不误消解）。② `cloud_runtime_base_url` 改用 `security::is_loopback_url` + 仅允许 `runtime.pulseagent.io`/workers.dev 官方 HTTPS（拒 `127.0.0.1.evil.com`、userinfo/query/fragment）；`decide_cloud_approval` 严格校验 tenant/thread/approval 字符集与 `<tenant>:` 前缀。③ 云端裁决请求携带 `approval_id`，409 `approval_mismatch` 视为本卡过期可消单。④ 云端单壳 `listThreads` 异常/≥20 截断如实记入 `cloud_approvals_complete=false`/`cloud_approval_errors`。
+- **验证**：专项 19/19 + invariants 7/7、全仓 89/89、`npm test` 11/11、`factory-guard` 审计 PASS（基线 `b63630e`）；agy 缺陷 1 复现脚本复跑结果 `done → done`（不再复活）；release CLI + Universal `/Applications/WeSlack.app` 已重建安装并重启；当前云快照 `complete=true, items=0`。
+
 ## 2026-12-16 · OpenWaka Cherry-Pick：4 域记忆隔离、Audience-Change 重置与中文云端审批卡
 
 - **4 域记忆隔离与跨群防泄密**：在 `crates/weslack-core/src/memory.rs` 新增 `MemoryAudienceScope`（`FamilyPrivate` / `PersonalOneToOne` / `ChannelOrGroup` / `WorkspaceShared`）与 `classify_profile_audience_scope`；`recall_memories_for_agent` 在目标会话为群聊（`is_group == true`）时自动排除纯 1v1 私人记忆（`PersonalOneToOne`），同时延续 `FamilyPrivate` 硬锁；新增 `compute_task_audience_fingerprint` 与 `reconcile_task_notes_for_audience` 实现任务受众切换时自动清空旧笔记并递增 `reset_count`。
