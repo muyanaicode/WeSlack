@@ -691,7 +691,8 @@ export function useWeSlackState() {
         (item) =>
           item.item_id === itemId &&
           (item.dedup_key.startsWith("company-run:") ||
-            item.dedup_key.startsWith("cloud-approval:")),
+            item.dedup_key.startsWith("cloud-approval:") ||
+            item.dedup_key.startsWith("decision-ledger:")),
       ) && (action === "done" || action === "dismiss");
     if (isCompanyDecision) {
       pushToast(label);

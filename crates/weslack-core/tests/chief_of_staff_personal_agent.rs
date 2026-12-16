@@ -16,7 +16,7 @@ use weslack_core::models::{
 };
 use weslack_core::personal_brain::{
     cloud_approval_to_proactive_item, cloud_runtime_base_url, company_run_to_proactive_item,
-    decide_cloud_approval,
+    decide_cloud_approval, decide_ledger_decision, sync_decision_ledger,
     decide_company_run, enqueue_company_work_from_filehelper, sync_cloud_pending_approvals,
     CompanyEnqueueOutcome,
     learn_owner_voice_profile, looks_like_company_intent, process_filehelper_remote_commands,
@@ -1666,4 +1666,102 @@ fn cloud_runtime_base_url_rejects_spoofed_prefixes() {
         Some(v) => std::env::set_var("WESLACK_CLOUD_RUNTIME_URL", v),
         None => std::env::remove_var("WESLACK_CLOUD_RUNTIME_URL"),
     }
+}
+
+
+// guard: allow D-032 仅追加决策账本同步/裁决测试，既有断言未改动
+/// D-032 决策账本消费：pending 非 local_factory 决策成卡；账本终态后本地卡 AutoResolved。
+#[test]
+fn decision_ledger_pending_items_sync_and_auto_resolve() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("decision-ledger-sync");
+    let _company = CompanyEnvIsolation::new(&dir);
+    let runtime_dir = dir.join("company-runtime");
+    let ledger_dir = runtime_dir.join("local-daemon");
+    std::fs::create_dir_all(&ledger_dir).expect("ledger dir");
+    let ledger_path = ledger_dir.join("decision_ledger.db");
+    let conn = rusqlite::Connection::open(&ledger_path).expect("open ledger");
+    conn.execute_batch(
+        "CREATE TABLE decisions (
+            decision_id TEXT PRIMARY KEY, risk_class TEXT, title TEXT, summary TEXT,
+            subject_ref TEXT, artifact_digest TEXT, rollback_plan TEXT,
+            created_at_ts INTEGER, updated_at_ts INTEGER, expires_at_ts INTEGER,
+            status TEXT, source TEXT
+        );",
+    )
+    .expect("schema");
+    conn.execute(
+        "INSERT INTO decisions VALUES ('dec_ledger_1','egress','向客户发送方案邮件','客户方案待发',
+          'mail:1','sha256:abc','未发送前可撤回',100,100,NULL,'pending','api')",
+        [],
+    )
+    .expect("insert pending");
+    conn.execute(
+        "INSERT INTO decisions VALUES ('dec_local_1','irreversible','本地工厂审批','由 company-run 视图覆盖',
+          'run:r1:approval:a1','sha256:def','回滚',100,100,NULL,'pending','local_factory')",
+        [],
+    )
+    .expect("insert local_factory");
+    drop(conn);
+
+    let db = dir.join("weslack.db");
+    let now = 1_797_400_000i64;
+    let touched = sync_decision_ledger(&db, now).expect("sync ledger");
+    assert!(touched >= 1, "应至少新增 1 张决策账本卡");
+    let store = HybridStore::open(&db).expect("open store");
+    let items = store.list_proactive_items(None, true, 100).expect("list");
+    let ledger_cards: Vec<_> = items
+        .iter()
+        .filter(|i| i.dedup_key.starts_with("decision-ledger:"))
+        .collect();
+    assert_eq!(ledger_cards.len(), 1, "local_factory 由 company-run 覆盖，不重复成卡");
+    let card = ledger_cards[0];
+    assert_eq!(card.dedup_key, "decision-ledger:dec_ledger_1");
+    assert_eq!(card.status, ProactiveStatus::Pending);
+    assert_eq!(card.session_id, "decision-ledger");
+    assert!(card.title.contains("向客户发送方案邮件"));
+    assert!(card.summary.contains("egress"));
+    let card_id = card.item_id.clone();
+
+    // 账本裁决为 approved → 下一轮同步把本地 pending 卡置 AutoResolved。
+    {
+        let conn = rusqlite::Connection::open(&ledger_path).expect("reopen ledger");
+        conn.execute(
+            "UPDATE decisions SET status='approved', updated_at_ts=200 WHERE decision_id='dec_ledger_1'",
+            [],
+        )
+        .expect("approve in ledger");
+    }
+    let _ = sync_decision_ledger(&db, now + 5).expect("sync resolved");
+    let card = store
+        .list_proactive_items(None, true, 100)
+        .expect("list")
+        .into_iter()
+        .find(|i| i.item_id == card_id)
+        .expect("card");
+    assert_eq!(card.status, ProactiveStatus::AutoResolved);
+}
+
+/// D-032 裁决入参防线：非法 decision_id / 缺本地 daemon 令牌一律 Err，不发假请求。
+#[test]
+fn decide_ledger_decision_rejects_bad_id_and_missing_token() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("decide-ledger");
+    let _company = CompanyEnvIsolation::new(&dir);
+    for bad in ["", "../etc/passwd", "dec id", "dec/slash"] {
+        let err = decide_ledger_decision(bad, true).expect_err("bad id must error");
+        assert!(
+            err.to_string().contains("invalid_decision_id"),
+            "非法 id 必须先被参数校验拦截：{bad} -> {err}"
+        );
+    }
+    std::env::remove_var("WESLACK_LOCAL_DAEMON_TOKEN");
+    let empty_runtime = dir.join("empty-runtime");
+    std::fs::create_dir_all(&empty_runtime).expect("empty runtime");
+    std::env::set_var("COMPANY_RUNTIME_DIR", &empty_runtime);
+    let err = decide_ledger_decision("dec_abc123", true).expect_err("missing token must error");
+    assert!(
+        err.to_string().contains("missing_local_daemon_token"),
+        "缺令牌必须显式报错，实际：{err}"
+    );
 }

@@ -2253,6 +2253,281 @@ pub fn decide_cloud_approval(dedup_key: &str, approve: bool) -> Result<String> {
     Ok(format!("cloud_{decision}_ok:{phase}"))
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// D-032 决策账本消费（统一待拍板：公司决策账本 → 分身 proactive_items）
+//
+// 真源是 ai-native-core 的 decision_ledger.db（hash-chained / CAS / TTL）。
+// 本机分身只读账本 pending 决策（跳过 local_factory：已由 company-run 视图覆盖），
+// 办妥/忽略时经本地 daemon API POST /v1/decisions/<id>/decide 回写裁决。
+// ─────────────────────────────────────────────────────────────────────────────
+
+const DECISION_LEDGER_DEDUP_PREFIX: &str = "decision-ledger:";
+const DECISION_LEDGER_SESSION_ID: &str = "decision-ledger";
+
+fn decision_ledger_db_path() -> PathBuf {
+    company_runtime_dir().join("local-daemon").join("decision_ledger.db")
+}
+
+fn is_valid_decision_id(decision_id: &str) -> bool {
+    !decision_id.is_empty()
+        && decision_id.len() <= 64
+        && decision_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn decision_ledger_item_id(decision_id: &str) -> String {
+    let digest = Sha256::digest(decision_id.as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("pi-dl-{hex}")
+}
+
+/// 同步决策账本 pending 决策进分身待拍板流（读只读账本；只增/自愈，已知终态才消解）。
+pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
+    let ledger_path = decision_ledger_db_path();
+    if !ledger_path.is_file() {
+        return Ok(0);
+    }
+    let conn = match rusqlite::Connection::open_with_flags(
+        &ledger_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(_) => return Ok(0),
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT decision_id, risk_class, title, summary, subject_ref, artifact_digest, rollback_plan, \
+                created_at_ts, updated_at_ts, expires_at_ts \
+         FROM decisions WHERE status = 'pending' AND source <> 'local_factory' \
+         ORDER BY created_at_ts DESC LIMIT 50",
+    ) else {
+        return Ok(0);
+    };
+    struct PendingRow {
+        decision_id: String,
+        updated_at_ts: i64,
+        risk_class: String,
+        title: String,
+        summary: String,
+        subject_ref: String,
+        artifact_digest: String,
+        rollback_plan: String,
+        created_at_ts: i64,
+        expires_at_ts: Option<i64>,
+    }
+    let rows: Vec<PendingRow> = match stmt.query_map([], |r| {
+        Ok(PendingRow {
+            decision_id: r.get::<_, String>(0)?,
+            risk_class: r.get::<_, String>(1)?,
+            title: r.get::<_, String>(2)?,
+            summary: r.get::<_, String>(3)?,
+            subject_ref: r.get::<_, String>(4)?,
+            artifact_digest: r.get::<_, String>(5)?,
+            rollback_plan: r.get::<_, String>(6)?,
+            created_at_ts: r.get::<_, i64>(7)?,
+            updated_at_ts: r.get::<_, i64>(8)?,
+            expires_at_ts: r.get::<_, Option<i64>>(9)?,
+        })
+    }) {
+        Ok(iter) => iter.filter_map(|it| it.ok()).collect(),
+        Err(_) => Vec::new(),
+    };
+    drop(stmt);
+
+    let mut items: Vec<ProactiveItem> = Vec::new();
+    let mut row_updated: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for row in &rows {
+        if !is_valid_decision_id(&row.decision_id) || row.title.trim().is_empty() {
+            continue;
+        }
+        let dedup_key = format!("{DECISION_LEDGER_DEDUP_PREFIX}{}", row.decision_id);
+        let title = format!("待拍板：{}", truncate_chars(row.title.trim(), 60));
+        let summary_parts = [
+            format!("[{}]", row.risk_class),
+            row.summary.trim().to_string(),
+            if row.rollback_plan.trim().is_empty() {
+                String::new()
+            } else {
+                format!("回滚：{}", row.rollback_plan.trim())
+            },
+        ];
+        let summary = truncate_chars(
+            &summary_parts
+                .into_iter()
+                .filter(|s| !s.is_empty() && s != "[]")
+                .collect::<Vec<_>>()
+                .join(" · "),
+            180,
+        );
+        let evidence = truncate_chars(
+            &format!(
+                "decision_id={} risk={} subject={} artifact={} expires={}",
+                row.decision_id,
+                row.risk_class,
+                row.subject_ref,
+                row.artifact_digest,
+                row.expires_at_ts.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string())
+            ),
+            140,
+        );
+        items.push(ProactiveItem {
+            item_id: decision_ledger_item_id(&row.decision_id),
+            dedup_key: dedup_key.clone(),
+            kind: ProactiveKind::OrderOrService,
+            circle: CircleTier::NetworkNurture,
+            priority: ProactivePriority::P0Urgent,
+            status: ProactiveStatus::Pending,
+            session_id: DECISION_LEDGER_SESSION_ID.to_string(),
+            session_title: "公司决策账本 · 待拍板".to_string(),
+            title,
+            summary,
+            evidence_excerpt: evidence,
+            suggested_reply: String::new(),
+            matched_materials: Vec::new(),
+            subscription_id: None,
+            due_at_ts: None,
+            remind_at_ts: Some(now_ts),
+            notified_at_ts: None,
+            created_at_ts: row.created_at_ts.max(0),
+            updated_at_ts: now_ts,
+        });
+        row_updated.insert(dedup_key, row.updated_at_ts);
+    }
+    let pending_dedups: HashSet<String> = row_updated.keys().cloned().collect();
+
+    // terminal statuses for existing ledger cards (to auto-resolve)
+    let mut status_by_id: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Ok(mut st) = conn.prepare("SELECT decision_id, status FROM decisions") {
+        if let Ok(iter) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for pair in iter.flatten() {
+                status_by_id.insert(pair.0, pair.1);
+            }
+        }
+    }
+    drop(conn);
+
+    let store = HybridStore::open(db_path)?;
+    let mut touched = 0usize;
+    let existing = store.list_proactive_items(None, true, 5000)?;
+    let existing_by_dedup: std::collections::HashMap<String, ProactiveItem> = existing
+        .iter()
+        .map(|i| (i.dedup_key.clone(), i.clone()))
+        .collect();
+    for item in &items {
+        match existing_by_dedup.get(&item.dedup_key) {
+            None => {
+                if store.upsert_proactive_item(item, &[])? {
+                    touched += 1;
+                }
+            }
+            Some(ex) => {
+                let row_ts = row_updated.get(&item.dedup_key).copied().unwrap_or(0);
+                if ex.status == ProactiveStatus::AutoResolved
+                    || (matches!(ex.status, ProactiveStatus::Done | ProactiveStatus::Dismissed)
+                        && ex.updated_at_ts <= row_ts)
+                {
+                    store.update_proactive_item_status(&ex.item_id, ProactiveStatus::Pending, None)?;
+                    touched += 1;
+                }
+            }
+        }
+    }
+    for ex in &existing {
+        if ex.dedup_key.starts_with(DECISION_LEDGER_DEDUP_PREFIX)
+            && matches!(
+                ex.status,
+                ProactiveStatus::Pending | ProactiveStatus::Notified | ProactiveStatus::Snoozed
+            )
+            && !pending_dedups.contains(&ex.dedup_key)
+        {
+            let decision_id = ex
+                .dedup_key
+                .strip_prefix(DECISION_LEDGER_DEDUP_PREFIX)
+                .unwrap_or("");
+            let ledger_status = status_by_id.get(decision_id).map(|s| s.as_str());
+            if matches!(
+                ledger_status,
+                Some("approved" | "rejected" | "expired" | "cancelled")
+            ) {
+                store.update_proactive_item_status(&ex.item_id, ProactiveStatus::AutoResolved, None)?;
+                touched += 1;
+            }
+        }
+    }
+    Ok(touched)
+}
+
+/// 分身侧办妥/忽略决策账本卡 → 经本地 daemon API 回写裁决（CAS/TTL 由账本保证）。
+pub fn decide_ledger_decision(decision_id: &str, approve: bool) -> Result<String> {
+    if !is_valid_decision_id(decision_id) {
+        return Err(WeSlackError::InvalidInput(
+            "invalid_decision_id".to_string(),
+        ));
+    }
+    let token = company_daemon_token();
+    if token.is_empty() {
+        return Err(WeSlackError::McpSourceOffline(
+            "missing_local_daemon_token".to_string(),
+        ));
+    }
+    let decision = if approve { "approve" } else { "reject" };
+    let payload = json!({
+        "decision": decision,
+        "actor": "weslack:boss",
+        "note": "Decided via WeSlack Chief of Staff",
+    });
+    let url = format!(
+        "{}/v1/decisions/{}/decide",
+        company_daemon_base_url(),
+        decision_id
+    );
+    let agent = company_http_agent();
+    let resp = match agent
+        .post(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .send_json(payload)
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => {
+            return Ok("already_gone:decision_not_found".to_string())
+        }
+        Err(ureq::Error::Status(409, _)) => {
+            return Ok("already_gone:decision_conflict".to_string())
+        }
+        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
+            return Err(WeSlackError::McpSourceOffline(
+                "local_daemon_auth_failed".to_string(),
+            ))
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(WeSlackError::McpSourceOffline(format!(
+                "decision_http_{code}"
+            )))
+        }
+        Err(e) => {
+            return Err(WeSlackError::McpSourceOffline(format!(
+                "local_daemon_unreachable: {e}"
+            )))
+        }
+    };
+    let body: Value = resp.into_json().unwrap_or_else(|_| json!({}));
+    if body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let detail = body
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        return Err(WeSlackError::McpSourceOffline(format!(
+            "decision_rejected:{detail}"
+        )));
+    }
+    let status = body
+        .get("decision")
+        .and_then(|d| d.get("status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("updated");
+    Ok(format!("ledger_{decision}_ok:{status}"))
+}
+
 fn synthesize_filehelper_reply(
     store: &HybridStore,
     command_text: &str,

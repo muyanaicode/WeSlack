@@ -1182,6 +1182,20 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     }));
                 }
             }
+            // D-032：决策账本卡办妥/忽略前先回写本地 daemon 账本（CAS/TTL），成功后落本地状态。
+            let mut ledger_decision: Option<serde_json::Value> = None;
+            if let Some(key) = dedup_key.as_deref() {
+                if key.starts_with("decision-ledger:") && matches!(action.as_str(), "done" | "dismiss") {
+                    let decision_id = key.strip_prefix("decision-ledger:").unwrap_or("");
+                    let approve = action == "done";
+                    let note = crate::personal_brain::decide_ledger_decision(decision_id, approve)?;
+                    ledger_decision = Some(json!({
+                        "ok": true,
+                        "decision_id": decision_id,
+                        "note": note,
+                    }));
+                }
+            }
             let updated = match action.as_str() {
                 "done" => store.update_proactive_item_status(&item_id, ProactiveStatus::Done, None)?,
                 "dismiss" => {
@@ -1212,7 +1226,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "daemon_status": read_daemon_status(db_path, &store),
                 "proactive_rev": store.current_proactive_rev()?,
                 "company_decision": company_decision,
-                "cloud_decision": cloud_decision
+                "cloud_decision": cloud_decision,
+                "ledger_decision": ledger_decision
             }))
         }
         "create_manual_reminder" => {

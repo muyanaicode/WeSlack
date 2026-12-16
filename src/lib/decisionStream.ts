@@ -184,7 +184,8 @@ export function buildUnifiedDecisionStream(input: {
     const isUrgent = item.priority === "p0_urgent";
     const isCompanyRun = item.dedup_key.startsWith("company-run:");
     const isCloudApproval = item.dedup_key.startsWith("cloud-approval:");
-    const isCompanyLike = isCompanyRun || isCloudApproval;
+    const isDecisionLedger = item.dedup_key.startsWith("decision-ledger:");
+    const isCompanyLike = isCompanyRun || isCloudApproval || isDecisionLedger;
     const isRecentNotified = Boolean(
       item.notified_at_ts && nowSec - item.notified_at_ts <= 10800,
     );
@@ -231,9 +232,11 @@ export function buildUnifiedDecisionStream(input: {
         ? "随身指令"
         : isCloudApproval
           ? "云端待拍板"
-          : isCompanyRun
-            ? "公司待拍板"
-          : item.kind === "fact_conflict"
+          : isDecisionLedger
+            ? "账本待拍板"
+            : isCompanyRun
+              ? "公司待拍板"
+              : item.kind === "fact_conflict"
             ? "口径冲突"
             : isRecentNotified
               ? "微信提醒"
@@ -252,9 +255,11 @@ export function buildUnifiedDecisionStream(input: {
           ? "文件传输助手"
           : isCloudApproval
             ? "云端 AI Native 公司"
-            : isCompanyRun
-              ? "AI Native 公司"
-              : (CIRCLE_META[item.circle]?.badge ?? "重点跟进"),
+            : isDecisionLedger
+              ? "公司决策账本"
+              : isCompanyRun
+                ? "AI Native 公司"
+                : (CIRCLE_META[item.circle]?.badge ?? "重点跟进"),
       circle: item.circle,
       sessionId: item.session_id,
       sessionTitle: item.session_title || "微信会话",
@@ -279,7 +284,8 @@ export function buildUnifiedDecisionStream(input: {
     // 公司待批卡共用虚拟 session（company-daemon），每张都是独立运行/独立裁决，不能按会话折叠。
     const isCompanyRun = Boolean(
       entry.proactive?.dedup_key.startsWith("company-run:") ||
-        entry.proactive?.dedup_key.startsWith("cloud-approval:"),
+        entry.proactive?.dedup_key.startsWith("cloud-approval:") ||
+        entry.proactive?.dedup_key.startsWith("decision-ledger:"),
     );
     if (
       entry.sessionId &&
@@ -387,7 +393,8 @@ export function selectLiveWeChatReminders(
     if (item.status !== "pending" && item.status !== "notified") return false;
     if (
       item.dedup_key.startsWith("company-run:") ||
-      item.dedup_key.startsWith("cloud-approval:")
+      item.dedup_key.startsWith("cloud-approval:") ||
+      item.dedup_key.startsWith("decision-ledger:")
     )
       return false;
     const notifiedRecently = Boolean(
