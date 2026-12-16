@@ -2,6 +2,13 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-16 · WeSlack v0.3.1 原生 macOS 通知 + 首屏「微信实时提醒」专栏与 Universal DMG 发布
+
+- **根治「脚本编辑器」通知弹窗**：彻底移除 `crates/weslack-core/src/daemon.rs` 的 `osascript display notification` 调用；在 `src-tauri/src/macos_notify.m/.rs` 接入 macOS 原生 `UNUserNotificationCenter`（ARC 内存安全、未打包守护、前台横幅展示、Dock 徽标计数与点击通知直达唤窗并触发 `weslack://focus-proactive`），由 `WeSlack.app` 自身图标发出原生系统通知。
+- **WeSlack 内首屏「微信实时提醒」与公平排序**：新增 `src/features/WeChatRemindersStrip.tsx` 置顶挂载于主分身右栏（排除 `company-run:` 公司待批卡，专注展现真实微信提醒），`rpc.rs` `list_proactive_feed` 同步返回 `agent_tasks` 且 `storage.rs` 优先按 `notified_at_ts` 排序，`decisionStream.ts` 为历史任务增加时间衰减并提权刚触发微信提醒与家人事项，`useWeSlackState.ts` 实时同步 `agentTasks`/`todayEvents` 与通知 toast。
+- **广播噪声过滤与实库净化**：扩展 `personal_brain.rs` `COMMUNITY_TITLE_HINTS`（会员/招聘/求职/加薪/兼职/爱好者等），实库备份 `.weslack-data/weslack.db.bak-20261216-evening` 后净化，彻底清零会员/招聘/爱好者群虚假时间提醒（`noisy_remaining: 0`）并完整保留真实微信提醒。
+- **全门禁与制品核验**：Rust 82/82、Node 11/11、`lint-invariants` 0/19、`design doctor --strict`、`verify-modern-web`、`ego-browser` 5 视口 + `--break-ui` 全绿；制品 `WeSlack-0.3.1-macos-universal.dmg`（20 MB，SHA-256 `15c9a1a831db310a2ba763328838c6e92fece8ea386058047334736053337e1b`）通过 `lipo`（`x86_64 arm64`）、`codesign --verify --deep --strict`、`hdiutil verify` 与只读挂载校验并已安装运行 `/Applications/WeSlack.app`。回滚锚点：`v0.3.0`（`gh release edit v0.3.0 --latest --repo muyanaicode/WeSlack` + 回退 `docs/site/worker.mjs` 重部署）。
+
 ## 2026-12-16 · D-031 个人层↔AI Native 公司驱动桥（真实端到端跑通，专项 9/9，全仓 76/76）
 
 - **上行桥**：微信 filehelper 指令原子写入公司既有 `auto-queue/ws-filehelper-<msg_id>.json`（与 Telegram `tg-lcmd_*` 同契约），由 `company_daemon` 消费为 `work_items` 并派发本机工厂 `run`，写成功才 fire-and-forget 触发一轮 tick；**下行桥**：工厂 `awaiting_human` 运行对账为分身 `proactive_items`（`dedup_key=company-run:<run_id>`），分身点「办妥/忽略」即回写 `POST /v1/runs/<id>/approval`（`actor=weslack:boss`），卡片只是视图、真源在工厂。

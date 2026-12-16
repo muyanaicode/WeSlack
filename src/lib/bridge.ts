@@ -1,5 +1,14 @@
 import type { RpcEnvelope } from "../types";
 
+export interface NotificationPayload {
+  title: string;
+  subtitle: string;
+  body: string;
+  item_ids: string[];
+  coalesced: boolean;
+  urgent: boolean;
+}
+
 interface TauriInternals {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 }
@@ -9,7 +18,10 @@ interface TauriGlobal {
     invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   };
   event?: {
-    listen: (event: string, handler: () => void) => Promise<() => void>;
+    listen: <T = unknown>(
+      event: string,
+      handler: (event: { payload: T }) => void,
+    ) => Promise<() => void>;
   };
 }
 
@@ -136,4 +148,71 @@ export function subscribeProactiveEvents(onDelta: () => void): () => void {
     closed = true;
     source.close();
   };
+}
+
+/** 订阅原生桌面通知事件与通知点击聚焦事件（仅在 Tauri 桌面宿主生效）。 */
+export function subscribeNotificationPayloads(
+  onNotify: (notes: NotificationPayload[]) => void,
+  onFocusItem: (itemId: string) => void,
+): () => void {
+  if (typeof window === "undefined" || !isTauriRuntime()) {
+    return () => {
+      // non-tauri no-op
+    };
+  }
+  const tauriListen = window.__TAURI__?.event?.listen;
+  if (!tauriListen) {
+    return () => {
+      // event api unavailable
+    };
+  }
+
+  let disposed = false;
+  const unlisteners: Array<() => void> = [];
+
+  void tauriListen<NotificationPayload[]>("weslack://proactive-notifications", (ev) => {
+    if (disposed) return;
+    if (Array.isArray(ev?.payload) && ev.payload.length > 0) {
+      onNotify(ev.payload);
+    }
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    })
+    .catch((err) => {
+      console.warn("[WeSlack Tauri] proactive-notifications listen failed:", err);
+    });
+
+  void tauriListen<{ item_id?: string }>("weslack://focus-proactive", (ev) => {
+    if (disposed) return;
+    const itemId = typeof ev?.payload?.item_id === "string" ? ev.payload.item_id : "";
+    onFocusItem(itemId);
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    })
+    .catch((err) => {
+      console.warn("[WeSlack Tauri] focus-proactive listen failed:", err);
+    });
+
+  return () => {
+    disposed = true;
+    for (const fn of unlisteners) {
+      fn();
+    }
+  };
+}
+
+/** 唤起并聚焦 WeSlack 主窗口（仅在 Tauri 桌面宿主生效）。 */
+export async function focusWeSlackWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const tauriInvoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  if (!tauriInvoke) return;
+  try {
+    await tauriInvoke<void>("focus_main_window", {});
+  } catch (err) {
+    console.warn("[WeSlack Tauri] focus_main_window failed:", err);
+  }
 }

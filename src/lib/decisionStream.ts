@@ -370,6 +370,7 @@ export function selectLiveWeChatReminders(
 ): ProactiveItem[] {
   const candidates = proactiveItems.filter((item) => {
     if (item.status !== "pending" && item.status !== "notified") return false;
+    if (item.dedup_key.startsWith("company-run:")) return false;
     const notifiedRecently = Boolean(
       item.notified_at_ts && nowSec - item.notified_at_ts <= 86400,
     );

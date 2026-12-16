@@ -378,6 +378,8 @@ export function App(): ReactElement {
                     personalBrief={s.personalBrief}
                     focusItems={s.focusItems}
                     backlogItems={s.backlogItems}
+                    liveWeChatReminders={s.liveWeChatReminders}
+                    highlightedReminderId={s.highlightedReminderId}
                     focusedIdx={s.focusedDecisionIdx}
                     decisionFilter={s.decisionFilter}
                     quickCommand={s.quickCommand}

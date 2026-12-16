@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import cloudCatalogJson from "../catalog/plans.json";
-import { callBackendRpc, subscribeProactiveEvents } from "../lib/bridge";
+import {
+  callBackendRpc,
+  subscribeNotificationPayloads,
+  subscribeProactiveEvents,
+} from "../lib/bridge";
 import {
   buildUnifiedDecisionStream,
   partitionFocusStream,
   pickOnboardingAhaCard,
+  selectLiveWeChatReminders,
   type DecisionFilter,
 } from "../lib/decisionStream";
 import {
@@ -169,6 +174,7 @@ export function useWeSlackState() {
   );
   const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
   const [focusedDecisionIdx, setFocusedDecisionIdx] = useState<number>(0);
+  const [highlightedReminderId, setHighlightedReminderId] = useState<string | null>(null);
   const [subName, setSubName] = useState<string>("");
   const [subQuery, setSubQuery] = useState<string>("");
   const [subExclude, setSubExclude] = useState<string>("");
@@ -403,11 +409,25 @@ export function useWeSlackState() {
   const refreshProactiveFeedSilent = async () => {
     const res = await callBackendRpc<{
       items: ProactiveItem[];
+      agent_tasks?: AgentTask[];
       daemon_status: DaemonRuntimeStatus;
     }>("list_proactive_feed", { include_resolved: false });
     if (res.ok) {
       setProactiveItems(res.data.items);
       setDaemonStatus(res.data.daemon_status);
+      if (Array.isArray(res.data.agent_tasks)) {
+        setAgentTasks(res.data.agent_tasks);
+      }
+      const nowTs = Date.now() / 1000;
+      setTodayEvents(
+        res.data.items
+          .filter(
+            (item) =>
+              nowTs - (item.notified_at_ts ?? item.created_at_ts) < 86400 &&
+              (item.priority === "p0_urgent" || item.priority === "p1_important"),
+          )
+          .slice(0, 10),
+      );
     }
     const chRes = await callBackendRpc<{
       channels: VirtualChannel[];
@@ -424,7 +444,36 @@ export function useWeSlackState() {
     const unsub = subscribeProactiveEvents(() => {
       void refreshProactiveFeedSilent();
     });
-    return () => unsub();
+    const unsubNotify = subscribeNotificationPayloads(
+      (notes) => {
+        void refreshProactiveFeedSilent();
+        const first = notes[0];
+        if (first) {
+          const targetId = first.item_ids?.[0] ?? null;
+          pushToast(`微信提醒：${first.subtitle || first.title}`, {
+            label: "立即查看",
+            onUndo: () => {
+              setTab("agent");
+              setAgentSubView("inbox");
+              setDecisionFilter("all");
+              if (targetId) setHighlightedReminderId(targetId);
+            },
+          });
+        }
+      },
+      (itemId) => {
+        setTab("agent");
+        setAgentSubView("inbox");
+        setDecisionFilter("all");
+        setContextExpanded(false);
+        if (itemId) setHighlightedReminderId(itemId);
+        void refreshProactiveFeedSilent();
+      },
+    );
+    return () => {
+      unsub();
+      unsubNotify();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -500,6 +549,11 @@ export function useWeSlackState() {
   const { focusItems, backlogItems } = useMemo(
     () => partitionFocusStream(decisionItems),
     [decisionItems],
+  );
+
+  const liveWeChatReminders = useMemo(
+    () => selectLiveWeChatReminders(proactiveItems),
+    [proactiveItems],
   );
 
   const onboardingAhaCard = useMemo(
@@ -1221,7 +1275,7 @@ export function useWeSlackState() {
     todayEvents, agentTasks, setAgentTasks, agentExecutors, agentChoice, setAgentChoice,
     agentChats, setAgentChats, chiefChatId, setChiefChatId, activeChatId, setActiveChatId,
     ownerVoiceProfile, setOwnerVoiceProfile, agentTurns, setAgentTurns,
-    focusItems, backlogItems,
+    focusItems, backlogItems, liveWeChatReminders, highlightedReminderId, setHighlightedReminderId,
     agentDraft, setAgentDraft, agentContext, setAgentContext, agentAlwaysAllowed,
     setAgentAlwaysAllowed, agentSkills, quickCommand, setQuickCommand, taskDeliverables,
     setTaskDeliverables, memoryProfiles, setMemoryProfiles, memoryKindFilter, setMemoryKindFilter,

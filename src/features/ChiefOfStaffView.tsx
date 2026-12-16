@@ -10,6 +10,7 @@ import type { DecisionFilter, UnifiedDecisionItem } from "../lib/decisionStream"
 import { extractSuggestedReply, formatClock, type ShellMode } from "../lib/formatters";
 import { ActionOverflowMenu, StructuredBriefCard } from "../ui/Primitives";
 import { AgentInboxView } from "./AgentInboxView";
+import { WeChatRemindersStrip } from "./WeChatRemindersStrip";
 import type {
   AgentChat,
   AgentChatTurn,
@@ -20,6 +21,7 @@ import type {
   OwnerVoiceProfile,
   PersonalAgentPersona,
   PersonalBriefReport,
+  ProactiveItem,
   WatchSubscription,
 } from "../types";
 
@@ -45,6 +47,8 @@ export function ChiefOfStaffView({
   personalBrief,
   focusItems,
   backlogItems,
+  liveWeChatReminders,
+  highlightedReminderId,
   focusedIdx,
   decisionFilter,
   quickCommand,
@@ -106,6 +110,8 @@ export function ChiefOfStaffView({
   personalBrief: PersonalBriefReport | null;
   focusItems: UnifiedDecisionItem[];
   backlogItems: UnifiedDecisionItem[];
+  liveWeChatReminders: ProactiveItem[];
+  highlightedReminderId: string | null;
   focusedIdx: number;
   decisionFilter: DecisionFilter;
   quickCommand: string;
@@ -158,9 +164,15 @@ export function ChiefOfStaffView({
   onRehearseHardwarePod: (sessionId: string, replyText?: string, filePath?: string) => void;
 }): ReactElement {
   const isRunning = agentTurns.some((t) => t.role === "agent" && t.status === "running");
-  const isReminderDraft = /^(?:提醒|明早|明天|今天|今晚|下午|上午|半小时后|\d+分钟后|\d+小时后)/.test(
-    agentDraft.trim(),
+  const trimmedDraft = agentDraft.trim();
+  const looksLikeQuestion = /[？?]|(?:谁|什么|哪|怎么|为何|为什么|多少|几条|有没有)/.test(
+    trimmedDraft,
   );
+  const isReminderDraft =
+    !looksLikeQuestion &&
+    /^(?:提醒我?|记得|(?:明早|明天|今晚|下午|上午|半小时后|\d+分钟后|\d+小时后).*(?:提醒|记得|开会|跟进|发|回|交|看房|联系))/.test(
+      trimmedDraft,
+    );
   const ownerName =
     ownerVoiceProfile?.detected_owner_name && ownerVoiceProfile.detected_owner_name !== "我"
       ? ownerVoiceProfile.detected_owner_name
@@ -525,8 +537,17 @@ export function ChiefOfStaffView({
         </section>
       </div>
 
-      {/* Secondary Column: Today's 3-7 True Decisions (Work + Life Equal Priority) */}
+      {/* Secondary Column: Live WeChat Reminders + Today's 3-7 True Decisions */}
       <div className="chief-focus-column">
+        <WeChatRemindersStrip
+          items={liveWeChatReminders}
+          highlightedItemId={highlightedReminderId}
+          busyAction={busyAction}
+          onFilterAllReminders={() => onFilterChange("reminders")}
+          onStageHandoff={onStageHandoff}
+          onActProactive={onActProactive}
+          onJumpToSession={onJumpToSession}
+        />
         <AgentInboxView
           embeddedInChief
           shellMode={shellMode}
