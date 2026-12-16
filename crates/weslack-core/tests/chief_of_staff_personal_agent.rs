@@ -1702,10 +1702,16 @@ fn decision_ledger_pending_items_sync_and_auto_resolve() {
         [],
     )
     .expect("insert local_factory");
+    let now = 1_797_400_000i64;
+    conn.execute(
+        "INSERT INTO decisions VALUES ('dec_expired_1','egress','已过期待批','过期不应成卡',
+          'mail:2','sha256:ghi','回滚',100,100,?1,'pending','api')",
+        [now - 10],
+    )
+    .expect("insert expired pending");
     drop(conn);
 
     let db = dir.join("weslack.db");
-    let now = 1_797_400_000i64;
     let touched = sync_decision_ledger(&db, now).expect("sync ledger");
     assert!(touched >= 1, "应至少新增 1 张决策账本卡");
     let store = HybridStore::open(&db).expect("open store");
@@ -1720,7 +1726,9 @@ fn decision_ledger_pending_items_sync_and_auto_resolve() {
     assert_eq!(card.status, ProactiveStatus::Pending);
     assert_eq!(card.session_id, "decision-ledger");
     assert!(card.title.contains("向客户发送方案邮件"));
-    assert!(card.summary.contains("egress"));
+    assert!(card.summary.contains("外发"), "风险等级应为中文可读：{}", card.summary);
+    assert!(!card.evidence_excerpt.contains("risk="), "不得输出 k=v 机器串：{}", card.evidence_excerpt);
+    assert!(card.evidence_excerpt.contains("来自公司决策账本"));
     let card_id = card.item_id.clone();
 
     // 账本裁决为 approved → 下一轮同步把本地 pending 卡置 AutoResolved。

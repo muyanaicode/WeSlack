@@ -491,6 +491,7 @@ pub fn sanitize_personal_agent_database(
         let stale_routine = item.circle != CircleTier::FamilyInner
             && !item.dedup_key.starts_with("company-run:")
             && !item.dedup_key.starts_with("cloud-approval:")
+            && !item.dedup_key.starts_with("decision-ledger:")
             && item.due_at_ts.map(|d| d < now_ts - 86400).unwrap_or(true)
             && now_ts.saturating_sub(item.created_at_ts) > 3 * 86400;
 
@@ -2282,6 +2283,27 @@ fn decision_ledger_item_id(decision_id: &str) -> String {
     format!("pi-dl-{hex}")
 }
 
+fn decision_risk_label(risk_class: &str) -> &'static str {
+    match risk_class {
+        "observe" => "只读",
+        "draft" => "草稿",
+        "reversible" => "可逆",
+        "egress" => "外发",
+        "irreversible" => "不可逆",
+        "financial" => "资金",
+        "prod_write" => "生产写入",
+        "admin" => "权限变更",
+        _ => "未分类",
+    }
+}
+
+fn decision_priority(risk_class: &str) -> ProactivePriority {
+    match risk_class {
+        "egress" | "irreversible" | "financial" | "prod_write" | "admin" => ProactivePriority::P0Urgent,
+        _ => ProactivePriority::P1Important,
+    }
+}
+
 /// 同步决策账本 pending 决策进分身待拍板流（读只读账本；只增/自愈，已知终态才消解）。
 pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
     let ledger_path = decision_ledger_db_path();
@@ -2295,10 +2317,12 @@ pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
         Ok(c) => c,
         Err(_) => return Ok(0),
     };
+    let _ = conn.busy_timeout(Duration::from_millis(2000));
     let Ok(mut stmt) = conn.prepare(
         "SELECT decision_id, risk_class, title, summary, subject_ref, artifact_digest, rollback_plan, \
                 created_at_ts, updated_at_ts, expires_at_ts \
          FROM decisions WHERE status = 'pending' AND source <> 'local_factory' \
+           AND (expires_at_ts IS NULL OR expires_at_ts >= ?1) \
          ORDER BY created_at_ts DESC LIMIT 50",
     ) else {
         return Ok(0);
@@ -2315,7 +2339,7 @@ pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
         created_at_ts: i64,
         expires_at_ts: Option<i64>,
     }
-    let rows: Vec<PendingRow> = match stmt.query_map([], |r| {
+    let rows: Vec<PendingRow> = match stmt.query_map([now_ts], |r| {
         Ok(PendingRow {
             decision_id: r.get::<_, String>(0)?,
             risk_class: r.get::<_, String>(1)?,
@@ -2342,31 +2366,40 @@ pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
         }
         let dedup_key = format!("{DECISION_LEDGER_DEDUP_PREFIX}{}", row.decision_id);
         let title = format!("待拍板：{}", truncate_chars(row.title.trim(), 60));
-        let summary_parts = [
-            format!("[{}]", row.risk_class),
-            row.summary.trim().to_string(),
-            if row.rollback_plan.trim().is_empty() {
-                String::new()
-            } else {
-                format!("回滚：{}", row.rollback_plan.trim())
-            },
-        ];
+        let risk_label = decision_risk_label(&row.risk_class);
+        let detail = if row.summary.trim().is_empty() {
+            row.title.trim()
+        } else {
+            row.summary.trim()
+        };
+        let rollback_part = if row.rollback_plan.trim().is_empty() {
+            String::new()
+        } else {
+            format!("；回滚：{}", row.rollback_plan.trim())
+        };
         let summary = truncate_chars(
-            &summary_parts
-                .into_iter()
-                .filter(|s| !s.is_empty() && s != "[]")
-                .collect::<Vec<_>>()
-                .join(" · "),
+            &format!("{risk_label}事项：{detail}{rollback_part}"),
             180,
         );
+        let deadline_part = row
+            .expires_at_ts
+            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+            .map(|d| format!("；处置期限：{}", d.format("%Y-%m-%d %H:%M UTC")))
+            .unwrap_or_default();
         let evidence = truncate_chars(
             &format!(
-                "decision_id={} risk={} subject={} artifact={} expires={}",
-                row.decision_id,
-                row.risk_class,
-                row.subject_ref,
-                row.artifact_digest,
-                row.expires_at_ts.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string())
+                "来自公司决策账本；影响对象：{}{}{}",
+                if row.subject_ref.trim().is_empty() {
+                    "见事项说明"
+                } else {
+                    row.subject_ref.trim()
+                },
+                if row.artifact_digest.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("；产物摘要：{}", row.artifact_digest.trim())
+                },
+                deadline_part
             ),
             140,
         );
@@ -2375,7 +2408,7 @@ pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
             dedup_key: dedup_key.clone(),
             kind: ProactiveKind::OrderOrService,
             circle: CircleTier::NetworkNurture,
-            priority: ProactivePriority::P0Urgent,
+            priority: decision_priority(&row.risk_class),
             status: ProactiveStatus::Pending,
             session_id: DECISION_LEDGER_SESSION_ID.to_string(),
             session_title: "公司决策账本 · 待拍板".to_string(),
@@ -2396,11 +2429,18 @@ pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
     let pending_dedups: HashSet<String> = row_updated.keys().cloned().collect();
 
     // terminal statuses for existing ledger cards (to auto-resolve)
-    let mut status_by_id: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    if let Ok(mut st) = conn.prepare("SELECT decision_id, status FROM decisions") {
-        if let Ok(iter) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-            for pair in iter.flatten() {
-                status_by_id.insert(pair.0, pair.1);
+    let mut status_by_id: std::collections::HashMap<String, (String, Option<i64>)> =
+        std::collections::HashMap::new();
+    if let Ok(mut st) = conn.prepare("SELECT decision_id, status, expires_at_ts FROM decisions") {
+        if let Ok(iter) = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        }) {
+            for (id, status, expires_at_ts) in iter.flatten() {
+                status_by_id.insert(id, (status, expires_at_ts));
             }
         }
     }
@@ -2444,11 +2484,14 @@ pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
                 .dedup_key
                 .strip_prefix(DECISION_LEDGER_DEDUP_PREFIX)
                 .unwrap_or("");
-            let ledger_status = status_by_id.get(decision_id).map(|s| s.as_str());
-            if matches!(
-                ledger_status,
-                Some("approved" | "rejected" | "expired" | "cancelled")
-            ) {
+            let terminal = match status_by_id.get(decision_id) {
+                None => true,
+                Some((status, expires_at_ts)) => {
+                    status != "pending"
+                        || expires_at_ts.map(|ts| ts < now_ts).unwrap_or(false)
+                }
+            };
+            if terminal {
                 store.update_proactive_item_status(&ex.item_id, ProactiveStatus::AutoResolved, None)?;
                 touched += 1;
             }
@@ -2491,8 +2534,20 @@ pub fn decide_ledger_decision(decision_id: &str, approve: bool) -> Result<String
         Err(ureq::Error::Status(404, _)) => {
             return Ok("already_gone:decision_not_found".to_string())
         }
-        Err(ureq::Error::Status(409, _)) => {
-            return Ok("already_gone:decision_conflict".to_string())
+        Err(ureq::Error::Status(409, resp)) => {
+            let body: Value = resp.into_json().unwrap_or_else(|_| json!({}));
+            let detail = body
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .unwrap_or("conflict");
+            let same_already = (approve && detail.contains("already_approved"))
+                || (!approve && detail.contains("already_rejected"));
+            if same_already {
+                return Ok(format!("already_decided:{}", detail));
+            }
+            return Err(WeSlackError::McpSourceOffline(format!(
+                "decision_conflict:{detail}"
+            )));
         }
         Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
             return Err(WeSlackError::McpSourceOffline(

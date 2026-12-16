@@ -2,6 +2,11 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-17 · D-032 决策账本消费复核修复（agy 独立 Critic 缺陷修复，专项 21/21）
+
+- **修复 4 项**：①`storage.rs` `open_proactive_counts` / `archive_stale_proactive_items` 与 `personal_brain.rs` `sanitize_personal_agent_database` 增加 `decision-ledger:` 豁免，避免 7 天归档/3 天净化把待批账本卡误置 Dismissed；②`sync_decision_ledger` 增加 `busy_timeout(2s)`、SQL 过滤 `expires_at_ts >= now`，对账时把过期/账本已不存在的 pending 卡置 `AutoResolved`；③`decide_ledger_decision` 解析 409 响应体：同向已决幂等返回，反向冲突/过期/TTL 过期返回显式 Err（不再假报已标记办妥）；④卡片文案去除 `k=v` 机器串（FM-079），风险等级中文化并按等级映射 P0/P1，不再一律 P0Urgent。
+- **验证**：`cargo test --offline -p weslack-core --test chief_of_staff_personal_agent` 21/21、`cargo test --workspace --offline` 91/91、`npm test` 11/11、factory-guard 审计 PASS；新增测试覆盖过期 pending 不成卡、中文风险摘要、无 k=v 机器串；release CLI + Universal `/Applications/WeSlack.app` 已重建安装并重启。
+
 ## 2026-12-17 · D-032 决策账本接入 WeSlack 统一待拍板（专项 21/21，全仓 91/91）
 
 - **改动**：`personal_brain.rs` 新增 `sync_decision_ledger`（只读 `~/.agents/company/runtime/local-daemon/decision_ledger.db` pending 且 `source<>'local_factory'` 决策 → `decision-ledger:<decision_id>` 卡；账本终态后本地卡 AutoResolved；local_factory 不重复，已由 `company-run:` 覆盖）与 `decide_ledger_decision`（RPC done/dismiss 先 POST 本地 daemon `/v1/decisions/<id>/decide`，404/409 幂等消单，缺 token 显式报错）；`daemon.rs` tick 1.12 接入；前端决策流/收件箱/撤销抑制/实时提醒豁免 `decision-ledger:` 前缀。
