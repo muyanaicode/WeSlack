@@ -1116,8 +1116,10 @@ fn company_pending_sync_reconciles_proactive_items() {
 
     // 当前工厂待批集只剩 run_done1。
     let fresh_item = company_run_to_proactive_item(&done_run, now).expect("mapper fresh");
-    // guard: allow reconcile 仅为新增 allow_auto_resolve 参数（true = 完整列表），原有 expect 断言不变
-    let touched = reconcile_company_pending_items(&store, &[fresh_item], true).expect("reconcile");
+    // 逐卡核实白名单：仅 stale 卡经 GET 核实为终态/已不存在才消解
+    let verified = std::collections::HashSet::from(["company-run:run_stale1".to_string()]);
+    let touched =
+        reconcile_company_pending_items(&store, &[fresh_item], &verified).expect("reconcile");
     assert!(touched >= 2, "应至少重置 1 张 + 消解 1 张，实际 touched={touched}");
 
     let items = store
@@ -1215,7 +1217,9 @@ fn company_reconcile_respects_window_and_snoozed() {
     item.status = ProactiveStatus::Snoozed;
     store.upsert_proactive_item(&item, &[]).expect("seed snoozed");
 
-    reconcile_company_pending_items(&store, &[], false).expect("reconcile saturated");
+    // 未核实（白名单为空）的离集卡不得被推断关单
+    reconcile_company_pending_items(&store, &[], &std::collections::HashSet::new())
+        .expect("reconcile unverified");
     let status = store
         .list_proactive_items(None, true, 10)
         .expect("list")
@@ -1225,7 +1229,10 @@ fn company_reconcile_respects_window_and_snoozed() {
         .expect("item");
     assert_eq!(status, ProactiveStatus::Snoozed, "饱和窗口不得误置 AutoResolved");
 
-    reconcile_company_pending_items(&store, &[], true).expect("reconcile full");
+    // 单卡核实后只消解白名单里的卡（不连坐其他卡）
+    let snoozed_verified =
+        std::collections::HashSet::from(["company-run:run_snoozed1".to_string()]);
+    reconcile_company_pending_items(&store, &[], &snoozed_verified).expect("reconcile verified");
     let status = store
         .list_proactive_items(None, true, 10)
         .expect("list")

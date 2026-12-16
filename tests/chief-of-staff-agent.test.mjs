@@ -8,6 +8,19 @@ import { createSidecarPreviewServer } from "../scripts/preview-server.mjs";
 test("Chief-of-Staff bootstrap, sanitize_personal_agent, and filehelper_poll RPC contract", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "weslack-chief-rpc-"));
   const dbPath = join(tempDir, "test.db");
+  // 隔离公司运行时：rpc-stdio 子进程继承 env，filehelper_poll 的队列归档绝不能触碰真实 auto-queue/company_daemon.db。
+  const companyEnv = {
+    WESLACK_COMPANY_AUTO_QUEUE_DIR: join(tempDir, "company-queue"),
+    COMPANY_RUNTIME_DIR: join(tempDir, "company-runtime"),
+    WESLACK_LOCAL_DAEMON_URL: "http://127.0.0.1:1",
+    WESLACK_LOCAL_DAEMON_TOKEN: "test-token",
+    WESLACK_COMPANY_DAEMON_SCRIPT: "/usr/bin/true",
+  };
+  const prevEnv = {};
+  for (const [key, value] of Object.entries(companyEnv)) {
+    prevEnv[key] = process.env[key];
+    process.env[key] = value;
+  }
 
   const server = createSidecarPreviewServer({ dbPath });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -52,6 +65,10 @@ test("Chief-of-Staff bootstrap, sanitize_personal_agent, and filehelper_poll RPC
     assert.ok(Array.isArray(fh.data.chief_turns), "filehelper_poll must return chief_turns");
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await rm(tempDir, { recursive: true, force: true });
   }
 });

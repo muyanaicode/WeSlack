@@ -157,6 +157,11 @@ export function buildUnifiedDecisionStream(input: {
     if (seenProactiveIds.has(item.item_id)) continue;
     seenProactiveIds.add(item.item_id);
 
+    // 延后且尚未到期的卡不进入决策流（否则未来 remind_at_ts 会把 snoozed 卡顶到首位占住聚焦位）。
+    if (item.status === "snoozed" && item.remind_at_ts != null && item.remind_at_ts > nowSec) {
+      continue;
+    }
+
     const dedupKey = normalizeTitleKey(item.session_id, item.title);
     if (seenTaskKeys.has(dedupKey)) {
       const existing = items.find(
@@ -194,14 +199,15 @@ export function buildUnifiedDecisionStream(input: {
         : isUrgent || isRecentNotified
           ? "urgent"
           : "followup";
+    // 公司待批卡固定 97：不抢 fresh urgent/任务(100-103) 与随身指令(101) 的聚焦位（旧逻辑会落到 103 占满 7/7）。
     const rank = isFamily
       ? 106
-      : isRecentNotified || isFreshUrgent
-        ? 103
-        : item.session_id === "filehelper"
-          ? 101
-          : isCompanyRun
-            ? 97
+      : isCompanyRun
+        ? 97
+        : isRecentNotified || isFreshUrgent
+          ? 103
+          : item.session_id === "filehelper"
+            ? 101
             : tier === "ready"
               ? 95
               : isDueReminder

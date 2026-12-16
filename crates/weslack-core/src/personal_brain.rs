@@ -1057,8 +1057,6 @@ pub fn process_filehelper_remote_commands(
     allow_live_model: bool,
     force_process_latest: bool,
 ) -> Result<Vec<FilehelperCommandReceipt>> {
-    // 手动 filehelper_poll 可能没有新消息（早退）：先归档一次已消费队列，避免只靠 daemon tick 才清理。
-    let _ = prune_ingested_filehelper_queue();
     let store = HybridStore::open(db_path)?;
     let Some(fh_sess) = store.get_session(FILEHELPER_SESSION_ID)? else {
         return Ok(Vec::new());
@@ -1066,6 +1064,9 @@ pub fn process_filehelper_remote_commands(
     if !fh_sess.whitelisted || fh_sess.blacklisted {
         return Ok(Vec::new());
     }
+    // 手动 filehelper_poll 可能没有新消息（后续早退）：入口先归档一次已消费队列，避免只靠 daemon tick 才清理。
+    // （放在 filehelper 会话校验之后：无该会话的测试库不触碰真实队列。）
+    let _ = prune_ingested_filehelper_queue();
 
     let cursor = match store.engine_get(FILEHELPER_CURSOR_KEY)? {
         Some(v) => v.parse::<i64>().unwrap_or(0),
@@ -1626,12 +1627,13 @@ fn cap_processed_queue(dir: &std::path::Path, keep: usize) {
 }
 
 /// 待拍板对账（无网络）：新运行入卡、仍待批的已办结卡重置 Pending（裁决未落工厂时自愈）、
-/// 已离开待批集的卡置 AutoResolved。真源在工厂运行状态，本函数只是视图对齐。
-/// `allow_auto_resolve=false`（工厂列表疑似截断）时只增/自愈，不做「消失即关单」推断。
+/// 逐张核实已离开待批集的卡置 AutoResolved。真源在工厂运行状态，本函数只是视图对齐。
+/// `verified_resolved` 是调用方逐卡 GET 核实为终态/已不存在的 dedup 白名单：
+/// 只有在白名单内的卡才允许 AutoResolved，未核实（请求失败/超上限）的一律保持原状。
 pub fn reconcile_company_pending_items(
     store: &HybridStore,
     items: &[ProactiveItem],
-    allow_auto_resolve: bool,
+    verified_resolved: &HashSet<String>,
 ) -> Result<usize> {
     let mut touched = 0usize;
     let pending_dedups: HashSet<String> = items.iter().map(|i| i.dedup_key.clone()).collect();
@@ -1660,13 +1662,13 @@ pub fn reconcile_company_pending_items(
         }
     }
     for ex in &existing {
-        if allow_auto_resolve
-            && ex.dedup_key.starts_with(COMPANY_RUN_DEDUP_PREFIX)
+        if ex.dedup_key.starts_with(COMPANY_RUN_DEDUP_PREFIX)
             && matches!(
                 ex.status,
                 ProactiveStatus::Pending | ProactiveStatus::Notified | ProactiveStatus::Snoozed
             )
             && !pending_dedups.contains(&ex.dedup_key)
+            && verified_resolved.contains(&ex.dedup_key)
         {
             store.update_proactive_item_status(&ex.item_id, ProactiveStatus::AutoResolved, None)?;
             touched += 1;
@@ -1719,19 +1721,18 @@ pub fn sync_company_pending_approvals(db_path: &Path, now_ts: i64) -> Result<usi
                 && !listed_pending.contains(&i.dedup_key)
         })
         .collect();
+    // 逐卡白名单：只把本 tick 实际核实过的卡加入 verified_resolved，单卡失败不连坐其他卡；
+    // 每 tick 上限 VERIFY_CAP 张，已消解的卡下轮不再出现，剩余卡随后续 tick 逐个消化。
     const VERIFY_CAP: usize = 20;
-    let mut all_verified = true;
-    for (idx, card) in unresolved.iter().enumerate() {
-        if idx >= VERIFY_CAP {
-            all_verified = false;
-            break;
-        }
+    let mut verified_resolved: HashSet<String> = HashSet::new();
+    for card in unresolved.iter().take(VERIFY_CAP) {
         let run_id = card
             .dedup_key
             .strip_prefix(COMPANY_RUN_DEDUP_PREFIX)
             .unwrap_or("");
         if run_id.is_empty() || !is_valid_run_id(run_id) {
-            all_verified = false;
+            // 非法运行号不可能存在于工厂，属于本地孤儿卡：允许对账清除。
+            verified_resolved.insert(card.dedup_key.clone());
             continue;
         }
         match fetch_company_run(&agent, &token, run_id) {
@@ -1739,15 +1740,21 @@ pub fn sync_company_pending_approvals(db_path: &Path, now_ts: i64) -> Result<usi
                 if let Some(item) = company_run_to_proactive_item(&view, now_ts) {
                     // 仍在待批但不在前 50 条列表：保留并参与对账（自愈漂移）。
                     items.push(item);
+                } else {
+                    // 确认已离开 awaiting_human（终态）。
+                    verified_resolved.insert(card.dedup_key.clone());
                 }
-                // 终态/已离开待批：不在 items 中，all_verified 为真时由 reconcile 置 AutoResolved。
             }
-            Err(_) => {
-                all_verified = false;
+            Err(CompanyRunFetchError::NotFound) => {
+                // 工厂已无此运行（轮转/清理）：本地卡无裁决对象，可安全消解。
+                verified_resolved.insert(card.dedup_key.clone());
+            }
+            Err(CompanyRunFetchError::Other(_)) => {
+                // 本卡本次无法核实：保持原状，下一轮重试；不影响其他卡。
             }
         }
     }
-    reconcile_company_pending_items(&store, &items, all_verified)
+    reconcile_company_pending_items(&store, &items, &verified_resolved)
 }
 
 fn is_valid_run_id(run_id: &str) -> bool {
@@ -1758,22 +1765,38 @@ fn is_valid_run_id(run_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+enum CompanyRunFetchError {
+    /// 工厂 404 run_not_found（运行被清理/轮转）。
+    NotFound,
+    /// 网络/5xx/解析失败等瞬态错误：不得据此推断关单。
+    Other(String),
+}
+
 fn fetch_company_run(
     agent: &ureq::Agent,
     token: &str,
     run_id: &str,
-) -> std::result::Result<Value, String> {
+) -> std::result::Result<Value, CompanyRunFetchError> {
     let url = format!("{}/v1/runs/{}", company_daemon_base_url(), run_id);
-    let resp = agent
+    // ureq 2.10：HTTP >=400 以 Err(ureq::Error::Status(code, resp)) 返回，需显式分支。
+    let resp = match agent
         .get(&url)
         .set("Authorization", &format!("Bearer {token}"))
         .call()
-        .map_err(|e| format!("get_run_failed: {e}"))?;
-    if !(200..300).contains(&resp.status()) {
-        return Err(format!("get_run_http_{}", resp.status()));
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => return Err(CompanyRunFetchError::NotFound),
+        Err(e) => return Err(CompanyRunFetchError::Other(format!("get_run_failed: {e}"))),
+    };
+    let status = resp.status();
+    if status == 404 {
+        return Err(CompanyRunFetchError::NotFound);
+    }
+    if !(200..300).contains(&status) {
+        return Err(CompanyRunFetchError::Other(format!("get_run_http_{status}")));
     }
     resp.into_json()
-        .map_err(|e| format!("get_run_parse_failed: {e}"))
+        .map_err(|e| CompanyRunFetchError::Other(format!("get_run_parse_failed: {e}")))
 }
 
 /// 在分身侧办妥/忽略公司待批卡后，回写工厂裁决（与 Telegram 桥同一 HTTP 契约）。
@@ -1794,13 +1817,12 @@ pub fn decide_company_run(run_id: &str, approve: bool) -> Result<String> {
     let base = company_daemon_base_url();
     let agent = company_http_agent();
     let auth = format!("Bearer {token}");
-    let view: Value = agent
-        .get(&format!("{base}/v1/runs/{run_id}"))
-        .set("Authorization", &auth)
-        .call()
-        .map_err(|e| WeSlackError::McpSourceOffline(format!("get_run_failed: {e}")))?
-        .into_json()
-        .map_err(|e| WeSlackError::McpSourceOffline(format!("get_run_parse_failed: {e}")))?;
+    let view: Value = match fetch_company_run(&agent, &token, run_id) {
+        Ok(v) => v,
+        // 工厂已无此运行（清理/轮转）：视为已了结，允许分身卡消单，绝不永久报错死锁。
+        Err(CompanyRunFetchError::NotFound) => return Ok("already_gone:not_found".to_string()),
+        Err(CompanyRunFetchError::Other(m)) => return Err(WeSlackError::McpSourceOffline(m)),
+    };
     // 工厂终态运行的 view 仍保留 approval.approval_id（实测 rolled_back 也返回 apr_*），
     // 必须先看 status：已不在 awaiting_human 就视为已裁决，绝不再 POST（否则 409 死锁卡片）。
     let status = view
@@ -1828,25 +1850,46 @@ pub fn decide_company_run(run_id: &str, approve: bool) -> Result<String> {
         "note": "Decided via WeSlack Chief of Staff",
     });
     let approval_url = format!("{base}/v1/runs/{run_id}/approval");
-    let resp = agent
+    // ureq 2.10：409 Conflict 以 Err(ureq::Error::Status(409, _)) 返回（不会落到 Ok(resp)）。
+    let resp = match agent
         .post(&approval_url)
         .set("Authorization", &auth)
         .send_json(payload)
-        .map_err(|e| WeSlackError::McpSourceOffline(format!("approval_post_failed: {e}")))?;
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(409, _)) => {
+            // 竞态：GET 与 POST 之间已在 Telegram/Console 裁决 → 工厂 409；复核 status 后按已终态返回，不形成僵尸卡。
+            return match fetch_company_run(&agent, &token, run_id) {
+                Ok(latest) => {
+                    let latest_status = latest
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    if latest_status != "awaiting_human" {
+                        Ok(format!("already_terminal:{latest_status}"))
+                    } else {
+                        Err(WeSlackError::McpSourceOffline(
+                            "approval_conflict_409".to_string(),
+                        ))
+                    }
+                }
+                Err(CompanyRunFetchError::NotFound) => Ok("already_gone:not_found".to_string()),
+                Err(CompanyRunFetchError::Other(m)) => Err(WeSlackError::McpSourceOffline(m)),
+            };
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(WeSlackError::McpSourceOffline(format!(
+                "approval_http_{code}"
+            )));
+        }
+        Err(e) => {
+            return Err(WeSlackError::McpSourceOffline(format!(
+                "approval_post_failed: {e}"
+            )));
+        }
+    };
     let http_status = resp.status();
     if !(200..300).contains(&http_status) {
-        // 竞态：GET 与 POST 之间已在 Telegram/Console 裁决 → 工厂 409；复核 status 后按已终态返回，不形成僵尸卡。
-        if http_status == 409 {
-            if let Ok(latest) = fetch_company_run(&agent, &token, run_id) {
-                let latest_status = latest
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                if latest_status != "awaiting_human" {
-                    return Ok(format!("already_terminal:{latest_status}"));
-                }
-            }
-        }
         return Err(WeSlackError::McpSourceOffline(format!(
             "approval_http_{http_status}"
         )));
