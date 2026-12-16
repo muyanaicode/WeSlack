@@ -1169,6 +1169,19 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     "note": note,
                 }));
             }
+            // D-031 P2：云端待批卡同理先回写 Cloud Runtime（bridge 共享密钥），成功后落本地状态。
+            let mut cloud_decision: Option<serde_json::Value> = None;
+            if let Some(key) = dedup_key.as_deref() {
+                if key.starts_with("cloud-approval:") && matches!(action.as_str(), "done" | "dismiss") {
+                    let approve = action == "done";
+                    let note = crate::personal_brain::decide_cloud_approval(key, approve)?;
+                    cloud_decision = Some(json!({
+                        "ok": true,
+                        "dedup_key": key,
+                        "note": note,
+                    }));
+                }
+            }
             let updated = match action.as_str() {
                 "done" => store.update_proactive_item_status(&item_id, ProactiveStatus::Done, None)?,
                 "dismiss" => {
@@ -1198,7 +1211,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "items": store.list_proactive_items(None, false, 60)?,
                 "daemon_status": read_daemon_status(db_path, &store),
                 "proactive_rev": store.current_proactive_rev()?,
-                "company_decision": company_decision
+                "company_decision": company_decision,
+                "cloud_decision": cloud_decision
             }))
         }
         "create_manual_reminder" => {

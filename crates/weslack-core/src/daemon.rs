@@ -434,6 +434,11 @@ pub fn run_daemon_tick(
         let _ = crate::personal_brain::sync_company_pending_approvals(db_path, now_ts);
     }
 
+    // 1.11 D-031 P2 云端 Needs You 回程：telegram-local-bridge 同步的云端 awaiting_approval 对账进分身
+    if p_cfg.daemon_enabled {
+        let _ = crate::personal_brain::sync_cloud_pending_approvals(db_path, now_ts);
+    }
+
     // 3. 逐个白名单会话运行主动事件分诊（仅近 7 天活跃 + 全局积压封顶，避免全量会话洪泛）
     let mut new_proactive_items = 0usize;
     let sessions = store.list_sessions()?;

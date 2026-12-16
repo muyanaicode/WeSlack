@@ -205,8 +205,10 @@ export function AgentInboxView({
       }
     } else if (item.proactive) {
       const pid = item.proactive.item_id;
-      // 公司待批卡挂在虚拟 session（company-daemon）上，没有微信会话脉络可跳/可静音。
-      const isCompanyRun = item.proactive.dedup_key.startsWith("company-run:");
+      // 公司/云端待批卡挂在虚拟 session（company-daemon / cloud-runtime）上，没有微信会话脉络可跳/可静音。
+      const isCompanyRun =
+        item.proactive.dedup_key.startsWith("company-run:") ||
+        item.proactive.dedup_key.startsWith("cloud-approval:");
       overflowItems.push(
         {
           id: `${item.id}-snooze-30m`,

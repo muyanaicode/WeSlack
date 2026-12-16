@@ -2167,7 +2167,7 @@ impl HybridStore {
         // 公司待批卡（company-run:）真源在工厂，不参与 7 天陈旧过滤（否则老运行在列表里但顶栏漏计）。
         let actionable_filter = "status IN ('pending', 'notified', 'snoozed')
                AND priority != 'p2_digest'
-               AND (created_at_ts >= ?1 OR dedup_key LIKE 'company-run:%')";
+               AND (created_at_ts >= ?1 OR dedup_key LIKE 'company-run:%' OR dedup_key LIKE 'cloud-approval:%')";
         let cutoff = chrono::Utc::now().timestamp() - 7 * 24 * 3600;
         let total: i64 = self.conn.query_row(
             &format!("SELECT COUNT(*) FROM proactive_items WHERE {actionable_filter}"),
@@ -3364,7 +3364,7 @@ impl HybridStore {
         let changed = self.conn.execute(
             "UPDATE proactive_items SET status = 'dismissed', updated_at_ts = ?1
              WHERE created_at_ts < ?2 AND status IN ('pending', 'notified', 'snoozed')
-               AND dedup_key NOT LIKE 'company-run:%'",
+               AND dedup_key NOT LIKE 'company-run:%' AND dedup_key NOT LIKE 'cloud-approval:%'",
             params![now_ts, cutoff_ts],
         )?;
         Ok(changed)

@@ -688,7 +688,10 @@ export function useWeSlackState() {
     // 公司待批卡的裁决已 POST 到工厂，不可撤销；不展示假「撤销」。
     const isCompanyDecision =
       proactiveItems.some(
-        (item) => item.item_id === itemId && item.dedup_key.startsWith("company-run:"),
+        (item) =>
+          item.item_id === itemId &&
+          (item.dedup_key.startsWith("company-run:") ||
+            item.dedup_key.startsWith("cloud-approval:")),
       ) && (action === "done" || action === "dismiss");
     if (isCompanyDecision) {
       pushToast(label);

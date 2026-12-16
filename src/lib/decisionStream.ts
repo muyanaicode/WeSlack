@@ -183,6 +183,8 @@ export function buildUnifiedDecisionStream(input: {
     const isFamily = item.circle === "family_inner";
     const isUrgent = item.priority === "p0_urgent";
     const isCompanyRun = item.dedup_key.startsWith("company-run:");
+    const isCloudApproval = item.dedup_key.startsWith("cloud-approval:");
+    const isCompanyLike = isCompanyRun || isCloudApproval;
     const isRecentNotified = Boolean(
       item.notified_at_ts && nowSec - item.notified_at_ts <= 10800,
     );
@@ -202,7 +204,7 @@ export function buildUnifiedDecisionStream(input: {
     // 公司待批卡固定 97：不抢 fresh urgent/任务(100-103) 与随身指令(101) 的聚焦位（旧逻辑会落到 103 占满 7/7）。
     const rank = isFamily
       ? 106
-      : isCompanyRun
+      : isCompanyLike
         ? 97
         : isRecentNotified || isFreshUrgent
           ? 103
@@ -227,8 +229,10 @@ export function buildUnifiedDecisionStream(input: {
       ? "家人私密"
       : item.session_id === "filehelper"
         ? "随身指令"
-        : isCompanyRun
-          ? "公司待拍板"
+        : isCloudApproval
+          ? "云端待拍板"
+          : isCompanyRun
+            ? "公司待拍板"
           : item.kind === "fact_conflict"
             ? "口径冲突"
             : isRecentNotified
@@ -246,9 +250,11 @@ export function buildUnifiedDecisionStream(input: {
       circleBadge:
         item.session_id === "filehelper"
           ? "文件传输助手"
-          : isCompanyRun
-            ? "AI Native 公司"
-            : (CIRCLE_META[item.circle]?.badge ?? "重点跟进"),
+          : isCloudApproval
+            ? "云端 AI Native 公司"
+            : isCompanyRun
+              ? "AI Native 公司"
+              : (CIRCLE_META[item.circle]?.badge ?? "重点跟进"),
       circle: item.circle,
       sessionId: item.session_id,
       sessionTitle: item.session_title || "微信会话",
@@ -271,7 +277,10 @@ export function buildUnifiedDecisionStream(input: {
     const isDistinctReminder =
       entry.proactive?.kind === "scheduled_reminder" && Boolean(entry.remindAtTs);
     // 公司待批卡共用虚拟 session（company-daemon），每张都是独立运行/独立裁决，不能按会话折叠。
-    const isCompanyRun = Boolean(entry.proactive?.dedup_key.startsWith("company-run:"));
+    const isCompanyRun = Boolean(
+      entry.proactive?.dedup_key.startsWith("company-run:") ||
+        entry.proactive?.dedup_key.startsWith("cloud-approval:"),
+    );
     if (
       entry.sessionId &&
       !isDistinctReminder &&
@@ -376,7 +385,11 @@ export function selectLiveWeChatReminders(
 ): ProactiveItem[] {
   const candidates = proactiveItems.filter((item) => {
     if (item.status !== "pending" && item.status !== "notified") return false;
-    if (item.dedup_key.startsWith("company-run:")) return false;
+    if (
+      item.dedup_key.startsWith("company-run:") ||
+      item.dedup_key.startsWith("cloud-approval:")
+    )
+      return false;
     const notifiedRecently = Boolean(
       item.notified_at_ts && nowSec - item.notified_at_ts <= 86400,
     );

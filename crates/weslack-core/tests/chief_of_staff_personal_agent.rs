@@ -15,7 +15,8 @@ use weslack_core::models::{
     ProactiveStatus, RawChatMessage, CHIEF_OF_STAFF_CHAT_ID,
 };
 use weslack_core::personal_brain::{
-    company_run_to_proactive_item, decide_company_run, enqueue_company_work_from_filehelper,
+    cloud_approval_to_proactive_item, company_run_to_proactive_item, decide_cloud_approval,
+    decide_company_run, enqueue_company_work_from_filehelper, sync_cloud_pending_approvals,
     CompanyEnqueueOutcome,
     learn_owner_voice_profile, looks_like_company_intent, process_filehelper_remote_commands,
     prune_ingested_filehelper_queue, reconcile_company_pending_items, resolve_owner_identities,
@@ -36,12 +37,13 @@ struct CompanyEnvIsolation {
 
 impl CompanyEnvIsolation {
     fn new(base: &std::path::Path) -> Self {
-        const KEYS: [&str; 5] = [
+        const KEYS: [&str; 6] = [
             "WESLACK_COMPANY_AUTO_QUEUE_DIR",
             "COMPANY_RUNTIME_DIR",
             "WESLACK_LOCAL_DAEMON_URL",
             "WESLACK_LOCAL_DAEMON_TOKEN",
             "WESLACK_COMPANY_DAEMON_SCRIPT",
+            "WESLACK_CLOUD_RUNTIME_URL",
         ];
         let prev = KEYS
             .iter()
@@ -53,6 +55,7 @@ impl CompanyEnvIsolation {
         std::env::set_var("WESLACK_LOCAL_DAEMON_TOKEN", "test-token");
         // tick 子进程替换为 /usr/bin/true：绝不能从测试里拉起真实 company_daemon。
         std::env::set_var("WESLACK_COMPANY_DAEMON_SCRIPT", "/usr/bin/true");
+        std::env::set_var("WESLACK_CLOUD_RUNTIME_URL", "http://127.0.0.1:1");
         Self { prev }
     }
 }
@@ -1460,5 +1463,123 @@ fn v031_native_notifications_broadcast_group_filtering_and_proactive_feed_sync()
     assert!(
         pos_fired < pos_older,
         "刚触发(notified_at_ts)的微信提醒应排在旧提醒前面：{pos_fired} vs {pos_older}"
+    );
+}
+
+
+// guard: allow D-031 P2 仅追加云端待批测试用例，未改动既有断言
+/// D-031 P2 云端待批映射：合法 wire 成卡，缺字段/超长一律拒绝。
+#[test]
+fn cloud_approval_wire_maps_to_proactive_item() {
+    let now = 1_797_300_000i64;
+    let entry = json!({
+        "tenant_id": "401159417812226835",
+        "shell": "cn",
+        "thread_id": "401159417812226835:geo_gap_remediation:demo.example",
+        "journey_type": "geo_gap_remediation",
+        "entity_id": "demo.example",
+        "approval_id": "apr_123",
+        "approval_summary": "核准 GEO 修复方案",
+    });
+    let item = cloud_approval_to_proactive_item(&entry, now).expect("mapper");
+    assert_eq!(
+        item.dedup_key,
+        "cloud-approval:401159417812226835|401159417812226835:geo_gap_remediation:demo.example|apr_123"
+    );
+    assert!(item.item_id.starts_with("pi-cloud-"));
+    assert_eq!(item.session_id, "cloud-runtime");
+    assert!(item.title.contains("核准 GEO 修复方案"));
+    assert_eq!(item.priority, ProactivePriority::P0Urgent);
+
+    assert!(cloud_approval_to_proactive_item(&json!({"thread_id": "x"}), now).is_none());
+    assert!(cloud_approval_to_proactive_item(
+        &json!({"tenant_id": "t", "thread_id": "th", "approval_id": ""}),
+        now
+    )
+    .is_none());
+}
+
+/// D-031 P2 云端待批快照对账：新卡入列、过期快照不动作、空集消解旧卡。
+#[test]
+fn cloud_approval_snapshot_reconciles_with_staleness_guard() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("cloud-approvals");
+    let _company = CompanyEnvIsolation::new(&dir);
+    let runtime_dir = dir.join("company-runtime");
+    std::fs::create_dir_all(&runtime_dir).expect("runtime dir");
+    let db = dir.join("weslack.db");
+    let now = chrono::Utc::now().timestamp();
+    let snap = runtime_dir.join("cloud-approvals.json");
+    let entry = json!({
+        "tenant_id": "401159417812226835",
+        "thread_id": "401159417812226835:geo_gap_remediation:demo.example",
+        "journey_type": "geo_gap_remediation",
+        "entity_id": "demo.example",
+        "approval_id": "apr_1",
+        "approval_summary": "核准 GEO 修复方案",
+    });
+    std::fs::write(
+        &snap,
+        json!({"schema":"cloud-approvals-v1","synced_at": chrono::Utc::now().to_rfc3339(),"items":[entry]}).to_string(),
+    )
+    .expect("write snapshot");
+
+    let touched = sync_cloud_pending_approvals(&db, now).expect("sync");
+    assert!(touched >= 1, "应至少新增 1 张云端待批卡");
+    let store = HybridStore::open(&db).expect("open store");
+    let items = store.list_proactive_items(None, true, 100).expect("list");
+    let card = items
+        .iter()
+        .find(|i| i.dedup_key.starts_with("cloud-approval:"))
+        .expect("cloud card");
+    assert_eq!(card.status, ProactiveStatus::Pending);
+    let card_id = card.item_id.clone();
+
+    // 过期快照（桥停 >180s）不参与对账：不得把待批卡误消解。
+    std::fs::write(
+        &snap,
+        json!({"schema":"cloud-approvals-v1","synced_at":"2020-01-01T00:00:00Z","items":[]}).to_string(),
+    )
+    .expect("write stale snapshot");
+    let _ = sync_cloud_pending_approvals(&db, now).expect("stale sync");
+    let card = store
+        .list_proactive_items(None, true, 100)
+        .expect("list")
+        .into_iter()
+        .find(|i| i.item_id == card_id)
+        .expect("card");
+    assert_eq!(card.status, ProactiveStatus::Pending, "过期快照不得消解待批卡");
+
+    // 新鲜空快照：云端已无待批 → 本地卡 AutoResolved。
+    std::fs::write(
+        &snap,
+        json!({"schema":"cloud-approvals-v1","synced_at": chrono::Utc::now().to_rfc3339(),"items":[]}).to_string(),
+    )
+    .expect("write fresh empty snapshot");
+    let _ = sync_cloud_pending_approvals(&db, now).expect("sync empty");
+    let card = store
+        .list_proactive_items(None, true, 100)
+        .expect("list")
+        .into_iter()
+        .find(|i| i.item_id == card_id)
+        .expect("card");
+    assert_eq!(card.status, ProactiveStatus::AutoResolved);
+}
+
+/// D-031 P2 云端裁决防线：非法 key / 缺 bridge secret 一律 Err，绝不假成功。
+#[test]
+fn decide_cloud_approval_rejects_malformed_key_and_missing_secret() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("cloud-decide");
+    let _company = CompanyEnvIsolation::new(&dir);
+    std::env::remove_var("WESLACK_CLOUD_RUNTIME_URL");
+    assert!(decide_cloud_approval("cloud-approval:bad", true).is_err());
+    assert!(decide_cloud_approval("company-run:run_x", true).is_err());
+    assert!(decide_cloud_approval("cloud-approval:t|thread|apr", true).is_err());
+    let err = decide_cloud_approval("cloud-approval:t|t:geo_gap_remediation:e|apr", true)
+        .expect_err("missing secret must error");
+    assert!(
+        err.to_string().contains("missing_bridge_secret"),
+        "缺共享密钥必须显式报错，实际：{err}"
     );
 }
