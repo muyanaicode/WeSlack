@@ -549,8 +549,104 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
     Ok(written)
 }
 
+/// 四层受众记忆作用域（OpenWaka 4-Scope Memory 隔离）：
+/// - `FamilyPrivate`：家人私密圈，绝对不注入任何非家庭上下文；
+/// - `PersonalOneToOne`：仅来自 1v1 私聊、未绑定客户工作区/公共频道的个人记忆，绝不泄漏进外部群聊提示词；
+/// - `ChannelOrGroup`：绑定特定群聊/频道的上下文记忆；
+/// - `WorkspaceShared`：绑定客户工作区的共享项目记忆。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryAudienceScope {
+    FamilyPrivate,
+    PersonalOneToOne,
+    ChannelOrGroup,
+    WorkspaceShared,
+}
+
+/// 判定一条长期记忆档案所属的四层受众作用域。
+pub fn classify_profile_audience_scope(
+    store: &HybridStore,
+    prof: &MemoryProfile,
+) -> MemoryAudienceScope {
+    if prof.circle == CircleTier::FamilyInner {
+        return MemoryAudienceScope::FamilyPrivate;
+    }
+    if prof
+        .workspace_path
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return MemoryAudienceScope::WorkspaceShared;
+    }
+    if prof.linked_channel_id.is_some() {
+        return MemoryAudienceScope::ChannelOrGroup;
+    }
+    if !prof.linked_session_ids.is_empty() {
+        let mut saw_any_session = false;
+        let mut all_one_to_one = true;
+        for sid in &prof.linked_session_ids {
+            if let Ok(Some(sess)) = store.get_session(sid) {
+                saw_any_session = true;
+                if sess.is_group {
+                    all_one_to_one = false;
+                    break;
+                }
+            }
+        }
+        if saw_any_session && all_one_to_one {
+            return MemoryAudienceScope::PersonalOneToOne;
+        }
+    }
+    MemoryAudienceScope::ChannelOrGroup
+}
+
+/// 生成定时/周期任务的受众指纹（用于 Audience-Change Reset：换会话、换圈层、单聊转群聊或群成员变更时自动清空任务笔记）。
+pub fn compute_task_audience_fingerprint(
+    session_id: &str,
+    circle: CircleTier,
+    is_group: bool,
+    participant_keys: &[String],
+) -> String {
+    let mut sorted: Vec<String> = participant_keys
+        .iter()
+        .map(|k| k.trim().to_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    sorted.sort();
+    sorted.dedup();
+    let mut hasher = Sha256::new();
+    hasher.update(sorted.join(",").as_bytes());
+    let digest = hasher.finalize();
+    let hash_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    );
+    format!(
+        "{}|{:?}|{}|{}",
+        session_id.trim(),
+        circle,
+        if is_group { "group" } else { "dm" },
+        hash_hex
+    )
+}
+
+/// 受众指纹变化时原子清空跨轮任务记忆，防止单聊/内部群上下文经定时任务侧信道带出到新受众。
+pub fn reconcile_task_notes_for_audience(
+    prev_fingerprint: &str,
+    next_fingerprint: &str,
+    existing_notes: &str,
+) -> (String, bool) {
+    if !prev_fingerprint.trim().is_empty() && prev_fingerprint.trim() != next_fingerprint.trim() {
+        return (String::new(), true);
+    }
+    (existing_notes.to_string(), false)
+}
+
 /// 为当前智能体轮次/后台任务召回相关长期记忆。
-/// 隐私硬闸：非 `FamilyInner` 会话绝对过滤掉全部 `FamilyInner` 记忆档案，防止家人私密串入工作提示词。
+/// 隐私硬闸：
+/// 1. 非 `FamilyInner` 会话绝对过滤掉全部 `FamilyInner` 记忆档案；
+/// 2. 目标会话为多人群聊（`is_group = true`）时，硬过滤纯 1v1 私聊记忆（`PersonalOneToOne`），
+///    除非该档案显式关联到当前群会话或当前 `#频道`，防止 1v1 私聊底价/底牌泄露进外部合作或客户群。
 pub fn recall_memories_for_agent(
     store: &HybridStore,
     session_id: &str,
@@ -558,16 +654,19 @@ pub fn recall_memories_for_agent(
     query: &str,
     limit: usize,
 ) -> Result<Vec<MemoryProfile>> {
-    let is_family_context = if !session_id.trim().is_empty() {
-        store
-            .get_session(session_id)?
-            .map(|s| s.circle == CircleTier::FamilyInner)
-            .unwrap_or(false)
+    let target_session = if !session_id.trim().is_empty() {
+        store.get_session(session_id)?
+    } else {
+        None
+    };
+    let is_family_context = if let Some(ref s) = target_session {
+        s.circle == CircleTier::FamilyInner
     } else if !channel_id.trim().is_empty() {
         channel_id == "ch-family-private"
     } else {
         false
     };
+    let target_is_group = target_session.as_ref().map(|s| s.is_group).unwrap_or(false);
 
     let all = store.list_memory_profiles(None, "", is_family_context, 120)?;
     let now_ts = chrono::Utc::now().timestamp();
@@ -587,6 +686,18 @@ pub fn recall_memories_for_agent(
     for prof in all {
         if !is_family_context && prof.circle == CircleTier::FamilyInner {
             continue;
+        }
+        if target_is_group {
+            let scope = classify_profile_audience_scope(store, &prof);
+            if scope == MemoryAudienceScope::PersonalOneToOne {
+                let explicitly_linked_session =
+                    !session_id.is_empty() && prof.linked_session_ids.iter().any(|s| s == session_id);
+                let explicitly_linked_channel =
+                    !channel_id.is_empty() && prof.linked_channel_id.as_deref() == Some(channel_id);
+                if !explicitly_linked_session && !explicitly_linked_channel {
+                    continue;
+                }
+            }
         }
         let mut score = 0i32;
         if !session_id.is_empty() && prof.linked_session_ids.iter().any(|s| s == session_id) {

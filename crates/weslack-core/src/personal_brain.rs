@@ -1929,14 +1929,34 @@ fn cloud_runtime_base_url() -> String {
         .map(|v| v.trim().trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| DEFAULT_CLOUD_RUNTIME_URL.to_string());
-    let allowed = raw.starts_with("https://")
-        || raw.starts_with("http://127.0.0.1")
-        || raw.starts_with("http://localhost");
-    if allowed {
+    // 只允许：本机回环（http，供测试/本地代理）或官方 Cloud Runtime HTTPS host（精确匹配，禁 userinfo/query/fragment）。
+    let official_https = raw.strip_prefix("https://").map(|rest| {
+        if raw.contains('@')
+            || raw.contains('?')
+            || raw.contains('#')
+            || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return false;
+        }
+        let host = rest.split('/').next().unwrap_or("");
+        matches!(
+            host,
+            "runtime.pulseagent.io" | "paibao-cloud-runtime.fandayong35.workers.dev"
+        )
+    }) == Some(true);
+    if crate::security::is_loopback_url(&raw, false) || official_https {
         raw
     } else {
         DEFAULT_CLOUD_RUNTIME_URL.to_string()
     }
+}
+
+fn is_valid_cloud_part(part: &str, allow_colon: bool) -> bool {
+    !part.is_empty()
+        && !part.contains('|')
+        && part.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') || (allow_colon && c == ':')
+        })
 }
 
 fn cloud_bridge_secret() -> String {
@@ -1989,6 +2009,46 @@ pub fn cloud_approval_to_proactive_item(entry: &Value, now_ts: i64) -> Option<Pr
     } else {
         summary.to_string()
     };
+    let journey_label = match journey_type {
+        "geo_gap_remediation" => "AI 搜索可见度修复",
+        "ax_revenue_rsi_loop" => "官网转化优化实验",
+        "lead_nurture_guardrail" => "高潜买家外联护栏",
+        "trial_conversion" => "试用激活旅程",
+        other => other,
+    };
+    let shell_label = match entry
+        .get("shell")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+    {
+        "global" => "Global 狗粮",
+        "cn" => "CN 狗粮",
+        _ => "云端运行域",
+    };
+    let step_cursor = entry
+        .get("step_cursor")
+        .and_then(|v| v.as_str())
+        .unwrap_or("待人工核准")
+        .trim();
+    let human_context = entry
+        .get("impact_summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if entity_id.is_empty() {
+                format!("{shell_label} · {journey_label}（当前节点：{step_cursor}）")
+            } else {
+                format!("{shell_label} · {journey_label} · 对象 {entity_id}（当前节点：{step_cursor}）")
+            }
+        });
+    let summary_text = if entity_id.is_empty() {
+        format!("{shell_label} · {journey_label}")
+    } else {
+        format!("{shell_label} · {journey_label} · {entity_id}")
+    };
     let dedup_key = format!("{CLOUD_APPROVAL_DEDUP_PREFIX}{tenant_id}|{thread_id}|{approval_id}");
     let item_id = cloud_approval_item_id(&dedup_key);
     Some(ProactiveItem {
@@ -2001,11 +2061,8 @@ pub fn cloud_approval_to_proactive_item(entry: &Value, now_ts: i64) -> Option<Pr
         session_id: CLOUD_SESSION_ID.to_string(),
         session_title: "云端 AI Native 公司 · 待拍板".to_string(),
         title: format!("云端待批：{}", truncate_chars(&title_basis, 60)),
-        summary: truncate_chars(&format!("{journey_type} · {entity_id}"), 180),
-        evidence_excerpt: truncate_chars(
-            &format!("tenant={tenant_id} thread={thread_id} approval={approval_id}"),
-            140,
-        ),
+        summary: truncate_chars(&summary_text, 180),
+        evidence_excerpt: truncate_chars(&human_context, 140),
         suggested_reply: String::new(),
         matched_materials: Vec::new(),
         subscription_id: None,
@@ -2018,9 +2075,14 @@ pub fn cloud_approval_to_proactive_item(entry: &Value, now_ts: i64) -> Option<Pr
 }
 
 /// 云端待批快照对账：真源是刚同步的 cloud-approvals.json；文件过期（桥停了）时完全不动作。
+/// - `snapshot_ts`：快照 synced_at。本地 Done/Dismissed 晚于快照（刚在分身裁决、桥还没刷新）时不得复活；
+///   只有「裁决早于快照而云端仍列着该审批」才按自愈重置回 Pending。
+/// - `complete`：云端列表是否完整（所有启用壳均成功列全且未截断）；不完整时绝不把缺席卡置 AutoResolved。
 pub fn reconcile_cloud_pending_items(
     store: &HybridStore,
     items: &[ProactiveItem],
+    snapshot_ts: i64,
+    complete: bool,
 ) -> Result<usize> {
     let mut touched = 0usize;
     let fresh: HashSet<String> = items.iter().map(|i| i.dedup_key.clone()).collect();
@@ -2037,10 +2099,9 @@ pub fn reconcile_cloud_pending_items(
                 }
             }
             Some(ex)
-                if matches!(
-                    ex.status,
-                    ProactiveStatus::Done | ProactiveStatus::Dismissed | ProactiveStatus::AutoResolved
-                ) =>
+                if ex.status == ProactiveStatus::AutoResolved
+                    || (matches!(ex.status, ProactiveStatus::Done | ProactiveStatus::Dismissed)
+                        && ex.updated_at_ts <= snapshot_ts) =>
             {
                 store.update_proactive_item_status(&ex.item_id, ProactiveStatus::Pending, None)?;
                 touched += 1;
@@ -2048,16 +2109,18 @@ pub fn reconcile_cloud_pending_items(
             _ => {}
         }
     }
-    for ex in &existing {
-        if ex.dedup_key.starts_with(CLOUD_APPROVAL_DEDUP_PREFIX)
-            && matches!(
-                ex.status,
-                ProactiveStatus::Pending | ProactiveStatus::Notified | ProactiveStatus::Snoozed
-            )
-            && !fresh.contains(&ex.dedup_key)
-        {
-            store.update_proactive_item_status(&ex.item_id, ProactiveStatus::AutoResolved, None)?;
-            touched += 1;
+    if complete {
+        for ex in &existing {
+            if ex.dedup_key.starts_with(CLOUD_APPROVAL_DEDUP_PREFIX)
+                && matches!(
+                    ex.status,
+                    ProactiveStatus::Pending | ProactiveStatus::Notified | ProactiveStatus::Snoozed
+                )
+                && !fresh.contains(&ex.dedup_key)
+            {
+                store.update_proactive_item_status(&ex.item_id, ProactiveStatus::AutoResolved, None)?;
+                touched += 1;
+            }
         }
     }
     Ok(touched)
@@ -2085,12 +2148,16 @@ pub fn sync_cloud_pending_approvals(db_path: &Path, now_ts: i64) -> Result<usize
     let Some(entries) = doc.get("items").and_then(|v| v.as_array()) else {
         return Ok(0);
     };
+    let complete = doc
+        .get("complete")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let items: Vec<ProactiveItem> = entries
         .iter()
         .filter_map(|e| cloud_approval_to_proactive_item(e, now_ts))
         .collect();
     let store = HybridStore::open(db_path)?;
-    reconcile_cloud_pending_items(&store, &items)
+    reconcile_cloud_pending_items(&store, &items, ts.timestamp(), complete)
 }
 
 /// 在分身侧办妥/忽略云端待批卡后，经 bridge 共享密钥回写 Cloud Runtime resumeApproval。
@@ -2102,11 +2169,13 @@ pub fn decide_cloud_approval(dedup_key: &str, approve: bool) -> Result<String> {
     let tenant_id = parts.next().unwrap_or("").trim();
     let thread_id = parts.next().unwrap_or("").trim();
     let approval_id = parts.next().unwrap_or("").trim();
-    if tenant_id.is_empty()
-        || thread_id.is_empty()
-        || approval_id.is_empty()
-        || tenant_id.len() > 96
+    if tenant_id.len() > 96
         || thread_id.len() > 200
+        || approval_id.len() > 160
+        || !is_valid_cloud_part(tenant_id, false)
+        || !is_valid_cloud_part(thread_id, true)
+        || !is_valid_cloud_part(approval_id, true)
+        || !thread_id.starts_with(&format!("{tenant_id}:"))
     {
         return Err(WeSlackError::InvalidInput(
             "invalid_cloud_approval_key".to_string(),
@@ -2122,6 +2191,7 @@ pub fn decide_cloud_approval(dedup_key: &str, approve: bool) -> Result<String> {
     let payload = json!({
         "tenant_id": tenant_id,
         "thread_id": thread_id,
+        "approval_id": approval_id,
         "decision": decision,
         "note": "Decided via WeSlack Chief of Staff",
     });
@@ -2141,6 +2211,10 @@ pub fn decide_cloud_approval(dedup_key: &str, approve: bool) -> Result<String> {
         Ok(r) => r,
         Err(ureq::Error::Status(404, _)) => {
             return Ok("already_gone:thread_not_found".to_string())
+        }
+        Err(ureq::Error::Status(409, _)) => {
+            // 云端挂的是另一周期审批（approval_id 不匹配）：本卡已过期，允许本地消单，新审批会以新卡回流。
+            return Ok("already_gone:approval_mismatch".to_string());
         }
         Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
             return Err(WeSlackError::McpSourceOffline(

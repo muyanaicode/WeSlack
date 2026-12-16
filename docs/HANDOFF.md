@@ -2,6 +2,12 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-16 · OpenWaka Cherry-Pick：4 域记忆隔离、Audience-Change 重置与中文云端审批卡
+
+- **4 域记忆隔离与跨群防泄密**：在 `crates/weslack-core/src/memory.rs` 新增 `MemoryAudienceScope`（`FamilyPrivate` / `PersonalOneToOne` / `ChannelOrGroup` / `WorkspaceShared`）与 `classify_profile_audience_scope`；`recall_memories_for_agent` 在目标会话为群聊（`is_group == true`）时自动排除纯 1v1 私人记忆（`PersonalOneToOne`），同时延续 `FamilyPrivate` 硬锁；新增 `compute_task_audience_fingerprint` 与 `reconcile_task_notes_for_audience` 实现任务受众切换时自动清空旧笔记并递增 `reset_count`。
+- **云端审批卡中文业务摘要**：升级 `crates/weslack-core/src/personal_brain.rs` `cloud_approval_to_proactive_item`，将云端审批卡 `summary` 与 `next_action` 渲染为可读中文业务上下文（含操作范围、主域名/实体与待批摘要，零 `k=v` 机器串堆砌），100% 保留 `dedup_key`、`item_id`、`session_id`、`title` 与 `priority` 契约。
+- **门禁验证**：新增 `crates/weslack-core/tests/openwaka_memory_isolation.rs`（3 项集成测试）；`cargo test --workspace --offline`、`cargo check --manifest-path src-tauri/Cargo.toml`、`cargo build --release -p weslack-cli`、`npm test`（`lint-invariants` 0/19 + 11/11 E2E）、`npm run build`、`.design-workflow/bin/design doctor --strict` 全部 PASS。
+
 ## 2026-12-16 · D-031 P2 云端 Needs You 回程（云端待批单进分身统一待拍板，专项 18/18，全仓 85/85）
 
 - **云端**：`ops/paibao-cloud-runtime`（monorepo `a7e5c94f1`）bridge sync 响应新增 `cloud_approvals`（双域狗粮 `awaiting_approval` 线程投影 + per-shell 计数）与 `POST /v1/company/telegram-bridge/cloud-approval`（bridge 共享密钥、仅狗粮租户、线程归属校验、DO `resumeApproval`）；已部署 Version `2539dd88-42e6-434e-97c6-d755b00f67f0`（回滚锚 `91cec035…`），`npm test` 25/25。
