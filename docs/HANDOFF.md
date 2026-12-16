@@ -2,6 +2,14 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-16 · D-031 P2 云端 Needs You 回程（云端待批单进分身统一待拍板，专项 18/18，全仓 85/85）
+
+- **云端**：`ops/paibao-cloud-runtime`（monorepo `a7e5c94f1`）bridge sync 响应新增 `cloud_approvals`（双域狗粮 `awaiting_approval` 线程投影 + per-shell 计数）与 `POST /v1/company/telegram-bridge/cloud-approval`（bridge 共享密钥、仅狗粮租户、线程归属校验、DO `resumeApproval`）；已部署 Version `2539dd88-42e6-434e-97c6-d755b00f67f0`（回滚锚 `91cec035…`），`npm test` 25/25。
+- **本机桥**：`ai-native-core/scripts/telegram-local-bridge.py` 每次 15s sync 原子写 `~/.agents/company/runtime/cloud-approvals.json`（0600，含 `synced_at`），launchd `com.paibao.telegram-bridge` 已重启；实机快照已生成（当前双域云端待批 0 条）。
+- **WeSlack**：`sync_cloud_pending_approvals` 读快照（>180s 过期不动作）对账为 `cloud-approval:<tenant>|<thread>|<approval>` 卡；`act_proactive_item` 办妥/忽略经 `decide_cloud_approval` POST 云端（ureq HTTPS），404→`already_gone:thread_not_found` 可消单；前端云端卡不折叠、rank 97、隐藏虚拟会话操作、无假撤销；存储陈旧归档/顶栏计数豁免 `cloud-approval:%`。
+- **真机烟雾**：暂停 bridge → 写幽灵线程合成快照 → WeSlack tick 成卡 `pi-cloud-27d39b220e6f3b02` → RPC done → 云端 404 `already_gone` → 本地消单；恢复 bridge 后快照刷新为真实 0 条。未改云端业务状态（错误密钥 401、非狗粮租户 403、幽灵线程 404 均已实测）。
+- **门禁**：专项 18/18 + invariants 7/7、全仓 85/85、`npm test` 11/11、`factory-guard` 审计 PASS（基线 `426c66b`）；已重建 release CLI + Universal `/Applications/WeSlack.app`（v0.3.1）并重启。下一步：真实云端 journey 进入 `awaiting_approval` 时验收自动成卡与真实批准闭环。
+
 ## 2026-12-16 · WeSlack v0.3.1 原生 macOS 通知 + 首屏「微信实时提醒」专栏与 Universal DMG 发布
 
 - **根治「脚本编辑器」通知弹窗**：彻底移除 `crates/weslack-core/src/daemon.rs` 的 `osascript display notification` 调用；在 `src-tauri/src/macos_notify.m/.rs` 接入 macOS 原生 `UNUserNotificationCenter`（ARC 内存安全、未打包守护、前台横幅展示、Dock 徽标计数与点击通知直达唤窗并触发 `weslack://focus-proactive`），由 `WeSlack.app` 自身图标发出原生系统通知。
