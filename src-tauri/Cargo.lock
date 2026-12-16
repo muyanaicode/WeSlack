@@ -4618,7 +4618,7 @@ dependencies = [
 
 [[package]]
 name = "weslack-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "jieba-rs",
@@ -4634,8 +4634,9 @@ dependencies = [
 
 [[package]]
 name = "weslack-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "cc",
  "serde",
  "serde_json",
  "tauri",

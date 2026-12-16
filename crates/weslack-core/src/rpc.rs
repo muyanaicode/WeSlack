@@ -1134,9 +1134,10 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .get("include_resolved")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(120) as usize;
             Ok(json!({
                 "items": store.list_proactive_items(circle, include_resolved, limit)?,
+                "agent_tasks": store.list_agent_tasks(40)?,
                 "daemon_status": read_daemon_status(db_path, &store),
                 "proactive_rev": store.current_proactive_rev()?
             }))

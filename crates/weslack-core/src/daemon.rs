@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -229,28 +228,9 @@ fn write_daemon_status(db_path: &Path, status: &DaemonRuntimeStatus) {
     }
 }
 
-fn deliver_os_notification(payload: &NotificationPayload) {
-    let skip = std::env::var("WESLACK_NO_OSASCRIPT")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if skip {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\nend run";
-        let _ = Command::new("osascript")
-            .args([
-                "-e",
-                script,
-                "--",
-                payload.body.as_str(),
-                payload.title.as_str(),
-                payload.subtitle.as_str(),
-            ])
-            .status();
-    }
-}
+/// 桌面通知统一由 WeSlack.app 原生宿主（macOS UNUserNotificationCenter + 应用内微信提醒专栏）投递，
+/// 严禁在 core/daemon 中调用 AppleScript（脚本编辑器）弹窗，确保图标归属 WeSlack 且点击直达应用内定位。
+fn deliver_os_notification(_payload: &NotificationPayload) {}
 
 /// 执行单次完整的常驻守护巡检周期（增量同步白名单源 → 主动分诊 → SLA 巡检 → 到期通知分发）。
 pub fn run_daemon_tick(
@@ -557,10 +537,24 @@ impl Drop for BackgroundDaemonHandle {
     }
 }
 
-/// 启动共享常驻守护线程：每 2 秒做零开销文件指纹监测，每 15 秒跑一次墙钟提醒调度。
+/// 启动共享常驻守护线程（兼容旧签名的包装器）。
 pub fn spawn_background_daemon<F>(db_path: PathBuf, on_delta: F) -> BackgroundDaemonHandle
 where
     F: Fn(u64, usize) + Send + 'static,
+{
+    spawn_background_daemon_with_notifications(db_path, move |rev, total, _| {
+        on_delta(rev, total);
+    })
+}
+
+/// 启动共享常驻守护线程：每 2 秒做零开销文件指纹监测，每 15 秒跑一次墙钟提醒调度，
+/// 并把到期微信提醒直接回调给 WeSlack.app 原生通知中心与应用内提醒流（零脚本弹窗）。
+pub fn spawn_background_daemon_with_notifications<F>(
+    db_path: PathBuf,
+    on_tick: F,
+) -> BackgroundDaemonHandle
+where
+    F: Fn(u64, usize, &[NotificationPayload]) + Send + 'static,
 {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
@@ -593,9 +587,19 @@ where
                 }
                 let now_ts = chrono::Utc::now().timestamp();
                 if let Ok(report) = run_daemon_tick(&db_path, now_ts, do_sync, true) {
-                    if report.proactive_rev != last_rev {
+                    let desktop_enabled = HybridStore::open(&db_path)
+                        .ok()
+                        .and_then(|s| s.load_proactive_settings().ok())
+                        .map(|c| c.desktop_notifications)
+                        .unwrap_or(true);
+                    let active_notes: &[NotificationPayload] = if desktop_enabled {
+                        &report.notifications
+                    } else {
+                        &[]
+                    };
+                    if report.proactive_rev != last_rev || !active_notes.is_empty() {
                         last_rev = report.proactive_rev;
-                        on_delta(report.proactive_rev, report.pending_total_count);
+                        on_tick(report.proactive_rev, report.pending_total_count, active_notes);
                     }
                 }
             }

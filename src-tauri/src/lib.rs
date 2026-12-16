@@ -1,11 +1,16 @@
+mod macos_notify;
+
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewWindow, WindowEvent};
-use weslack_core::daemon::{run_daemon_tick, spawn_background_daemon, BackgroundDaemonHandle};
+use weslack_core::daemon::{
+    run_daemon_tick, spawn_background_daemon_with_notifications, BackgroundDaemonHandle,
+};
 use weslack_core::models::SidecarSnapPlan;
+use weslack_core::proactive::NotificationPayload;
 use weslack_core::rpc::dispatch_rpc;
 use weslack_core::window_tracker::probe_desktop_wechat_snap;
 
@@ -43,6 +48,44 @@ fn sync_sidecar_bounds(window: WebviewWindow, desired_width: Option<i32>) -> Sid
         }
     }
     plan
+}
+
+#[tauri::command]
+fn focus_main_window(app: tauri::AppHandle) {
+    show_main_window(&app);
+}
+
+fn deliver_native_notifications(app: &tauri::AppHandle, notifications: &[NotificationPayload]) {
+    if notifications.is_empty() {
+        return;
+    }
+    let _ = app.emit("weslack://proactive-notifications", json!(notifications));
+    for (idx, note) in notifications.iter().enumerate() {
+        let primary_item_id = note
+            .item_ids
+            .first()
+            .map(String::as_str)
+            .unwrap_or("");
+        let req_id = if !primary_item_id.is_empty() {
+            format!("weslack-{}", primary_item_id)
+        } else {
+            format!(
+                "weslack-{}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                idx
+            )
+        };
+        macos_notify::post_notification(
+            &req_id,
+            &note.title,
+            &note.subtitle,
+            &note.body,
+            primary_item_id,
+        );
+    }
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -112,23 +155,29 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let db_path = resolve_desktop_db_path(app);
+            macos_notify::init(app.handle().clone());
 
-            // 启动后台常驻守护线程：文件指纹静默防抖感知 + 15 秒墙钟提醒调度 + 实时推送前端刷新
+            // 启动后台常驻守护线程：文件指纹静默防抖感知 + 15 秒墙钟提醒调度 + 原生 WeSlack 通知与实时前端推送
             let delta_handle = app.handle().clone();
-            let daemon = spawn_background_daemon(db_path.clone(), move |proactive_rev, pending_total| {
-                let _ = delta_handle.emit(
-                    "weslack://proactive-delta",
-                    json!({ "proactive_rev": proactive_rev, "pending_total": pending_total }),
-                );
-                if let Some(tray) = delta_handle.tray_by_id("weslack-tray") {
-                    let tip = if pending_total > 0 {
-                        format!("WeSlack 常驻守护中 · {} 项待关注", pending_total)
-                    } else {
-                        "WeSlack 常驻守护中 · 暂无待处理提醒".to_string()
-                    };
-                    let _ = tray.set_tooltip(Some(tip));
-                }
-            });
+            let daemon = spawn_background_daemon_with_notifications(
+                db_path.clone(),
+                move |proactive_rev, pending_total, notifications| {
+                    let _ = delta_handle.emit(
+                        "weslack://proactive-delta",
+                        json!({ "proactive_rev": proactive_rev, "pending_total": pending_total }),
+                    );
+                    macos_notify::set_dock_badge(pending_total);
+                    deliver_native_notifications(&delta_handle, notifications);
+                    if let Some(tray) = delta_handle.tray_by_id("weslack-tray") {
+                        let tip = if pending_total > 0 {
+                            format!("WeSlack 常驻守护中 · {} 项待关注", pending_total)
+                        } else {
+                            "WeSlack 常驻守护中 · 暂无待处理提醒".to_string()
+                        };
+                        let _ = tray.set_tooltip(Some(tip));
+                    }
+                },
+            );
 
             app.manage(SidecarAppState {
                 db_path: Mutex::new(db_path.clone()),
@@ -165,6 +214,8 @@ pub fn run() {
                                     "pending_total": report.pending_total_count
                                 }),
                             );
+                            macos_notify::set_dock_badge(report.pending_total_count);
+                            deliver_native_notifications(app_handle, &report.notifications);
                         }
                         show_main_window(app_handle);
                     }
@@ -205,7 +256,11 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![weslack_rpc, sync_sidecar_bounds])
+        .invoke_handler(tauri::generate_handler![
+            weslack_rpc,
+            sync_sidecar_bounds,
+            focus_main_window
+        ])
         .run(tauri::generate_context!())
         .expect("error while running WeSlack Tauri sidecar application");
 }

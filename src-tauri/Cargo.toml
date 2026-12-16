@@ -2,7 +2,7 @@
 
 [package]
 name = "weslack-desktop"
-version = "0.3.0"
+version = "0.3.1"
 description = "WeSlack Tauri 2.0 Sidecar Desktop Host"
 edition = "2021"
 license = "MIT"
@@ -13,6 +13,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.11"
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }

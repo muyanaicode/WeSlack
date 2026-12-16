@@ -1414,10 +1414,17 @@ fn v031_native_notifications_broadcast_group_filtering_and_proactive_feed_sync()
                 "{title} 应归类为 CommunityRadar，实际 {:?}",
                 sess.circle
             );
-            let emitted = evaluate_session_proactive_events(&mut store, sid, now).expect("eval");
+            let _emitted =
+                evaluate_session_proactive_events(&mut store, sess, now, true).expect("eval");
+            let current_items = store
+                .list_proactive_items(None, false, 100)
+                .expect("list proactive");
             assert!(
-                emitted.iter().all(|i| i.kind != ProactiveKind::ScheduledReminder),
-                "{title} 不应产出约定时间节点提醒：{emitted:?}"
+                current_items
+                    .iter()
+                    .filter(|i| i.session_id == sid)
+                    .all(|i| i.kind != ProactiveKind::ScheduledReminder),
+                "{title} 不应产出约定时间节点提醒：{current_items:?}"
             );
         }
     }
