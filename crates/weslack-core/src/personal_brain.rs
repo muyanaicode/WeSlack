@@ -1923,7 +1923,7 @@ fn cloud_approval_snapshot_path() -> PathBuf {
     company_runtime_dir().join("cloud-approvals.json")
 }
 
-fn cloud_runtime_base_url() -> String {
+pub fn cloud_runtime_base_url() -> String {
     let raw = std::env::var("WESLACK_CLOUD_RUNTIME_URL")
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_string())

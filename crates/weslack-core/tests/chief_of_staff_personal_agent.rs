@@ -15,7 +15,8 @@ use weslack_core::models::{
     ProactiveStatus, RawChatMessage, CHIEF_OF_STAFF_CHAT_ID,
 };
 use weslack_core::personal_brain::{
-    cloud_approval_to_proactive_item, company_run_to_proactive_item, decide_cloud_approval,
+    cloud_approval_to_proactive_item, cloud_runtime_base_url, company_run_to_proactive_item,
+    decide_cloud_approval,
     decide_company_run, enqueue_company_work_from_filehelper, sync_cloud_pending_approvals,
     CompanyEnqueueOutcome,
     learn_owner_voice_profile, looks_like_company_intent, process_filehelper_remote_commands,
@@ -1520,7 +1521,7 @@ fn cloud_approval_snapshot_reconciles_with_staleness_guard() {
     });
     std::fs::write(
         &snap,
-        json!({"schema":"cloud-approvals-v1","synced_at": chrono::Utc::now().to_rfc3339(),"items":[entry]}).to_string(),
+        json!({"schema":"cloud-approvals-v1","complete":true,"synced_at": chrono::Utc::now().to_rfc3339(),"items":[entry]}).to_string(),
     )
     .expect("write snapshot");
 
@@ -1535,10 +1536,33 @@ fn cloud_approval_snapshot_reconciles_with_staleness_guard() {
     assert_eq!(card.status, ProactiveStatus::Pending);
     let card_id = card.item_id.clone();
 
+    // 刚在分身办妥（updated_at 晚于快照 synced_at）：旧快照不得把卡片复活成 Pending。
+    let earlier = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
+    std::fs::write(
+        &snap,
+        json!({"schema":"cloud-approvals-v1","complete":true,"synced_at": earlier,"items":[entry]}).to_string(),
+    )
+    .expect("write older fresh snapshot");
+    store
+        .update_proactive_item_status(&card_id, ProactiveStatus::Done, None)
+        .expect("mark done");
+    let _ = sync_cloud_pending_approvals(&db, now).expect("sync same snapshot");
+    let card = store
+        .list_proactive_items(None, true, 100)
+        .expect("list")
+        .into_iter()
+        .find(|i| i.item_id == card_id)
+        .expect("card");
+    assert_eq!(card.status, ProactiveStatus::Done, "旧快照不得复活刚办妥的云端卡");
+    // 复位为 Pending 以继续测后续过期/不完整/空快照分支
+    store
+        .update_proactive_item_status(&card_id, ProactiveStatus::Pending, None)
+        .expect("reset pending");
+
     // 过期快照（桥停 >180s）不参与对账：不得把待批卡误消解。
     std::fs::write(
         &snap,
-        json!({"schema":"cloud-approvals-v1","synced_at":"2020-01-01T00:00:00Z","items":[]}).to_string(),
+        json!({"schema":"cloud-approvals-v1","complete":true,"synced_at":"2020-01-01T00:00:00Z","items":[]}).to_string(),
     )
     .expect("write stale snapshot");
     let _ = sync_cloud_pending_approvals(&db, now).expect("stale sync");
@@ -1550,10 +1574,25 @@ fn cloud_approval_snapshot_reconciles_with_staleness_guard() {
         .expect("card");
     assert_eq!(card.status, ProactiveStatus::Pending, "过期快照不得消解待批卡");
 
-    // 新鲜空快照：云端已无待批 → 本地卡 AutoResolved。
+    // 不完整快照（某壳 DO 异常/列表截断）：绝不把缺席卡误置 AutoResolved。
     std::fs::write(
         &snap,
-        json!({"schema":"cloud-approvals-v1","synced_at": chrono::Utc::now().to_rfc3339(),"items":[]}).to_string(),
+        json!({"schema":"cloud-approvals-v1","complete":false,"synced_at": chrono::Utc::now().to_rfc3339(),"items":[]}).to_string(),
+    )
+    .expect("write incomplete snapshot");
+    let _ = sync_cloud_pending_approvals(&db, now).expect("sync incomplete empty");
+    let card = store
+        .list_proactive_items(None, true, 100)
+        .expect("list")
+        .into_iter()
+        .find(|i| i.item_id == card_id)
+        .expect("card");
+    assert_eq!(card.status, ProactiveStatus::Pending, "不完整快照不得推断关单");
+
+    // 新鲜完整空快照：云端已无待批 → 本地卡 AutoResolved。
+    std::fs::write(
+        &snap,
+        json!({"schema":"cloud-approvals-v1","complete":true,"synced_at": chrono::Utc::now().to_rfc3339(),"items":[]}).to_string(),
     )
     .expect("write fresh empty snapshot");
     let _ = sync_cloud_pending_approvals(&db, now).expect("sync empty");
@@ -1573,13 +1612,57 @@ fn decide_cloud_approval_rejects_malformed_key_and_missing_secret() {
     let dir = temp_dir("cloud-decide");
     let _company = CompanyEnvIsolation::new(&dir);
     std::env::remove_var("WESLACK_CLOUD_RUNTIME_URL");
-    assert!(decide_cloud_approval("cloud-approval:bad", true).is_err());
-    assert!(decide_cloud_approval("company-run:run_x", true).is_err());
-    assert!(decide_cloud_approval("cloud-approval:t|thread|apr", true).is_err());
+    for bad in [
+        "cloud-approval:bad",
+        "company-run:run_x",
+        "cloud-approval:t|thread|apr",
+        "cloud-approval:t|other:geo_gap_remediation:e|apr",
+        "cloud-approval:t|t:geo_gap_remediation:e|apr|extra",
+        "cloud-approval:t|t:geo_gap_remediation:e bad|apr",
+    ] {
+        let err = decide_cloud_approval(bad, true).expect_err("malformed key must error");
+        assert!(
+            err.to_string().contains("invalid_cloud_approval_key"),
+            "非法 key 必须先被参数校验拦截（不得读取密钥发请求），实际：{bad} -> {err}"
+        );
+    }
     let err = decide_cloud_approval("cloud-approval:t|t:geo_gap_remediation:e|apr", true)
         .expect_err("missing secret must error");
     assert!(
         err.to_string().contains("missing_bridge_secret"),
         "缺共享密钥必须显式报错，实际：{err}"
     );
+}
+
+/// D-031 P2 URL 防线：只允许官方 Cloud Runtime HTTPS host 或本机回环，其他一律回退默认。
+#[test]
+fn cloud_runtime_base_url_rejects_spoofed_prefixes() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var("WESLACK_CLOUD_RUNTIME_URL").ok();
+    std::env::remove_var("WESLACK_CLOUD_RUNTIME_URL");
+    assert_eq!(cloud_runtime_base_url(), "https://runtime.pulseagent.io");
+    for bad in [
+        "http://127.0.0.1.evil.com",
+        "http://localhost.evil.com",
+        "http://127.0.0.1@evil.com",
+        "https://evil.example.com",
+        "https://runtime.pulseagent.io.evil.com",
+        "https://runtime.pulseagent.io?x=1",
+        "https://runtime.pulseagent.io#frag",
+    ] {
+        std::env::set_var("WESLACK_CLOUD_RUNTIME_URL", bad);
+        assert_eq!(
+            cloud_runtime_base_url(),
+            "https://runtime.pulseagent.io",
+            "非法 URL 必须回退默认：{bad}"
+        );
+    }
+    std::env::set_var("WESLACK_CLOUD_RUNTIME_URL", "http://127.0.0.1:18080/");
+    assert_eq!(cloud_runtime_base_url(), "http://127.0.0.1:18080");
+    std::env::set_var("WESLACK_CLOUD_RUNTIME_URL", "https://runtime.pulseagent.io/");
+    assert_eq!(cloud_runtime_base_url(), "https://runtime.pulseagent.io");
+    match prev {
+        Some(v) => std::env::set_var("WESLACK_CLOUD_RUNTIME_URL", v),
+        None => std::env::remove_var("WESLACK_CLOUD_RUNTIME_URL"),
+    }
 }
