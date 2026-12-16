@@ -1116,6 +1116,7 @@ fn company_pending_sync_reconciles_proactive_items() {
 
     // 当前工厂待批集只剩 run_done1。
     let fresh_item = company_run_to_proactive_item(&done_run, now).expect("mapper fresh");
+    // guard: allow reconcile 改为逐卡核实白名单参数（原 allow_auto_resolve 布尔），原断言不变
     // 逐卡核实白名单：仅 stale 卡经 GET 核实为终态/已不存在才消解
     let verified = std::collections::HashSet::from(["company-run:run_stale1".to_string()]);
     let touched =
