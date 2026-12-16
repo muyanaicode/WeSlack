@@ -387,6 +387,8 @@ pub fn classify_session_relationship(
         "开源", "社区", "社群", "交流", "答疑", "课程", "学习", "俱乐部", "福利", "水果",
         "团购", "汽车", "出口", "联盟", "协会", "行业", "资源", "同城", "生活笔记",
         "训练营", "讲座", "直播", "粉丝", "读者", "懂事会", "校友", "打卡", "vip2", "vip3",
+        "会员", "招聘", "求职", "加薪", "兼职", "爱好者", "咚粉", "买菜", "车主", "车友",
+        "拼团", "羊毛", "跳蚤", "闲置",
     ];
     if COMMUNITY_TITLE_HINTS.iter().any(|h| lower.contains(h)) {
         return CircleTier::CommunityRadar;
@@ -1055,6 +1057,8 @@ pub fn process_filehelper_remote_commands(
     allow_live_model: bool,
     force_process_latest: bool,
 ) -> Result<Vec<FilehelperCommandReceipt>> {
+    // 手动 filehelper_poll 可能没有新消息（早退）：先归档一次已消费队列，避免只靠 daemon tick 才清理。
+    let _ = prune_ingested_filehelper_queue();
     let store = HybridStore::open(db_path)?;
     let Some(fh_sess) = store.get_session(FILEHELPER_SESSION_ID)? else {
         return Ok(Vec::new());
@@ -1162,9 +1166,13 @@ pub fn process_filehelper_remote_commands(
 
         // D-031 上行桥：只有显式「对公司」的指令才文件化写入公司 auto-queue（普通私密问答不出个人层）；
         // 入队函数内部强制脱敏 + 0600 原子写。写成功才尽力触发一轮 tick 加速。
-        let company_queued = looks_like_company_intent(&command_text)
-            && enqueue_company_work_from_filehelper(&msg_id, &command_text);
-        if company_queued {
+        let enqueue_outcome = if looks_like_company_intent(&command_text) {
+            enqueue_company_work_from_filehelper(&msg_id, &command_text)
+        } else {
+            CompanyEnqueueOutcome::Rejected
+        };
+        let company_queued = enqueue_outcome.is_present();
+        if enqueue_outcome == CompanyEnqueueOutcome::Queued {
             spawn_company_daemon_tick();
         }
 
@@ -1322,26 +1330,63 @@ pub fn looks_like_company_intent(text: &str) -> bool {
 
 static QUEUE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// 上行桥入队结果：只有 `Queued`（本次新落盘）才触发 daemon tick；重放命中已入队不重复触发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompanyEnqueueOutcome {
+    Queued,
+    AlreadyPresent,
+    Rejected,
+}
+
+impl CompanyEnqueueOutcome {
+    pub fn is_present(self) -> bool {
+        matches!(self, Self::Queued | Self::AlreadyPresent)
+    }
+}
+
+/// 公司库（company_daemon.db）是否已有同 dedup_key 工单：覆盖 processed/ 超过保留上限被淘汰后的重放。
+fn company_work_item_exists(dedup_key: &str) -> bool {
+    let db = company_runtime_dir().join("company_daemon.db");
+    if !db.is_file() {
+        return false;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT 1 FROM work_items WHERE dedup_key = ?1 LIMIT 1",
+        rusqlite::params![dedup_key],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
+}
+
 /// 把一条 filehelper 随身指令写入公司 auto-queue（原子写：0600 临时文件 + rename；同 dedup 不重复落盘）。
 /// 入队前强制脱敏（redact_sensitive_for_llm），kind 固定 dogfood_growth_draft（D-019 三类真实 Work 之一）。
-pub fn enqueue_company_work_from_filehelper(msg_id: &str, command_text: &str) -> bool {
+pub fn enqueue_company_work_from_filehelper(msg_id: &str, command_text: &str) -> CompanyEnqueueOutcome {
     let objective = redact_sensitive_for_llm(command_text);
     let objective = objective.trim();
     if objective.is_empty() {
-        return false;
+        return CompanyEnqueueOutcome::Rejected;
     }
     let dir = company_auto_queue_dir();
     if dir.as_os_str().is_empty() {
-        return false;
+        return CompanyEnqueueOutcome::Rejected;
     }
     if std::fs::create_dir_all(&dir).is_err() {
-        return false;
+        return CompanyEnqueueOutcome::Rejected;
     }
     let dedup_key = format!("ws-filehelper-{}", sanitize_queue_token(msg_id, 64));
     let target = dir.join(format!("{dedup_key}.json"));
-    // 幂等：仍在队列、已被公司归档 processed/、或公司库已有工单，均视为已入队，避免重放再触发 tick。
-    if target.exists() || dir.join("processed").join(format!("{dedup_key}.json")).exists() {
-        return true;
+    // 幂等：仍在队列、已被公司归档 processed/、或公司库已有工单，均视为已入队（不重复落盘、不重复触发 tick）。
+    if target.exists()
+        || dir.join("processed").join(format!("{dedup_key}.json")).exists()
+        || company_work_item_exists(&dedup_key)
+    {
+        return CompanyEnqueueOutcome::AlreadyPresent;
     }
     let doc = json!({
         "dedup_key": dedup_key,
@@ -1386,9 +1431,13 @@ pub fn enqueue_company_work_from_filehelper(msg_id: &str, command_text: &str) ->
     })();
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return target.exists();
+        return if target.exists() {
+            CompanyEnqueueOutcome::AlreadyPresent
+        } else {
+            CompanyEnqueueOutcome::Rejected
+        };
     }
-    true
+    CompanyEnqueueOutcome::Queued
 }
 
 /// 写队列后尽力触发一轮 company_daemon tick（fire-forget；定时巡检兜底消费，失败不影响回执）。
@@ -1650,15 +1699,81 @@ pub fn sync_company_pending_approvals(db_path: &Path, now_ts: i64) -> Result<usi
     let Some(runs) = data.as_array() else {
         return Ok(0);
     };
-    // 滑窗安全阀：返回条数达到上限说明列表可能截断（待批运行可能不在本页），
-    // 此时绝不把「本页没出现」推断为「工厂已关单」，避免误置 AutoResolved。
-    let saturated = runs.len() >= 50;
-    let items: Vec<ProactiveItem> = runs
+    let mut items: Vec<ProactiveItem> = runs
         .iter()
         .filter_map(|run| company_run_to_proactive_item(run, now_ts))
         .collect();
+    let listed_pending: HashSet<String> = items.iter().map(|i| i.dedup_key.clone()).collect();
+    // 列表是「最近 50 条运行」且含终态历史，可能不含仍在待批的老运行；
+    // 对本地仍未结的 company-run 卡逐张回查 /v1/runs/<id>，只有确认已离开 awaiting_human 才允许 AutoResolved。
     let store = HybridStore::open(db_path)?;
-    reconcile_company_pending_items(&store, &items, !saturated)
+    let existing = store.list_proactive_items(None, true, 5000)?;
+    let unresolved: Vec<ProactiveItem> = existing
+        .into_iter()
+        .filter(|i| {
+            i.dedup_key.starts_with(COMPANY_RUN_DEDUP_PREFIX)
+                && matches!(
+                    i.status,
+                    ProactiveStatus::Pending | ProactiveStatus::Notified | ProactiveStatus::Snoozed
+                )
+                && !listed_pending.contains(&i.dedup_key)
+        })
+        .collect();
+    const VERIFY_CAP: usize = 20;
+    let mut all_verified = true;
+    for (idx, card) in unresolved.iter().enumerate() {
+        if idx >= VERIFY_CAP {
+            all_verified = false;
+            break;
+        }
+        let run_id = card
+            .dedup_key
+            .strip_prefix(COMPANY_RUN_DEDUP_PREFIX)
+            .unwrap_or("");
+        if run_id.is_empty() || !is_valid_run_id(run_id) {
+            all_verified = false;
+            continue;
+        }
+        match fetch_company_run(&agent, &token, run_id) {
+            Ok(view) => {
+                if let Some(item) = company_run_to_proactive_item(&view, now_ts) {
+                    // 仍在待批但不在前 50 条列表：保留并参与对账（自愈漂移）。
+                    items.push(item);
+                }
+                // 终态/已离开待批：不在 items 中，all_verified 为真时由 reconcile 置 AutoResolved。
+            }
+            Err(_) => {
+                all_verified = false;
+            }
+        }
+    }
+    reconcile_company_pending_items(&store, &items, all_verified)
+}
+
+fn is_valid_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id.len() <= 80
+        && run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn fetch_company_run(
+    agent: &ureq::Agent,
+    token: &str,
+    run_id: &str,
+) -> std::result::Result<Value, String> {
+    let url = format!("{}/v1/runs/{}", company_daemon_base_url(), run_id);
+    let resp = agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("get_run_failed: {e}"))?;
+    if !(200..300).contains(&resp.status()) {
+        return Err(format!("get_run_http_{}", resp.status()));
+    }
+    resp.into_json()
+        .map_err(|e| format!("get_run_parse_failed: {e}"))
 }
 
 /// 在分身侧办妥/忽略公司待批卡后，回写工厂裁决（与 Telegram 桥同一 HTTP 契约）。
@@ -1667,11 +1782,7 @@ pub fn decide_company_run(run_id: &str, approve: bool) -> Result<String> {
     if run_id.is_empty() {
         return Err(WeSlackError::InvalidInput("missing_run_id".to_string()));
     }
-    if run_id.len() > 80
-        || !run_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
+    if !is_valid_run_id(run_id) {
         return Err(WeSlackError::InvalidInput("invalid_run_id".to_string()));
     }
     let token = company_daemon_token();
@@ -1683,14 +1794,22 @@ pub fn decide_company_run(run_id: &str, approve: bool) -> Result<String> {
     let base = company_daemon_base_url();
     let agent = company_http_agent();
     let auth = format!("Bearer {token}");
-    let view_url = format!("{base}/v1/runs/{run_id}");
     let view: Value = agent
-        .get(&view_url)
+        .get(&format!("{base}/v1/runs/{run_id}"))
         .set("Authorization", &auth)
         .call()
         .map_err(|e| WeSlackError::McpSourceOffline(format!("get_run_failed: {e}")))?
         .into_json()
         .map_err(|e| WeSlackError::McpSourceOffline(format!("get_run_parse_failed: {e}")))?;
+    // 工厂终态运行的 view 仍保留 approval.approval_id（实测 rolled_back 也返回 apr_*），
+    // 必须先看 status：已不在 awaiting_human 就视为已裁决，绝不再 POST（否则 409 死锁卡片）。
+    let status = view
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    if status != "awaiting_human" {
+        return Ok(format!("already_terminal:{status}"));
+    }
     let approval_id = view
         .get("approval")
         .and_then(|a| a.get("approval_id"))
@@ -1699,10 +1818,7 @@ pub fn decide_company_run(run_id: &str, approve: bool) -> Result<String> {
         .trim()
         .to_string();
     if approval_id.is_empty() {
-        return Ok(format!(
-            "already_terminal:{}",
-            view.get("status").and_then(|v| v.as_str()).unwrap_or("unknown")
-        ));
+        return Ok(format!("already_terminal:{status}"));
     }
     let decision = if approve { "approve" } else { "reject" };
     let payload = json!({
@@ -1717,10 +1833,22 @@ pub fn decide_company_run(run_id: &str, approve: bool) -> Result<String> {
         .set("Authorization", &auth)
         .send_json(payload)
         .map_err(|e| WeSlackError::McpSourceOffline(format!("approval_post_failed: {e}")))?;
-    if !(200..300).contains(&resp.status()) {
+    let http_status = resp.status();
+    if !(200..300).contains(&http_status) {
+        // 竞态：GET 与 POST 之间已在 Telegram/Console 裁决 → 工厂 409；复核 status 后按已终态返回，不形成僵尸卡。
+        if http_status == 409 {
+            if let Ok(latest) = fetch_company_run(&agent, &token, run_id) {
+                let latest_status = latest
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                if latest_status != "awaiting_human" {
+                    return Ok(format!("already_terminal:{latest_status}"));
+                }
+            }
+        }
         return Err(WeSlackError::McpSourceOffline(format!(
-            "approval_http_{}",
-            resp.status()
+            "approval_http_{http_status}"
         )));
     }
     let body: Value = resp.into_json().unwrap_or_else(|_| json!({}));

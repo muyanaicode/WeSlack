@@ -16,6 +16,7 @@ use weslack_core::models::{
 };
 use weslack_core::personal_brain::{
     company_run_to_proactive_item, decide_company_run, enqueue_company_work_from_filehelper,
+    CompanyEnqueueOutcome,
     learn_owner_voice_profile, looks_like_company_intent, process_filehelper_remote_commands,
     prune_ingested_filehelper_queue, reconcile_company_pending_items, resolve_owner_identities,
     sanitize_personal_agent_database,
@@ -1010,7 +1011,7 @@ fn filehelper_command_enqueues_into_company_auto_queue_idempotently() {
         "filehelper/msg 2026-12-16/1",
         "生成今日双域狗粮状态简报",
     );
-    assert!(ok, "首次入队应成功");
+    assert_eq!(ok, CompanyEnqueueOutcome::Queued, "首次入队应成功并触发 tick");
 
     let files: Vec<_> = std::fs::read_dir(&queue_dir)
         .expect("queue dir")
@@ -1037,7 +1038,11 @@ fn filehelper_command_enqueues_into_company_auto_queue_idempotently() {
         "filehelper/msg 2026-12-16/1",
         "生成今日双域狗粮状态简报",
     );
-    assert!(ok2);
+    assert_eq!(
+        ok2,
+        CompanyEnqueueOutcome::AlreadyPresent,
+        "同 msg_id 重放必须识别为已入队，不得再触发 tick"
+    );
     let files_after = std::fs::read_dir(&queue_dir)
         .expect("queue dir after")
         .flatten()
@@ -1156,7 +1161,7 @@ fn company_bridge_gates_intent_redacts_and_locks_file_mode() {
         "fh-privacy-1",
         "公司：用 sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345 调接口，联系人 13800138000",
     );
-    assert!(ok);
+    assert_eq!(ok, CompanyEnqueueOutcome::Queued);
     let file = queue_dir.join("ws-filehelper-fh-privacy-1.json");
     assert!(file.exists(), "公司意图指令应入队");
     let raw = std::fs::read_to_string(&file).expect("read queue");
@@ -1178,13 +1183,20 @@ fn archived_queue_file_keeps_enqueue_idempotent() {
     let _company = CompanyEnvIsolation::new(&dir);
     let queue_dir = dir.join("company-queue");
 
-    assert!(enqueue_company_work_from_filehelper("fh-arch-1", "公司：生成简报"));
+    assert_eq!(
+        enqueue_company_work_from_filehelper("fh-arch-1", "公司：生成简报"),
+        CompanyEnqueueOutcome::Queued
+    );
     let file = queue_dir.join("ws-filehelper-fh-arch-1.json");
     let processed = queue_dir.join("processed");
     std::fs::create_dir_all(&processed).expect("processed dir");
     std::fs::rename(&file, processed.join("ws-filehelper-fh-arch-1.json")).expect("archive");
 
-    assert!(enqueue_company_work_from_filehelper("fh-arch-1", "公司：生成简报"));
+    assert_eq!(
+        enqueue_company_work_from_filehelper("fh-arch-1", "公司：生成简报"),
+        CompanyEnqueueOutcome::AlreadyPresent,
+        "已归档的同 msg_id 重放应返回 AlreadyPresent（不触发 tick）"
+    );
     assert!(
         !file.exists(),
         "已归档的同 msg_id 重放不得重新落盘（否则每次重放都会拉起一轮真实 tick）"
@@ -1278,14 +1290,160 @@ fn company_cards_are_exempt_from_stale_archiving() {
 #[test]
 fn decide_company_run_rejects_empty_ids_and_missing_token() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("decide-token");
+    let _company = CompanyEnvIsolation::new(&dir);
+    let empty_runtime = dir.join("company-runtime");
+    std::env::set_var("COMPANY_RUNTIME_DIR", &empty_runtime);
+    std::env::remove_var("WESLACK_LOCAL_DAEMON_TOKEN");
     assert!(decide_company_run("", true).is_err());
     assert!(decide_company_run("../../etc/passwd", true).is_err());
-    std::env::remove_var("WESLACK_LOCAL_DAEMON_TOKEN");
-    let empty_runtime = temp_dir("decide-token");
-    std::env::set_var("COMPANY_RUNTIME_DIR", &empty_runtime);
+    assert!(decide_company_run("run_abc123 4", true).is_err());
     let err = decide_company_run("run_abc123", true).expect_err("missing token must error");
     assert!(
         err.to_string().contains("missing_local_daemon_token"),
         "缺令牌必须显式报错，实际：{err}"
+    );
+}
+
+/// 7. v0.3.1 回归锁：
+///    (a) daemon.rs 彻底零 osascript / display notification 调用（通知交由 WeSlack.app 原生 UNUserNotificationCenter）；
+///    (b) 会员群/招聘群/爱好者群归入 CommunityRadar 且不产出「约定时间节点提醒」噪声；
+///    (c) list_proactive_feed 返回 agent_tasks 且按 notified_at_ts 置顶刚刚触发的微信提醒。
+#[test]
+fn v031_native_notifications_broadcast_group_filtering_and_proactive_feed_sync() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("v031-native-reminders");
+    let _company = CompanyEnvIsolation::new(&dir);
+    let db = dir.join("weslack.db");
+    let now = 1_797_150_000i64;
+
+    // (a) 源码级静态守门：daemon.rs 绝不再调用 osascript / display notification
+    let daemon_src = include_str!("../src/daemon.rs");
+    assert!(
+        !daemon_src.contains("display notification") && !daemon_src.contains("Command::new(\"osascript\")"),
+        "daemon.rs 严禁再走 osascript 脚本编辑器发提醒"
+    );
+
+    // (b) 会员/招聘/爱好者广播群必须归类为 CommunityRadar 且不触发虚假约定时间节点提醒
+    {
+        let mut store = HybridStore::open(&db).expect("open store");
+        let noisy_groups = [
+            ("grp-vip-1@chatroom", "驿徽堂VIP会员服务群", "今天晚上20:00直播抢购会员福利券"),
+            ("grp-job-5@chatroom", "光环加薪季招聘信息群5", "今天 20:00 线上宣讲加薪内推"),
+            ("grp-hobby-1@chatroom", "程哥 ai 工大爱好者群", "今晚 20:00 群里分享AI工具"),
+        ];
+        for (idx, (sid, title, body)) in noisy_groups.iter().enumerate() {
+            store
+                .upsert_session(sid, title, true, 120, true, false)
+                .expect("upsert noisy group");
+            store
+                .ingest_raw_message(
+                    &msg(
+                        &format!("noisy-msg-{idx}"),
+                        sid,
+                        title,
+                        &format!("sender-{idx}"),
+                        "群管理员",
+                        now - 300,
+                        "text",
+                        body,
+                    ),
+                    None,
+                )
+                .expect("ingest noisy");
+        }
+
+        // 同时构造 1 条普通旧提醒与 1 条刚触发(notified_at_ts)的真实微信提醒
+        let older = ProactiveItem {
+            item_id: "pi-older-pending".to_string(),
+            dedup_key: "older-pending".to_string(),
+            kind: ProactiveKind::ScheduledReminder,
+            circle: CircleTier::CustomerDelivery,
+            priority: ProactivePriority::P1Important,
+            status: ProactiveStatus::Pending,
+            session_id: "wxid_client_a".to_string(),
+            session_title: "张总".to_string(),
+            title: "旧待办提醒".to_string(),
+            summary: "旧内容".to_string(),
+            evidence_excerpt: "旧摘录".to_string(),
+            suggested_reply: String::new(),
+            matched_materials: Vec::new(),
+            subscription_id: None,
+            due_at_ts: None,
+            remind_at_ts: Some(now - 7200),
+            notified_at_ts: None,
+            created_at_ts: now - 7200,
+            updated_at_ts: now - 7200,
+        };
+        let just_notified = ProactiveItem {
+            item_id: "pi-just-fired".to_string(),
+            dedup_key: "just-fired".to_string(),
+            kind: ProactiveKind::ScheduledReminder,
+            circle: CircleTier::CustomerDelivery,
+            priority: ProactivePriority::P1Important,
+            status: ProactiveStatus::Notified,
+            session_id: "wxid_client_b".to_string(),
+            session_title: "吴倩倩".to_string(),
+            title: "刚刚触发的微信提醒".to_string(),
+            summary: "请确认今天 20:00 会议纪要".to_string(),
+            evidence_excerpt: "吴倩倩：今天 20:00 对一下纪要".to_string(),
+            suggested_reply: "收到 20点我准时看下".to_string(),
+            matched_materials: Vec::new(),
+            subscription_id: None,
+            due_at_ts: None,
+            remind_at_ts: Some(now - 30),
+            notified_at_ts: Some(now - 10),
+            created_at_ts: now - 10_000,
+            updated_at_ts: now - 10,
+        };
+        store.upsert_proactive_item(&older, &[]).expect("upsert older");
+        store
+            .upsert_proactive_item(&just_notified, &[])
+            .expect("upsert just_notified");
+
+        let _report = sanitize_personal_agent_database(&mut store, now).expect("sanitize");
+        let sessions = store.list_sessions().expect("list sessions");
+        for (sid, title, _) in noisy_groups {
+            let sess = sessions
+                .iter()
+                .find(|s| s.session_id == sid)
+                .expect("noisy session exists");
+            assert_eq!(
+                sess.circle,
+                CircleTier::CommunityRadar,
+                "{title} 应归类为 CommunityRadar，实际 {:?}",
+                sess.circle
+            );
+            let emitted = evaluate_session_proactive_events(&mut store, sid, now).expect("eval");
+            assert!(
+                emitted.iter().all(|i| i.kind != ProactiveKind::ScheduledReminder),
+                "{title} 不应产出约定时间节点提醒：{emitted:?}"
+            );
+        }
+    }
+
+    // (c) list_proactive_feed RPC 返回 agent_tasks 且按 notified_at_ts 将刚触发提醒排在前面
+    let feed = weslack_core::rpc::dispatch_rpc(
+        &db,
+        "list_proactive_feed",
+        &json!({ "include_resolved": false }),
+    );
+    assert_eq!(feed["ok"], json!(true), "list_proactive_feed 应成功：{feed}");
+    assert!(
+        feed["data"]["agent_tasks"].is_array(),
+        "list_proactive_feed 应同步返回 agent_tasks：{feed}"
+    );
+    let items = feed["data"]["items"].as_array().expect("items array");
+    let pos_fired = items
+        .iter()
+        .position(|x| x["item_id"] == "pi-just-fired")
+        .expect("pi-just-fired present");
+    let pos_older = items
+        .iter()
+        .position(|x| x["item_id"] == "pi-older-pending")
+        .expect("pi-older-pending present");
+    assert!(
+        pos_fired < pos_older,
+        "刚触发(notified_at_ts)的微信提醒应排在旧提醒前面：{pos_fired} vs {pos_older}"
     );
 }

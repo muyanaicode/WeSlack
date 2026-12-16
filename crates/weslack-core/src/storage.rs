@@ -2004,7 +2004,7 @@ impl HybridStore {
         }
         sql.push_str(
             " ORDER BY CASE priority WHEN 'p0_urgent' THEN 0 WHEN 'p1_important' THEN 1 ELSE 2 END ASC,
-                       COALESCE(remind_at_ts, created_at_ts) DESC
+                       COALESCE(notified_at_ts, remind_at_ts, created_at_ts) DESC
               LIMIT ?",
         );
         bind_vals.push(rusqlite::types::Value::Integer(limit.clamp(1, 5000) as i64));
@@ -2164,9 +2164,10 @@ impl HybridStore {
     /// - 排除超过 7 天未处理的陈旧项（已由 `archive_stale_proactive_items` 兜底归档）；
     /// 否则历史积压会把数字顶到几百，用户直接忽略整个提醒系统。
     pub fn open_proactive_counts(&self) -> Result<(usize, usize)> {
+        // 公司待批卡（company-run:）真源在工厂，不参与 7 天陈旧过滤（否则老运行在列表里但顶栏漏计）。
         let actionable_filter = "status IN ('pending', 'notified', 'snoozed')
                AND priority != 'p2_digest'
-               AND created_at_ts >= ?1";
+               AND (created_at_ts >= ?1 OR dedup_key LIKE 'company-run:%')";
         let cutoff = chrono::Utc::now().timestamp() - 7 * 24 * 3600;
         let total: i64 = self.conn.query_row(
             &format!("SELECT COUNT(*) FROM proactive_items WHERE {actionable_filter}"),

@@ -205,6 +205,8 @@ export function AgentInboxView({
       }
     } else if (item.proactive) {
       const pid = item.proactive.item_id;
+      // 公司待批卡挂在虚拟 session（company-daemon）上，没有微信会话脉络可跳/可静音。
+      const isCompanyRun = item.proactive.dedup_key.startsWith("company-run:");
       overflowItems.push(
         {
           id: `${item.id}-snooze-30m`,
@@ -216,13 +218,15 @@ export function AgentInboxView({
           label: "明早 9 点再提醒",
           onSelect: () => onActProactive(pid, "snooze", "tomorrow_morning"),
         },
-        {
+      );
+      if (!isCompanyRun) {
+        overflowItems.push({
           id: `${item.id}-jump`,
           label: "查看来源会话脉络",
           onSelect: () => onJumpToSession(item.sessionId),
-        },
-      );
-      if (item.sessionId) {
+        });
+      }
+      if (item.sessionId && !isCompanyRun) {
         overflowItems.push(
           {
             id: `${item.id}-pod-rehearse`,

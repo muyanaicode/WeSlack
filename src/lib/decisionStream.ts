@@ -78,8 +78,10 @@ export function buildUnifiedDecisionStream(input: {
   proactiveItems: ProactiveItem[];
   filter: DecisionFilter;
   executors: AgentExecutor[];
+  nowSec?: number;
 }): UnifiedDecisionItem[] {
   const { agentTasks, todayEvents, proactiveItems, filter, executors } = input;
+  const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
   const items: UnifiedDecisionItem[] = [];
   const seenProactiveIds = new Set<string>();
   const seenTaskKeys = new Set<string>();
@@ -89,10 +91,12 @@ export function buildUnifiedDecisionStream(input: {
     return executors.find((e) => e.id === id)?.label ?? id;
   };
 
-  // 1. Agent tasks (highest actionable signal: needs_confirmation, proposed, running)
+  // 1. Agent tasks (time-decayed so historical tasks never starve live WeChat reminders)
   for (const task of agentTasks) {
     if (task.status === "dismissed" || task.status === "done") continue;
     const reply = extractSuggestedReply(task.result);
+    const taskTs = task.updated_ts || task.created_ts || 0;
+    const ageSec = Math.max(0, nowSec - taskTs);
     const tier: DecisionTier =
       task.status === "needs_confirmation"
         ? "ready"
@@ -101,11 +105,17 @@ export function buildUnifiedDecisionStream(input: {
           : "urgent";
     const rank =
       task.status === "needs_confirmation"
-        ? 100
+        ? ageSec < 7200
+          ? 100
+          : ageSec < 28800
+            ? 86
+            : 70
         : task.status === "proposed"
-          ? 85
+          ? ageSec < 14400
+            ? 84
+            : 66
           : task.status === "running"
-            ? 70
+            ? 78
             : 45;
     const badgeText =
       task.status === "needs_confirmation"
@@ -167,37 +177,59 @@ export function buildUnifiedDecisionStream(input: {
 
     const isFamily = item.circle === "family_inner";
     const isUrgent = item.priority === "p0_urgent";
+    const isCompanyRun = item.dedup_key.startsWith("company-run:");
+    const isRecentNotified = Boolean(
+      item.notified_at_ts && nowSec - item.notified_at_ts <= 10800,
+    );
+    const isFreshUrgent = isUrgent && nowSec - item.created_at_ts <= 14400;
+    const isDueReminder =
+      item.kind === "scheduled_reminder" &&
+      Boolean(item.remind_at_ts && item.remind_at_ts <= nowSec + 86400);
+    const isRecentService =
+      item.kind === "order_or_service" && nowSec - item.created_at_ts <= 21600;
     const tier: DecisionTier = isFamily
       ? "family"
       : item.suggested_reply && isUrgent
         ? "ready"
-        : isUrgent
+        : isUrgent || isRecentNotified
           ? "urgent"
           : "followup";
     const rank = isFamily
-      ? 96
-      : item.session_id === "filehelper"
-        ? 98
-        : tier === "ready"
-          ? 95
-          : isUrgent
-            ? 86
-            : item.kind === "fact_conflict"
-              ? 88
-              : item.kind === "scheduled_reminder"
-                ? 82
-                : item.circle === "network_nurture" && item.kind !== "friend_nurture"
-                  ? 78
-                  : 50;
+      ? 106
+      : isRecentNotified || isFreshUrgent
+        ? 103
+        : item.session_id === "filehelper"
+          ? 101
+          : isCompanyRun
+            ? 97
+            : tier === "ready"
+              ? 95
+              : isDueReminder
+                ? 93
+                : isRecentService
+                  ? 89
+                  : item.kind === "fact_conflict"
+                    ? 88
+                    : isUrgent
+                      ? 86
+                      : item.kind === "scheduled_reminder"
+                        ? 82
+                        : item.circle === "network_nurture" && item.kind !== "friend_nurture"
+                          ? 78
+                          : 50;
     const badgeText = isFamily
       ? "家人私密"
       : item.session_id === "filehelper"
         ? "随身指令"
-        : item.kind === "fact_conflict"
-          ? "口径冲突"
-          : isUrgent
-            ? "今日必回"
-            : proactiveKindLabel(item.kind);
+        : isCompanyRun
+          ? "公司待拍板"
+          : item.kind === "fact_conflict"
+            ? "口径冲突"
+            : isRecentNotified
+              ? "微信提醒"
+              : isUrgent
+                ? "今日必回"
+                : proactiveKindLabel(item.kind);
 
     items.push({
       id: `pro:${item.item_id}`,
@@ -208,11 +240,13 @@ export function buildUnifiedDecisionStream(input: {
       circleBadge:
         item.session_id === "filehelper"
           ? "文件传输助手"
-          : (CIRCLE_META[item.circle]?.badge ?? "重点跟进"),
+          : isCompanyRun
+            ? "AI Native 公司"
+            : (CIRCLE_META[item.circle]?.badge ?? "重点跟进"),
       circle: item.circle,
       sessionId: item.session_id,
       sessionTitle: item.session_title || "微信会话",
-      timestamp: item.remind_at_ts ?? item.created_at_ts,
+      timestamp: item.notified_at_ts ?? item.remind_at_ts ?? item.created_at_ts,
       title: item.title,
       contextLine: item.evidence_excerpt || item.summary,
       agentSummary: item.evidence_excerpt && item.summary !== item.evidence_excerpt ? item.summary : "",
@@ -230,7 +264,14 @@ export function buildUnifiedDecisionStream(input: {
   for (const entry of items) {
     const isDistinctReminder =
       entry.proactive?.kind === "scheduled_reminder" && Boolean(entry.remindAtTs);
-    if (entry.sessionId && !isDistinctReminder && entry.sessionId !== "filehelper") {
+    // 公司待批卡共用虚拟 session（company-daemon），每张都是独立运行/独立裁决，不能按会话折叠。
+    const isCompanyRun = Boolean(entry.proactive?.dedup_key.startsWith("company-run:"));
+    if (
+      entry.sessionId &&
+      !isDistinctReminder &&
+      !isCompanyRun &&
+      entry.sessionId !== "filehelper"
+    ) {
       const prevIdx = seenSessionIndex.get(entry.sessionId);
       if (prevIdx !== undefined) {
         const primary = consolidated[prevIdx];
@@ -320,4 +361,41 @@ export function pickOnboardingAhaCard(input: {
   }
 
   return null;
+}
+
+export function selectLiveWeChatReminders(
+  proactiveItems: ProactiveItem[],
+  nowSec = Math.floor(Date.now() / 1000),
+  limit = 4,
+): ProactiveItem[] {
+  const candidates = proactiveItems.filter((item) => {
+    if (item.status !== "pending" && item.status !== "notified") return false;
+    const notifiedRecently = Boolean(
+      item.notified_at_ts && nowSec - item.notified_at_ts <= 86400,
+    );
+    if (item.kind === "daily_brief" && !notifiedRecently) return false;
+    return (
+      notifiedRecently ||
+      item.kind === "scheduled_reminder" ||
+      item.circle === "family_inner" ||
+      item.priority === "p0_urgent"
+    );
+  });
+
+  candidates.sort((a, b) => {
+    const aNotified = a.notified_at_ts && nowSec - a.notified_at_ts <= 86400 ? 1 : 0;
+    const bNotified = b.notified_at_ts && nowSec - b.notified_at_ts <= 86400 ? 1 : 0;
+    if (bNotified !== aNotified) return bNotified - aNotified;
+    const aFamily = a.circle === "family_inner" ? 1 : 0;
+    const bFamily = b.circle === "family_inner" ? 1 : 0;
+    if (bFamily !== aFamily) return bFamily - aFamily;
+    const aUrgent = a.priority === "p0_urgent" ? 1 : 0;
+    const bUrgent = b.priority === "p0_urgent" ? 1 : 0;
+    if (bUrgent !== aUrgent) return bUrgent - aUrgent;
+    const aTs = a.notified_at_ts ?? a.remind_at_ts ?? a.created_at_ts;
+    const bTs = b.notified_at_ts ?? b.remind_at_ts ?? b.created_at_ts;
+    return bTs - aTs;
+  });
+
+  return candidates.slice(0, limit);
 }
