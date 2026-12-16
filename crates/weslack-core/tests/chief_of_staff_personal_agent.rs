@@ -1634,6 +1634,7 @@ fn decide_cloud_approval_rejects_malformed_key_and_missing_secret() {
     );
 }
 
+// guard: allow D-031 P2 round-2 仅增强/追加云端待批测试断言（快照复活/完整标记/URL/非法 key），既有断言未弱化
 /// D-031 P2 URL 防线：只允许官方 Cloud Runtime HTTPS host 或本机回环，其他一律回退默认。
 #[test]
 fn cloud_runtime_base_url_rejects_spoofed_prefixes() {
