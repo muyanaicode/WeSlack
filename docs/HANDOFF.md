@@ -9,13 +9,14 @@
 - **广播噪声过滤与实库净化**：扩展 `personal_brain.rs` `COMMUNITY_TITLE_HINTS`（会员/招聘/求职/加薪/兼职/爱好者等），实库备份 `.weslack-data/weslack.db.bak-20261216-evening` 后净化，彻底清零会员/招聘/爱好者群虚假时间提醒（`noisy_remaining: 0`）并完整保留真实微信提醒。
 - **全门禁与制品核验**：Rust 82/82、Node 11/11、`lint-invariants` 0/19、`design doctor --strict`、`verify-modern-web`、`ego-browser` 5 视口 + `--break-ui` 全绿；制品 `WeSlack-0.3.1-macos-universal.dmg`（20 MB，SHA-256 `15c9a1a831db310a2ba763328838c6e92fece8ea386058047334736053337e1b`）通过 `lipo`（`x86_64 arm64`）、`codesign --verify --deep --strict`、`hdiutil verify` 与只读挂载校验并已安装运行 `/Applications/WeSlack.app`。回滚锚点：`v0.3.0`（`gh release edit v0.3.0 --latest --repo muyanaicode/WeSlack` + 回退 `docs/site/worker.mjs` 重部署）。
 
-## 2026-12-16 · D-031 个人层↔AI Native 公司驱动桥（真实端到端跑通，专项 9/9，全仓 76/76）
+## 2026-12-16 · D-031 个人层↔AI Native 公司驱动桥（真实端到端跑通 + agy 四轮独立复核 PASS，专项 15/15，全仓 82/82）
 
 - **上行桥**：微信 filehelper 指令原子写入公司既有 `auto-queue/ws-filehelper-<msg_id>.json`（与 Telegram `tg-lcmd_*` 同契约），由 `company_daemon` 消费为 `work_items` 并派发本机工厂 `run`，写成功才 fire-and-forget 触发一轮 tick；**下行桥**：工厂 `awaiting_human` 运行对账为分身 `proactive_items`（`dedup_key=company-run:<run_id>`），分身点「办妥/忽略」即回写 `POST /v1/runs/<id>/approval`（`actor=weslack:boss`），卡片只是视图、真源在工厂。
 - **真实端到端**：注入 `e2e-fh-20261216-1` → `ws-filehelper-e2e-fh-20261216-1.json` → `work_items#30384` → `run_8713ae3315da4384a7f76b44da3456e9`（两次验收失败转 `awaiting_human`）→ 分身卡 `company-run:run_8713…` → 点办妥 → 工厂 `approval_decision={actor: weslack:boss, decision: approve}` → `rolled_back` 回执 + 工单 `needs_human/ROLLED_BACK`；全程无手改数据库。
 - **修复三处**：测试必须隔离 `WESLACK_COMPANY_AUTO_QUEUE_DIR`（曾把 vault 测试消息写进真队列，已清理）；tick 解释器改用 launchd 同款 `python3.11`（`/opt/homebrew/bin/python3` 缺 numpy）；新增 `prune_ingested_filehelper_queue` 把已消费 `ws-filehelper-*.json` 归档 `processed/`，防挤占 daemon 按文件名取前 20 的名额。
 - **个人真源（P1）**：`~/.agents/personal/` 人/事/承诺三册 + `INDEX.md`；新增 `~/.agents/scripts/personal-brain-sync.py` 幂等导出（53 people + 1 pinned matter，565 普通群聊 matter 留在运行时），`## 人工备注` 段经实测永不被覆盖。
-- **门禁**：专项 9/9、全仓 76/76、`npm test` 11/11、`factory-guard` 审计 PASS（基线 `a04ce7c`，避开他人 v0.3.0 发布提交）；已重建安装 `/Applications/WeSlack.app` 并拉起。
+- **agy 独立复核（4 轮，只读）修正**：①测试全面隔离公司 env（5 变量 guard）；②filehelper 入队加意图前缀门控 + 脱敏 + `0600` 原子写，`CompanyEnqueueOutcome` 仅 `Queued` 才 spawn tick，并查 `work_items` 防 processed 淘汰重放；③`processed/` 200 上限、手动轮询早退也归档；④`decide_company_run` 先判 `status`，ureq 2.10 下显式处理 `Status(409)`/`404`（`already_terminal` / `already_gone`，不再僵尸卡）；⑤待批对账按逐卡 GET 核实白名单置 `AutoResolved`（>20 分批、单卡失败不连坐、含 `Snoozed`），`company-run:` 卡豁免 7 天陈旧归档与顶栏计数；⑥前端公司卡不按会话折叠、隐藏虚拟会话菜单项、过滤未到期 `snoozed`、rank 固定 97 不抢聚焦位；⑦`tests/chief-of-staff-agent.test.mjs` 注入隔离 env。第四轮 agy 复核 **PASS**（报告 `.agent-context/agy-bridge-review-report-r4.txt`）。
+- **门禁**：专项 15/15 + invariants 7/7、全仓 82/82、`npm test` 11/11、`factory-guard` 审计 PASS（r1/r2 基线 `a04ce7c`，r3 基线 `8119048` 避开他人 v0.3.1 提交）；已重建 release CLI + Universal `/Applications/WeSlack.app`（v0.3.1）并重启运行。
 - **下一步**：P2 云端 Needs You 回程（本机单点解除，Cloud Runtime 状态/待批同步进 WeSlack）；agy 独立复核结论见 `docs/HANDOFF` 追加行或 `.agent-context/agy-bridge-review-report.txt`。
 
 ## 2026-12-16 · WeSlack v0.3.0 Universal macOS DMG 正式发布与官网下载同步
