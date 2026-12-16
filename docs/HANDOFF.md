@@ -2,6 +2,11 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-17 · D-032 决策账本接入 WeSlack 统一待拍板（专项 21/21，全仓 91/91）
+
+- **改动**：`personal_brain.rs` 新增 `sync_decision_ledger`（只读 `~/.agents/company/runtime/local-daemon/decision_ledger.db` pending 且 `source<>'local_factory'` 决策 → `decision-ledger:<decision_id>` 卡；账本终态后本地卡 AutoResolved；local_factory 不重复，已由 `company-run:` 覆盖）与 `decide_ledger_decision`（RPC done/dismiss 先 POST 本地 daemon `/v1/decisions/<id>/decide`，404/409 幂等消单，缺 token 显式报错）；`daemon.rs` tick 1.12 接入；前端决策流/收件箱/撤销抑制/实时提醒豁免 `decision-ledger:` 前缀。
+- **验证**：`cargo test --workspace --offline` 91/91、`npm test` 11/11（tsc 0 error）、`factory-guard` 审计 PASS；release CLI + Universal `/Applications/WeSlack.app` 已重建安装并重启，二进制含 `decision-ledger:` 符号；实机无 pending 决策账本卡。
+
 ## 2026-12-16 · D-031 P2 云端回程复核修复（agy 首轮 FAIL → 5 项全修，专项 19/19，全仓 89/89）
 
 - **修复 5 项复核缺陷**：① `reconcile_cloud_pending_items` 增加 `snapshot_ts` 与 `complete` 参数：本地 Done/Dismissed 晚于快照 synced_at 时不再被旧快照复活；只有云端 `complete=true` 才允许缺席即 AutoResolved（桥/云单壳异常或截断时不误消解）。② `cloud_runtime_base_url` 改用 `security::is_loopback_url` + 仅允许 `runtime.pulseagent.io`/workers.dev 官方 HTTPS（拒 `127.0.0.1.evil.com`、userinfo/query/fragment）；`decide_cloud_approval` 严格校验 tenant/thread/approval 字符集与 `<tenant>:` 前缀。③ 云端裁决请求携带 `approval_id`，409 `approval_mismatch` 视为本卡过期可消单。④ 云端单壳 `listThreads` 异常/≥20 截断如实记入 `cloud_approvals_complete=false`/`cloud_approval_errors`。
