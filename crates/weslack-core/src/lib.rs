@@ -25,6 +25,7 @@ pub mod security;
 pub mod skills_registry;
 pub mod storage;
 pub mod temporal;
+pub mod untrusted_context;
 pub mod events;
 pub mod vault_adapter;
 pub mod wechat_media;

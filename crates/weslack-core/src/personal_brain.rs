@@ -1368,12 +1368,94 @@ fn company_work_item_exists(dedup_key: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// D-033 确定性判断一条 filehelper 文本是否仅为终止/免修口令（如「没问题 不用修复 终止任务」），禁止误入公司工单队列。
+pub fn is_filehelper_cancel_or_ack_only(objective: &str) -> bool {
+    let trimmed = objective.trim();
+    let char_len = trimmed.chars().count();
+    if char_len == 0 {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const BARE_ACKS: &[&str] = &["ok", "好的", "收到", "明白", "知道了", "嗯", "嗯嗯", "好", "行", "谢谢"];
+    if BARE_ACKS.contains(&lower.as_str()) {
+        return true;
+    }
+    const SECRET_PREFIXES: &[&str] = &["sk-", "ghp_", "xoxb-", "-----begin ", "akias", "eyjhbgci"];
+    if SECRET_PREFIXES.iter().any(|pref| lower.starts_with(pref)) {
+        return true;
+    }
+    if char_len > 300 {
+        return false;
+    }
+    const CANCEL_TOKENS: &[&str] = &[
+        "不用修复",
+        "无需修复",
+        "终止任务",
+        "取消任务",
+        "不用管",
+        "忽略此条",
+        "忽略此告警",
+        "stop task",
+        "cancel task",
+    ];
+    const FOLLOWUP_OVERRIDES: &[&str] = &["但是请", "但请", "改做", "另外请", "顺便帮我"];
+    if CANCEL_TOKENS.iter().any(|tok| lower.contains(tok)) {
+        return !FOLLOWUP_OVERRIDES.iter().any(|ov| lower.contains(ov));
+    }
+    false
+}
+
+/// D-033 确定性意图路由：将故障排查/报错/超时/权限修复分流至 `(software, incident_triage)`，
+/// GEO 着陆页升级分流至 `(content_geo, content_geo_upgrade)`，保留简报/战报类入 `(plg_growth, dogfood_growth_draft)`。
+pub fn classify_filehelper_company_intent(objective: &str) -> (&'static str, &'static str) {
+    let lower = objective.trim().to_ascii_lowercase();
+    const INCIDENT_TOKENS: &[&str] = &[
+        "auto-fork",
+        "探针退化",
+        "verify-product-journey",
+        "healthz",
+        "timeout",
+        "capability_not_allowed",
+        "报错",
+        "系统故障",
+        "线上故障",
+        "服务故障",
+        "排查",
+        "根因",
+        "密码不正确",
+        "解决这个问题",
+        "登录异常",
+        "接口异常",
+        "服务异常",
+        "死锁",
+        "卡死",
+        "白屏",
+        "打不开",
+        "http 50",
+        "http_5",
+        "500 error",
+        "502",
+        "503",
+        "504",
+        "401 unauthorized",
+        "403 forbidden",
+    ];
+    if INCIDENT_TOKENS.iter().any(|tok| lower.contains(tok)) {
+        return ("software", "incident_triage");
+    }
+    const GEO_TOKENS: &[&str] = &["geo 文章", "geo 升级", "对比表 html", "着陆页 html", "content_geo"];
+    if GEO_TOKENS.iter().any(|tok| lower.contains(tok)) {
+        return ("content_geo", "content_geo_upgrade");
+    }
+    ("plg_growth", "dogfood_growth_draft")
+}
+
 /// 把一条 filehelper 随身指令写入公司 auto-queue（原子写：0600 临时文件 + rename；同 dedup 不重复落盘）。
-/// 入队前强制脱敏（redact_sensitive_for_llm），kind 固定 dogfood_growth_draft（D-019 三类真实 Work 之一）。
+/// 入队前强制脱敏（redact_sensitive_for_llm），并按 D-033 强类型意图路由 `team` 与 `kind`。
 pub fn enqueue_company_work_from_filehelper(msg_id: &str, command_text: &str) -> CompanyEnqueueOutcome {
     let objective = redact_sensitive_for_llm(command_text);
     let objective = objective.trim();
-    if objective.is_empty() {
+    if objective.is_empty() || is_filehelper_cancel_or_ack_only(objective) {
         return CompanyEnqueueOutcome::Rejected;
     }
     let dir = company_auto_queue_dir();
@@ -1392,10 +1474,11 @@ pub fn enqueue_company_work_from_filehelper(msg_id: &str, command_text: &str) ->
     {
         return CompanyEnqueueOutcome::AlreadyPresent;
     }
+    let (routed_team, routed_kind) = classify_filehelper_company_intent(objective);
     let doc = json!({
         "dedup_key": dedup_key,
-        "team": "plg_growth",
-        "kind": "dogfood_growth_draft",
+        "team": routed_team,
+        "kind": routed_kind,
         "title": truncate_chars(objective, 100),
         "objective": truncate_chars(objective, 2000),
         "s_before": 1.0,
