@@ -5,7 +5,7 @@ name = "weslack-desktop"
 version = "0.3.1"
 description = "WeSlack Tauri 2.0 Sidecar Desktop Host"
 edition = "2021"
-license = "MIT"
+license-file = "../LICENSE"
 
 [lib]
 name = "weslack_desktop_lib"
