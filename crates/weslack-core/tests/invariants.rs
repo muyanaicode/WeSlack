@@ -315,6 +315,58 @@ fn invariant_unwhitelisted_sessions_fail_closed_across_storage_and_mcp() {
 }
 
 #[test]
+fn invariant_mcp_get_chat_history_returns_latest_messages_chronologically() {
+    let dir = temp_dir("mcp-history-latest");
+    let db_path = dir.join("weslack.db");
+    let mut store = HybridStore::open(&db_path).expect("open store");
+    store
+        .upsert_session("grp-work-01", "客户交付群", true, 5, true, false)
+        .expect("upsert session");
+    for (idx, ts) in [(1, 100), (2, 200), (3, 300), (4, 400), (5, 500)] {
+        store
+            .ingest_raw_message(
+                &RawChatMessage {
+                    message_id: format!("m-{idx}"),
+                    session_id: "grp-work-01".into(),
+                    session_title: "客户交付群".into(),
+                    sender_id: "u1".into(),
+                    sender_name: "客户".into(),
+                    timestamp: ts,
+                    msg_type: "text".into(),
+                    content: format!("msg-{idx}"),
+                    quoted_sender: None,
+                    quoted_preview: None,
+                    transcript: None,
+                    source_channel: "wechat_vault".into(),
+                },
+                None,
+            )
+            .expect("ingest");
+    }
+    let resp = handle_mcp_jsonrpc(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "get_chat_history",
+                "arguments": { "session_id": "grp-work-01", "limit": 2 }
+            }
+        }),
+    );
+    assert_eq!(resp["result"]["isError"], json!(false));
+    let txt = resp["result"]["content"][0]["text"].as_str().unwrap_or("[]");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(txt).expect("parse rows");
+    let got: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r["display_text"].as_str())
+        .collect();
+    assert_eq!(got, vec!["msg-4", "msg-5"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn invariant_family_inner_circle_blocks_all_external_business_exports() {
     let dir = temp_dir("family-lock");
     let db_path = dir.join("weslack.db");

@@ -17,7 +17,7 @@ pub fn mcp_tools_manifest() -> Value {
             },
             {
                 "name": "get_chat_history",
-                "description": "只读读取已授权白名单会话的消息历史（含优雅降级标记）",
+                "description": "只读读取已授权白名单会话最近 N 条消息历史（按时间正序返回，含优雅降级标记）",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -172,7 +172,7 @@ fn dispatch_mcp_tool(store: &HybridStore, tool_name: &str, args: &Value) -> Resu
                 ));
             }
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-            Ok(serde_json::to_value(store.get_session_messages(sid, limit)?).unwrap_or_default())
+            Ok(serde_json::to_value(store.get_recent_session_messages(sid, limit)?).unwrap_or_default())
         }
         "search_messages" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
