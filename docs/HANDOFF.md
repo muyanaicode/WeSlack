@@ -2,6 +2,11 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-23 · D-041 八维工程标准落地与三模型裁判团 R3 通关（9.6/9.6/9.7 PASS，仅本地提交待审批）
+
+- **做了什么**：① 新增 `crates/weslack-core/tests/pbt_and_dst.rs`（6,000 轮 Rust PBT + 500 种子真实 SQLite `HybridStore` 复盘 DST + 36/36 黄金评测 Rust 真核对）与 `evals/{golden_cases.json,baseline.json,run-evals.mjs}`（由 `run-evals.mjs` 权威调用 `cargo test` 执行真实 Rust 核心评测，`--regression-test` exit 1，并挂入 `npm test`）；② 升级 `scripts/build-landing-site.mjs` 与 `docs/site/public/{llms.txt,robots.txt}`（22 条精编 HTTPS 链接、`7,868 B`、`proseRatio=0.686`、放行 `OAI-SearchBot`/`PerplexityBot`/`ClaudeBot`/`Claude-SearchBot`，过 `verify-geo-stack.mjs --strict`）；③ 新增 `docs/AGENTS-ABLATION-AUDIT.md` 并同步官方 TLA+ `WeSlackCloudReconcile`（`SM-17`，96 可达态）。
+- **验证与下一步**：`cargo test --workspace --offline` 100/100 PASS、`npm test`（含 `lint-invariants` 19/19 + `tsc` + 11/11 E2E + `verify:d041` 36/36）PASS、`.design-workflow/bin/design doctor --strict` 0 错、`verify-engineering-standard.py` 0 违例；仅本地提交，待老板签字决定推送与发版。
+
 ## 2026-12-17 · D-033 零信任外部消息信封（`untrusted-context/v1`）与 `filehelper` 故障意图精准分流
 
 - **改动**：①清理 `CLAUDE.md` 中 2.9KB EGC 重复回注块，恢复 227B `@AGENTS.md` 薄桥接；②新增 `crates/weslack-core/src/untrusted_context.rs`（Rust 同构 `untrusted-context/v1`：剥离 `<<<`/`>>>` 分隔符与大小写无关 `END_UNTRUSTED_CONTEXT`/`UNTRUSTED_CONTEXT`/`untrusted_data` 标记、阻断 `source=system` 伪造、携带 `audience_scope` 与全文 SHA-256 前 16 位）并接入 `agent_acp.rs` 微信上下文拼装；③升级 `personal_brain.rs`（`is_filehelper_cancel_or_ack_only` 拦截长短终止口令/纯寒暄/裸密钥粘贴，`classify_filehelper_company_intent` 将技术探针/线上报错精准路由至 `(software, incident_triage)`、GEO HTML 路由至 `(content_geo, content_geo_upgrade)`，日常业务/狗粮简报保持 `(plg_growth, dogfood_growth_draft)` 零误伤）。

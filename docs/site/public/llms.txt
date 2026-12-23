@@ -1,20 +1,49 @@
 # WeSlack
 
-> 长在桌面微信旁边的本地优先个人智能体分身（Local-First Personal Agent for WeChat）。
+> Local-first Personal Agent for desktop WeChat: read-only multi-modal ingestion, long-term person & deal memory with family privacy lock, non-cloud local agent execution, and 2-second clipboard handoff without process injection or automated message sending.
 
-## Official Links
-- Website: https://weslack.paibaowork.com/
-- macOS Download (v0.3.1): https://weslack.paibaowork.com/download/macos
-- GitHub Repository (MIT Open Source): https://github.com/muyanaicode/WeSlack
-- GitHub Releases: https://github.com/muyanaicode/WeSlack/releases/tag/v0.3.1
+WeSlack runs beside desktop WeChat on macOS (13.0+ Universal Apple Silicon & Intel) and keeps raw chat databases, offline voice transcripts, and family conversations strictly on the user's machine. Every external action stops at explicit human approval and two-second clipboard handoff so primary WeChat accounts stay completely safe from account bans, unauthorized replies, or accidental cloud leaks.
 
-## Core Value
-- Read-only local ingestion for explicitly whitelisted WeChat work chats (text, offline voice transcription, local image text recognition, nested forwarded threads, attachments).
-- Long-term person & deal memory with price/deadline conflict alerts and strict local privacy lock for family chats.
-- Non-cloud local reasoning via installed local CLI agents or Apple Silicon local offline weights, plus 2-second clipboard handoff back to WeChat with zero process injection or simulated software input.
+Built with a Rust core (SQLite WAL, jieba Chinese full-text search, hybrid vector retrieval, and read-only MCP tooling) paired with a Tauri 2.0 React desktop shell, WeSlack turns fragmented multi-group quotes, nested forwarded threads, and long voice notes into structured channels, conflict alerts, and ready-to-paste human replies.
 
-## Plans (from src/catalog/plans.json)
-- Community 开源自托管版 (¥0 永久免费): 适合开发者、效率极客与本地优先个人用户
-- Cloud Pro 个人托管版 (¥49 每月): 适合外贸业务员、独立猎头、MCN 媒介与一人公司主理人
-- Cloud Team 团队协同版 (¥129 每席每月): 适合 3–50 人外贸销售组、精品猎头团队与咨询项目组
-- Enterprise 私有网关与定制 (按需定制 专属方案): 适合中大型出海企业、律所财税咨询机构与高敏合规组织
+## Core Pages & Distribution
+- [WeSlack Official Website](https://weslack.paibaowork.com/): Complete product overview, interactive WeChat sidecar decision card workflow demo, safety comparison table, and transparent commercial plan tiers.
+- [Download macOS Universal DMG (v0.3.1)](https://weslack.paibaowork.com/download/macos): Direct download redirect for the signed Universal macOS installer supporting both Apple Silicon and Intel Mac desktop environments.
+- [Service Health & Release Metadata](https://weslack.paibaowork.com/api/health): Machine-readable JSON status endpoint exposing the active release version tag, artifact filename, and canonical download paths.
+- [Crawler & AI Retrieval Policy](https://weslack.paibaowork.com/robots.txt): Explicit allowlist for real-time AI search bots including OAI-SearchBot, PerplexityBot, ClaudeBot, and Claude-SearchBot alongside the sitemap index.
+- [XML Sitemap](https://weslack.paibaowork.com/sitemap.xml): Canonical site URL index enabling deterministic discovery for search engines, answer engines, and autonomous buyer assistants.
+
+## Source Code, Architecture & Documentation
+- [GitHub Repository](https://github.com/muyanaicode/WeSlack): Complete open-source repository for weslack-core, weslack-cli, the Tauri 2.0 desktop workbench, and executable safety invariant gates.
+- [Release Notes (v0.3.1)](https://github.com/muyanaicode/WeSlack/releases/tag/v0.3.1): Version changelog, macOS Universal DMG binary release asset, installation steps, and release verification checksums.
+- [Project README & Quick Start](https://github.com/muyanaicode/WeSlack/blob/main/README.md): Three-layer Personal Agent desktop architecture, three absolute safety red lines, local build instructions, and read-only MCP setup.
+- [ADR-006 Personal Agent Blueprint](https://github.com/muyanaicode/WeSlack/blob/main/docs/ADR/ADR-006-personal-agent.md): Technical architecture decision record detailing the Perceive, Remember, Act, and Two-Second Handoff execution stages.
+- [ADR-001 to ADR-005 Foundations](https://github.com/muyanaicode/WeSlack/blob/main/docs/ADR/ADR-001-to-005.md): Foundational architecture decisions covering read-only WeChat snapshots, SQLite WAL indexing, and local-first storage isolation.
+- [Chinese User Handbook](https://github.com/muyanaicode/WeSlack/blob/main/docs/help/zh/README.md): Simplified Chinese user guide covering privacy boundaries, outbound model routing disclosure, and self-healing error code remediation.
+- [English User Handbook](https://github.com/muyanaicode/WeSlack/blob/main/docs/help/en/README.md): English end-user manual explaining local-first installation, whitelisted chat indexing, and operational troubleshooting steps.
+- [Plans Single Source of Truth](https://github.com/muyanaicode/WeSlack/blob/main/src/catalog/plans.json): Canonical JSON catalog defining commercial pricing, monthly quotas, and compliance pledges shared by desktop UI and landing site.
+
+## Security, Privacy & Verification
+- [Untrusted Context Boundary](https://github.com/muyanaicode/WeSlack/blob/main/crates/weslack-core/src/untrusted_context.rs): Rust prompt-injection isolation envelope that scrubs nested delimiters and blocks forged trusted source labels.
+- [Four-Scope Memory Isolation](https://github.com/muyanaicode/WeSlack/blob/main/crates/weslack-core/src/memory.rs): Rust audience-scope engine enforcing strict physical separation for FamilyPrivate and PersonalOneToOne memory profiles.
+- [Read-Only MCP Bridge](https://github.com/muyanaicode/WeSlack/blob/main/crates/weslack-core/src/mcp_bridge.rs): Standard six-tool read-only MCP server allowing local coding assistants to query whitelisted memories while blocking family records.
+- [Two-Second Clipboard Handoff](https://github.com/muyanaicode/WeSlack/blob/main/crates/weslack-core/src/handoff.rs): Native clipboard handoff module staging suggested human replies and POSIX file paths without injecting into WeChat memory.
+- [Rust PBT & 500-Seed DST Suite](https://github.com/muyanaicode/WeSlack/blob/main/crates/weslack-core/tests/pbt_and_dst.rs): Executable Rust property-based tests, delta-debugging shrinker proofs, and 500-seed deterministic simulation verification.
+- [Golden Evals Dataset](https://github.com/muyanaicode/WeSlack/blob/main/evals/golden_cases.json): Thirty-six offline golden evaluation cases grading IPI neutralization, filehelper routing, memory isolation, and approval summaries.
+
+## Core Capabilities
+- Read-only local ingestion for explicitly whitelisted WeChat work chats covering text, nested forwarded threads, offline voice transcription, local Apple Vision image text recognition, and workspace attachment staging.
+- Four-scope long-term memory isolation (FamilyPrivate, PersonalOneToOne, ChannelOrGroup, WorkspaceShared) preventing family and 1-on-1 private notes from leaking into external group prompts or cloud exports.
+- Local-first reasoning via installed local CLI agents, Apple Silicon local offline weights, or user-supplied API keys with local PII redaction and transparent destination disclosure.
+- Two-second clipboard handoff (suggested reply plus POSIX file reference) back to WeChat with zero process memory injection and zero simulated keyboard/mouse automation.
+
+## Plans
+- Community 开源自托管版 (¥0 永久免费): 适合开发者、效率极客与本地优先个人用户. 本地自托管核心能力完整不阉割; 支持免密钥直连本机已装智能体、离线本地模型或自备主流国产模型账号.
+- Cloud Pro 个人托管版 (¥49 每月): 适合外贸业务员、独立猎头、MCN 媒介与一人公司主理人. 年付折合 ¥39 / 月，开通即享 14 天托管体验额度; 含每月 3,000 次群聊话题折叠与 50,000 条跨群历史记忆托管容量.
+- Cloud Team 团队协同版 (¥129 每席每月): 适合 3–50 人外贸销售组、精品猎头团队与咨询项目组. 3 席起订，年付折合 ¥99 / 席 / 月; 团队共享双倍算力配额池与商机进展共享看板.
+- Enterprise 私有网关与定制 (按需定制 专属方案): 适合中大型出海企业、律所财税咨询机构与高敏合规组织. 支持年度采购合同、增值税专用发票与专属 SLA; 独享企业专属隔离推理网关与自定义业务系统连接器.
+
+## Optional
+- [Design System Tokens & Spec](https://github.com/muyanaicode/WeSlack/blob/main/design/DESIGN.md): Design language specification and semantic token rules shared across the Tauri desktop workbench and static landing site.
+- [GitHub Issues & Waitlist](https://github.com/muyanaicode/WeSlack/issues): Public issue tracker for bug reports, feature requests, and Cloud Managed beta waitlist onboarding.
+- [License Terms](https://github.com/muyanaicode/WeSlack/blob/main/LICENSE): Open-source licensing terms governing redistribution and local deployment of the WeSlack repository.

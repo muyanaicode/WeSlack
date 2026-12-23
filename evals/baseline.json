@@ -1,0 +1,10 @@
+{
+  "schema": "weslack-evals-baseline/v1",
+  "expected_case_count": 36,
+  "min_accuracy": 0.95,
+  "min_schema_first_pass_rate": 1.0,
+  "max_hallucination_rate": 0.0,
+  "max_security_redline_failures": 0,
+  "max_p95_latency_ms": 50.0,
+  "max_avg_token_cost_usd": 0.002
+}

@@ -1,3 +1,28 @@
+# WeSlack GEO v2 Robots Policy — explicit real-time AI search allowlist
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-SearchBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+Disallow: /api/
+
+User-agent: CCBot
+Disallow: /
+
 User-agent: *
 Allow: /
+Disallow: /api/
+
 Sitemap: https://weslack.paibaowork.com/sitemap.xml

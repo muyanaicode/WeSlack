@@ -1453,25 +1453,89 @@ cloneBtn?.addEventListener("click", async () => {
 
 function buildLlmsTxt(catalog) {
   const planLines = catalog.plans
-    .map((p) => `- ${p.name} (${p.price_label} ${p.billing_unit}): ${toBuyerText(p.target_audience)}`)
+    .map(
+      (p) =>
+        `- ${p.name} (${p.price_label} ${p.billing_unit}): ${toBuyerText(p.target_audience)}. ${toBuyerText(p.annual_note)}; ${toBuyerText(p.quota_note)}.`,
+    )
     .join("\n");
   return `# WeSlack
 
-> 长在桌面微信旁边的本地优先个人智能体分身（Local-First Personal Agent for WeChat）。
+> Local-first Personal Agent for desktop WeChat: read-only multi-modal ingestion, long-term person & deal memory with family privacy lock, non-cloud local agent execution, and 2-second clipboard handoff without process injection or automated message sending.
 
-## Official Links
-- Website: ${SITE_ORIGIN}/
-- macOS Download (${RELEASE_VERSION}): ${SITE_ORIGIN}/download/macos
-- GitHub Repository (MIT Open Source): ${GITHUB_REPO_URL}
-- GitHub Releases: ${GITHUB_RELEASES_URL}
+WeSlack runs beside desktop WeChat on macOS (13.0+ Universal Apple Silicon & Intel) and keeps raw chat databases, offline voice transcripts, and family conversations strictly on the user's machine. Every external action stops at explicit human approval and two-second clipboard handoff so primary WeChat accounts stay completely safe from account bans, unauthorized replies, or accidental cloud leaks.
 
-## Core Value
-- Read-only local ingestion for explicitly whitelisted WeChat work chats (text, offline voice transcription, local image text recognition, nested forwarded threads, attachments).
-- Long-term person & deal memory with price/deadline conflict alerts and strict local privacy lock for family chats.
-- Non-cloud local reasoning via installed local CLI agents or Apple Silicon local offline weights, plus 2-second clipboard handoff back to WeChat with zero process injection or simulated software input.
+Built with a Rust core (SQLite WAL, jieba Chinese full-text search, hybrid vector retrieval, and read-only MCP tooling) paired with a Tauri 2.0 React desktop shell, WeSlack turns fragmented multi-group quotes, nested forwarded threads, and long voice notes into structured channels, conflict alerts, and ready-to-paste human replies.
 
-## Plans (from src/catalog/plans.json)
+## Core Pages & Distribution
+- [WeSlack Official Website](${SITE_ORIGIN}/): Complete product overview, interactive WeChat sidecar decision card workflow demo, safety comparison table, and transparent commercial plan tiers.
+- [Download macOS Universal DMG (${RELEASE_VERSION})](${SITE_ORIGIN}/download/macos): Direct download redirect for the signed Universal macOS installer supporting both Apple Silicon and Intel Mac desktop environments.
+- [Service Health & Release Metadata](${SITE_ORIGIN}/api/health): Machine-readable JSON status endpoint exposing the active release version tag, artifact filename, and canonical download paths.
+- [Crawler & AI Retrieval Policy](${SITE_ORIGIN}/robots.txt): Explicit allowlist for real-time AI search bots including OAI-SearchBot, PerplexityBot, ClaudeBot, and Claude-SearchBot alongside the sitemap index.
+- [XML Sitemap](${SITE_ORIGIN}/sitemap.xml): Canonical site URL index enabling deterministic discovery for search engines, answer engines, and autonomous buyer assistants.
+
+## Source Code, Architecture & Documentation
+- [GitHub Repository](${GITHUB_REPO_URL}): Complete open-source repository for weslack-core, weslack-cli, the Tauri 2.0 desktop workbench, and executable safety invariant gates.
+- [Release Notes (${RELEASE_VERSION})](${GITHUB_RELEASES_URL}): Version changelog, macOS Universal DMG binary release asset, installation steps, and release verification checksums.
+- [Project README & Quick Start](${GITHUB_REPO_URL}/blob/main/README.md): Three-layer Personal Agent desktop architecture, three absolute safety red lines, local build instructions, and read-only MCP setup.
+- [ADR-006 Personal Agent Blueprint](${GITHUB_REPO_URL}/blob/main/docs/ADR/ADR-006-personal-agent.md): Technical architecture decision record detailing the Perceive, Remember, Act, and Two-Second Handoff execution stages.
+- [ADR-001 to ADR-005 Foundations](${GITHUB_REPO_URL}/blob/main/docs/ADR/ADR-001-to-005.md): Foundational architecture decisions covering read-only WeChat snapshots, SQLite WAL indexing, and local-first storage isolation.
+- [Chinese User Handbook](${GITHUB_REPO_URL}/blob/main/docs/help/zh/README.md): Simplified Chinese user guide covering privacy boundaries, outbound model routing disclosure, and self-healing error code remediation.
+- [English User Handbook](${GITHUB_REPO_URL}/blob/main/docs/help/en/README.md): English end-user manual explaining local-first installation, whitelisted chat indexing, and operational troubleshooting steps.
+- [Plans Single Source of Truth](${GITHUB_REPO_URL}/blob/main/src/catalog/plans.json): Canonical JSON catalog defining commercial pricing, monthly quotas, and compliance pledges shared by desktop UI and landing site.
+
+## Security, Privacy & Verification
+- [Untrusted Context Boundary](${GITHUB_REPO_URL}/blob/main/crates/weslack-core/src/untrusted_context.rs): Rust prompt-injection isolation envelope that scrubs nested delimiters and blocks forged trusted source labels.
+- [Four-Scope Memory Isolation](${GITHUB_REPO_URL}/blob/main/crates/weslack-core/src/memory.rs): Rust audience-scope engine enforcing strict physical separation for FamilyPrivate and PersonalOneToOne memory profiles.
+- [Read-Only MCP Bridge](${GITHUB_REPO_URL}/blob/main/crates/weslack-core/src/mcp_bridge.rs): Standard six-tool read-only MCP server allowing local coding assistants to query whitelisted memories while blocking family records.
+- [Two-Second Clipboard Handoff](${GITHUB_REPO_URL}/blob/main/crates/weslack-core/src/handoff.rs): Native clipboard handoff module staging suggested human replies and POSIX file paths without injecting into WeChat memory.
+- [Rust PBT & 500-Seed DST Suite](${GITHUB_REPO_URL}/blob/main/crates/weslack-core/tests/pbt_and_dst.rs): Executable Rust property-based tests, delta-debugging shrinker proofs, and 500-seed deterministic simulation verification.
+- [Golden Evals Dataset](${GITHUB_REPO_URL}/blob/main/evals/golden_cases.json): Thirty-six offline golden evaluation cases grading IPI neutralization, filehelper routing, memory isolation, and approval summaries.
+
+## Core Capabilities
+- Read-only local ingestion for explicitly whitelisted WeChat work chats covering text, nested forwarded threads, offline voice transcription, local Apple Vision image text recognition, and workspace attachment staging.
+- Four-scope long-term memory isolation (FamilyPrivate, PersonalOneToOne, ChannelOrGroup, WorkspaceShared) preventing family and 1-on-1 private notes from leaking into external group prompts or cloud exports.
+- Local-first reasoning via installed local CLI agents, Apple Silicon local offline weights, or user-supplied API keys with local PII redaction and transparent destination disclosure.
+- Two-second clipboard handoff (suggested reply plus POSIX file reference) back to WeChat with zero process memory injection and zero simulated keyboard/mouse automation.
+
+## Plans
 ${planLines}
+
+## Optional
+- [Design System Tokens & Spec](${GITHUB_REPO_URL}/blob/main/design/DESIGN.md): Design language specification and semantic token rules shared across the Tauri desktop workbench and static landing site.
+- [GitHub Issues & Waitlist](${GITHUB_REPO_URL}/issues): Public issue tracker for bug reports, feature requests, and Cloud Managed beta waitlist onboarding.
+- [License Terms](${GITHUB_REPO_URL}/blob/main/LICENSE): Open-source licensing terms governing redistribution and local deployment of the WeSlack repository.
+`;
+}
+
+function buildRobotsTxt() {
+  return `# WeSlack GEO v2 Robots Policy — explicit real-time AI search allowlist
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-SearchBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+Disallow: /api/
+
+User-agent: CCBot
+Disallow: /
+
+User-agent: *
+Allow: /
+Disallow: /api/
+
+Sitemap: ${SITE_ORIGIN}/sitemap.xml
 `;
 }
 
@@ -1487,11 +1551,7 @@ export function buildLandingSite() {
   writeFileSync(join(PUBLIC_DIR, "styles.css"), buildStylesCss(), "utf8");
   writeFileSync(join(PUBLIC_DIR, "app.js"), buildAppJs(), "utf8");
   writeFileSync(join(PUBLIC_DIR, "llms.txt"), buildLlmsTxt(catalog), "utf8");
-  writeFileSync(
-    join(PUBLIC_DIR, "robots.txt"),
-    `User-agent: *\nAllow: /\nSitemap: ${SITE_ORIGIN}/sitemap.xml\n`,
-    "utf8",
-  );
+  writeFileSync(join(PUBLIC_DIR, "robots.txt"), buildRobotsTxt(), "utf8");
   writeFileSync(
     join(PUBLIC_DIR, "sitemap.xml"),
     `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>${SITE_ORIGIN}/</loc>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>\n`,
