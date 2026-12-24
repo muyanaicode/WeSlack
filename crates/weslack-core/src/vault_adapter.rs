@@ -9,6 +9,24 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const VAULT_STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type VaultStatusKey = (PathBuf, Option<PathBuf>);
+
+fn vault_status_cache() -> &'static Mutex<HashMap<VaultStatusKey, (Instant, VaultStatusReport)>> {
+    static CACHE: OnceLock<Mutex<HashMap<VaultStatusKey, (Instant, VaultStatusReport)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_vault_status_cache() {
+    if let Ok(mut guard) = vault_status_cache().lock() {
+        guard.clear();
+    }
+}
 
 pub fn default_wechat_vault_bin() -> PathBuf {
     if let Ok(custom) = std::env::var("WESLACK_VAULT_BIN") {
@@ -115,8 +133,27 @@ impl WechatVaultAdapter {
         Ok(stdout)
     }
 
-    /// 只读探测本机 wechat-local-vault 解密库就绪状态（脱敏返回，不暴露个人目录明文或 wxid）。
+    /// 只读探测本机 wechat-local-vault 解密库就绪状态（脱敏返回，不暴露个人目录明文或 wxid，30s TTL 缓存）。
     pub fn status(&self) -> VaultStatusReport {
+        let key = (self.cli_path.clone(), self.windows_snapshot_dir.clone());
+        if let Ok(guard) = vault_status_cache().lock() {
+            if let Some((ts, cached)) = guard.get(&key) {
+                if ts.elapsed() < VAULT_STATUS_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        let report = self.status_uncached();
+        if let Ok(mut guard) = vault_status_cache().lock() {
+            if guard.len() > 16 {
+                guard.clear();
+            }
+            guard.insert(key, (Instant::now(), report.clone()));
+        }
+        report
+    }
+
+    fn status_uncached(&self) -> VaultStatusReport {
         if !self.is_installed() {
             return VaultStatusReport {
                 cli_installed: false,
@@ -207,7 +244,9 @@ impl WechatVaultAdapter {
                 "Windows 离线快照模式不支持触发本机增量解密刷新".to_string(),
             ));
         }
-        self.run_vault(&["decrypt", "--mode", "incremental"], true)
+        let out = self.run_vault(&["decrypt", "--mode", "incremental"], true);
+        invalidate_vault_status_cache();
+        out
     }
 
     /// 后台常驻静默增量刷新（附加 `--no-manifest` 防止产生海量清单小文件；若旧版脚本不支持则自动回退）。

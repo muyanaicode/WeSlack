@@ -7,6 +7,22 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const SKILLS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn skills_cache() -> &'static Mutex<Option<(String, Instant, Vec<AgentSkillSummary>)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, Instant, Vec<AgentSkillSummary>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_skills_cache() {
+    if let Ok(mut guard) = skills_cache().lock() {
+        *guard = None;
+    }
+}
 
 fn skill_search_roots() -> Vec<PathBuf> {
     if let Ok(raw) = std::env::var("WESLACK_SKILLS_DIRS") {
@@ -127,8 +143,24 @@ fn classify_skill_category(name: &str, desc: &str) -> String {
     "通用技能".to_string()
 }
 
-/// 只读发现本机已安装的技能摘要（按名称去重，上限 60 条）。
+/// 只读发现本机已安装的技能摘要（按名称去重，上限 60 条，60s TTL 缓存）。
 pub fn discover_local_skills() -> Vec<AgentSkillSummary> {
+    let env_key = std::env::var("WESLACK_SKILLS_DIRS").unwrap_or_default();
+    if let Ok(guard) = skills_cache().lock() {
+        if let Some((cached_key, ts, cached)) = guard.as_ref() {
+            if cached_key == &env_key && ts.elapsed() < SKILLS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let out = discover_local_skills_uncached();
+    if let Ok(mut guard) = skills_cache().lock() {
+        *guard = Some((env_key, Instant::now(), out.clone()));
+    }
+    out
+}
+
+fn discover_local_skills_uncached() -> Vec<AgentSkillSummary> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
 

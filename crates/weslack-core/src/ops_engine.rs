@@ -1128,72 +1128,60 @@ pub fn compute_unified_counters(
         } else {
             " AND circle != 'family_inner'"
         };
-        let open_base = "status IN ('pending', 'notified', 'snoozed')";
-        c.proactive_actionable = count_query_i64(
-            conn,
-            &format!("SELECT COUNT(*) FROM proactive_items WHERE {}{}", open_base, fam_filter),
-            &[],
+        let sql = format!(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN priority = 'p0_urgent' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN circle = 'family_inner' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN dedup_key LIKE 'company-run:%' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN dedup_key LIKE 'cloud-approval:%' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN dedup_key LIKE 'decision-ledger:%' THEN 1 ELSE 0 END), 0)
+             FROM proactive_items
+             WHERE status IN ('pending', 'notified', 'snoozed'){}",
+            fam_filter
         );
-        c.proactive_p0 = count_query_i64(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM proactive_items WHERE {} AND priority = 'p0_urgent'{}",
-                open_base, fam_filter
-            ),
-            &[],
-        );
-        if include_family_local {
-            c.proactive_family_local = count_query_i64(
-                conn,
-                &format!(
-                    "SELECT COUNT(*) FROM proactive_items WHERE {} AND circle = 'family_inner'",
-                    open_base
-                ),
-                &[],
-            );
+        if let Ok((actionable, p0, fam, company, cloud, ledger)) = conn.query_row(&sql, [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as usize,
+                r.get::<_, i64>(1)?.max(0) as usize,
+                r.get::<_, i64>(2)?.max(0) as usize,
+                r.get::<_, i64>(3)?.max(0) as usize,
+                r.get::<_, i64>(4)?.max(0) as usize,
+                r.get::<_, i64>(5)?.max(0) as usize,
+            ))
+        }) {
+            c.proactive_actionable = actionable;
+            c.proactive_p0 = p0;
+            if include_family_local {
+                c.proactive_family_local = fam;
+            }
+            c.proactive_company = company;
+            c.proactive_cloud = cloud;
+            c.proactive_ledger = ledger;
         }
-        c.proactive_company = count_query_i64(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM proactive_items WHERE {} AND dedup_key LIKE 'company-run:%'{}",
-                open_base, fam_filter
-            ),
-            &[],
-        );
-        c.proactive_cloud = count_query_i64(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM proactive_items WHERE {} AND dedup_key LIKE 'cloud-approval:%'{}",
-                open_base, fam_filter
-            ),
-            &[],
-        );
-        c.proactive_ledger = count_query_i64(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM proactive_items WHERE {} AND dedup_key LIKE 'decision-ledger:%'{}",
-                open_base, fam_filter
-            ),
-            &[],
-        );
     }
 
     if table_exists(conn, "agent_tasks") {
-        c.tasks_proposed = count_query_i64(
-            conn,
-            "SELECT COUNT(*) FROM agent_tasks WHERE status = 'proposed'",
-            &[],
-        );
-        c.tasks_running = count_query_i64(
-            conn,
-            "SELECT COUNT(*) FROM agent_tasks WHERE status = 'running'",
-            &[],
-        );
-        c.tasks_needs_confirmation = count_query_i64(
-            conn,
-            "SELECT COUNT(*) FROM agent_tasks WHERE status = 'needs_confirmation'",
-            &[],
-        );
+        if let Ok((proposed, running, needs_conf)) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN status = 'proposed' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'needs_confirmation' THEN 1 ELSE 0 END), 0)
+             FROM agent_tasks
+             WHERE status IN ('proposed', 'running', 'needs_confirmation')",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as usize,
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                    r.get::<_, i64>(2)?.max(0) as usize,
+                ))
+            },
+        ) {
+            c.tasks_proposed = proposed;
+            c.tasks_running = running;
+            c.tasks_needs_confirmation = needs_conf;
+        }
     }
 
     if table_exists(conn, "sessions") {
@@ -1210,51 +1198,45 @@ pub fn compute_unified_counters(
         if table_exists(conn, "messages") {
             let owners = load_owner_identities_from_conn(conn);
             let circle_filter = if !include_family_local && has_circle_col {
-                " AND circle != 'family_inner'"
+                " AND s.circle != 'family_inner'"
             } else {
                 ""
             };
             let paused_filter = if has_paused_col {
-                " AND (agent_paused_until IS NULL OR agent_paused_until <= ?1)"
+                " AND (s.agent_paused_until IS NULL OR s.agent_paused_until <= ?1)"
             } else {
                 ""
             };
             let sql = format!(
-                "SELECT session_id FROM sessions WHERE whitelisted = 1 AND blacklisted = 0{}{}",
+                "SELECT m.sender_id, m.sender_name
+                 FROM sessions s
+                 INNER JOIN messages m ON m.rowid = (
+                     SELECT m2.rowid FROM messages m2
+                     WHERE m2.session_id = s.session_id
+                     ORDER BY m2.timestamp DESC, m2.message_id DESC
+                     LIMIT 1
+                 )
+                 WHERE s.whitelisted = 1 AND s.blacklisted = 0{}{}",
                 circle_filter, paused_filter
             );
-            let mut session_ids = Vec::new();
-            if let Ok(mut stmt) = conn.prepare(&sql) {
-                fn row_string0(r: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
-                    r.get(0)
+            let mut awaiting = 0usize;
+            if let Ok(mut stmt) = conn.prepare_cached(&sql) {
+                fn row_pair(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {
+                    Ok((r.get(0)?, r.get(1)?))
                 }
                 let iter_res = if has_paused_col {
-                    stmt.query_map(params![now_ts], row_string0)
+                    stmt.query_map(params![now_ts], row_pair)
                 } else {
-                    stmt.query_map([], row_string0)
+                    stmt.query_map([], row_pair)
                 };
                 if let Ok(rows) = iter_res {
-                    for sid in rows.flatten() {
-                        session_ids.push(sid);
-                    }
-                }
-            }
-            let mut awaiting = 0usize;
-            for sid in session_ids {
-                if let Ok(Some((sender_id, sender_name))) = conn
-                    .query_row(
-                        "SELECT sender_id, sender_name FROM messages
-                         WHERE session_id = ?1
-                         ORDER BY timestamp DESC, message_id DESC LIMIT 1",
-                        params![sid],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                    )
-                    .optional()
-                {
-                    let sid_l = sender_id.trim().to_ascii_lowercase();
-                    let sname_l = sender_name.trim().to_ascii_lowercase();
-                    if !owners.contains(&sid_l) && !owners.contains(&sname_l) {
-                        awaiting += 1;
+                    for pair in rows.flatten() {
+                        let (sender_id, sender_name) = pair;
+                        let sid_l = sender_id.trim().to_ascii_lowercase();
+                        let sname_l = sender_name.trim().to_ascii_lowercase();
+                        if !owners.contains(&sid_l) && !owners.contains(&sname_l) {
+                            awaiting += 1;
+                        }
                     }
                 }
             }

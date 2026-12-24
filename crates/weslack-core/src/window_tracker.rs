@@ -1,5 +1,21 @@
 use crate::models::{Rect, SidecarSnapPlan};
+use std::collections::HashMap;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const SNAP_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn snap_cache() -> &'static Mutex<HashMap<i32, (Instant, SidecarSnapPlan)>> {
+    static CACHE: OnceLock<Mutex<HashMap<i32, (Instant, SidecarSnapPlan)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_snap_cache() {
+    if let Ok(mut guard) = snap_cache().lock() {
+        guard.clear();
+    }
+}
 
 /// 根据目标微信窗口坐标与当前屏幕工作区边界计算右侧吸附（空间不足自动切左侧贴靠）几何方案。
 pub fn compute_sidecar_snap(
@@ -98,8 +114,26 @@ pub fn compute_sidecar_snap(
     }
 }
 
-/// 跨平台只读探测桌面微信窗口几何状态（零进程注入、零内存读取）。
+/// 跨平台只读探测桌面微信窗口几何状态（零进程注入、零内存读取，30s 短 TTL 缓存避免阻塞首屏）。
 pub fn probe_desktop_wechat_snap(desired_width: i32) -> SidecarSnapPlan {
+    if let Ok(guard) = snap_cache().lock() {
+        if let Some((ts, cached)) = guard.get(&desired_width) {
+            if ts.elapsed() < SNAP_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let plan = probe_desktop_wechat_snap_uncached(desired_width);
+    if let Ok(mut guard) = snap_cache().lock() {
+        if guard.len() > 16 {
+            guard.clear();
+        }
+        guard.insert(desired_width, (Instant::now(), plan.clone()));
+    }
+    plan
+}
+
+fn probe_desktop_wechat_snap_uncached(desired_width: i32) -> SidecarSnapPlan {
     let default_screen = Rect {
         x: 0,
         y: 25,

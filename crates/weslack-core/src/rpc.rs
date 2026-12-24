@@ -59,14 +59,15 @@ pub fn dispatch_rpc(db_path: &Path, method: &str, params: &Value) -> Value {
 fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
     // 进程重启后 ACP 子进程不复存在：先把上次遗留的执行态收敛掉。
     crate::agent_acp::recover_once(db_path);
-    let mut store = HybridStore::open(db_path)?;
+    let mut store = HybridStore::open_pooled(db_path)?;
 
     match method {
         "bootstrap" => {
-            let sessions = store.list_sessions()?;
+            let mut sessions = store.list_sessions()?;
             let auto_seed = params.get("auto_seed").and_then(|v| v.as_bool()).unwrap_or(true);
             if sessions.is_empty() && auto_seed {
                 seed_demo_workspace(&mut store)?;
+                sessions = store.list_sessions()?;
             }
             let now_ts_boot = chrono::Utc::now().timestamp();
             let _ = crate::personal_brain::maybe_run_auto_hygiene(&mut store, now_ts_boot);
@@ -79,7 +80,6 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .list_agent_turns(&chief_chat_id, 60)
                 .unwrap_or_default();
             let owner_voice_profile = crate::personal_brain::learn_owner_voice_profile(&store);
-            let sessions = store.list_sessions()?;
             let settings = store.load_settings()?;
             let active_sid = params
                 .get("session_id")
@@ -143,12 +143,11 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 None => Vec::new(),
             };
             let last_channel_op = store.latest_channel_bind_op().ok().flatten();
-            let memory_profiles: Vec<Value> = store
+            let memory_profiles_raw = store
                 .list_memory_profiles(None, "", true, 80)
-                .unwrap_or_default()
-                .iter()
-                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
-                .collect();
+                .unwrap_or_default();
+            let memory_profiles: Vec<Value> =
+                crate::memory::enrich_memory_profiles_batch(&store, &memory_profiles_raw);
             let agent_skills = crate::skills_registry::discover_local_skills();
             let provider_presets = list_provider_presets();
             let agent_persona = store.load_agent_persona().unwrap_or_default();
@@ -600,6 +599,9 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             )
             .map_err(|e| WeSlackError::InvalidInput(format!("设置字段格式错误: {}", e)))?;
             store.save_settings(&next)?;
+            crate::vault_adapter::invalidate_vault_status_cache();
+            crate::local_runtime::invalidate_local_runtime_cache();
+            crate::personal_brain::invalidate_owner_voice_cache();
             Ok(json!({ "settings": store.load_settings()? }))
         }
         "rebuild_vectors" => {
@@ -899,6 +901,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 settings.llm_api_key_env = updated.providers.byok.api_key_env.clone();
             }
             let _ = store.save_settings(&settings);
+            crate::local_runtime::invalidate_local_runtime_cache();
+            crate::vault_adapter::invalidate_vault_status_cache();
             let pub_view = to_public_settings(&updated);
             let _ = crate::ops_engine::append_audit_event(
                 store.raw_conn(),
@@ -1355,7 +1359,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .unwrap_or_else(|| chrono::Utc::now().timestamp());
             drop(store);
             let report = run_daemon_tick(db_path, now_ts, refresh_sources, send_os_notification)?;
-            let refreshed_store = HybridStore::open(db_path)?;
+            let refreshed_store = HybridStore::open_pooled(db_path)?;
             Ok(json!({
                 "report": report,
                 "items": refreshed_store.list_proactive_items(None, false, 60)?,
@@ -2033,21 +2037,17 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
-            let memories: Vec<Value> = store
-                .list_memory_profiles(kind, query, include_family, limit)?
-                .iter()
-                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
-                .collect();
+            let memories_raw = store.list_memory_profiles(kind, query, include_family, limit)?;
+            let memories: Vec<Value> =
+                crate::memory::enrich_memory_profiles_batch(&store, &memories_raw);
             Ok(json!({ "memories": memories }))
         }
         "synthesize_memories" => {
             let now_ts = chrono::Utc::now().timestamp();
             let written = crate::memory::synthesize_memories(&store, now_ts)?;
-            let memories: Vec<Value> = store
-                .list_memory_profiles(None, "", true, 80)?
-                .iter()
-                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
-                .collect();
+            let memories_raw = store.list_memory_profiles(None, "", true, 80)?;
+            let memories: Vec<Value> =
+                crate::memory::enrich_memory_profiles_batch(&store, &memories_raw);
             Ok(json!({
                 "synthesized": written,
                 "memories": memories
@@ -2152,11 +2152,9 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 updated_ts: now_ts,
             };
             let saved = store.upsert_memory_profile(&profile, false)?;
-            let memories: Vec<Value> = store
-                .list_memory_profiles(None, "", true, 80)?
-                .iter()
-                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
-                .collect();
+            let memories_raw = store.list_memory_profiles(None, "", true, 80)?;
+            let memories: Vec<Value> =
+                crate::memory::enrich_memory_profiles_batch(&store, &memories_raw);
             Ok(json!({
                 "memory": crate::memory::enrich_memory_profile_json(&store, &saved),
                 "memories": memories
@@ -2165,11 +2163,9 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
         "delete_memory" => {
             let memory_id = req_str(params, "memory_id")?;
             let deleted = store.delete_memory_profile(&memory_id)?;
-            let memories: Vec<Value> = store
-                .list_memory_profiles(None, "", true, 80)?
-                .iter()
-                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
-                .collect();
+            let memories_raw = store.list_memory_profiles(None, "", true, 80)?;
+            let memories: Vec<Value> =
+                crate::memory::enrich_memory_profiles_batch(&store, &memories_raw);
             Ok(json!({
                 "deleted": deleted,
                 "memories": memories
@@ -2182,11 +2178,9 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .ok_or_else(|| WeSlackError::InvalidInput("缺少深析台账 id".to_string()))?;
             let now_ts = chrono::Utc::now().timestamp();
             let memory = crate::memory::promote_analysis_entry_to_memory(&store, id, now_ts)?;
-            let memories: Vec<Value> = store
-                .list_memory_profiles(None, "", true, 80)?
-                .iter()
-                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
-                .collect();
+            let memories_raw = store.list_memory_profiles(None, "", true, 80)?;
+            let memories: Vec<Value> =
+                crate::memory::enrich_memory_profiles_batch(&store, &memories_raw);
             Ok(json!({
                 "memory": crate::memory::enrich_memory_profile_json(&store, &memory),
                 "memories": memories
@@ -2249,6 +2243,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             )
             .map_err(|e| WeSlackError::InvalidInput(format!("分身人设格式无效: {}", e)))?;
             let saved = store.save_agent_persona(&incoming)?;
+            crate::personal_brain::invalidate_owner_voice_cache();
             Ok(json!({ "persona": saved }))
         }
         "generate_personal_brief" => {
@@ -2395,11 +2390,9 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             for m in &moments {
                 store.upsert_contact_moment(m)?;
             }
-            let memories: Vec<Value> = store
-                .list_memory_profiles(None, "", true, 80)?
-                .iter()
-                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
-                .collect();
+            let memories_raw = store.list_memory_profiles(None, "", true, 80)?;
+            let memories: Vec<Value> =
+                crate::memory::enrich_memory_profiles_batch(&store, &memories_raw);
             Ok(json!({
                 "synced": moments.len(),
                 "moments": moments,
@@ -2454,11 +2447,10 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
         "sanitize_personal_agent" => {
             let now_ts = chrono::Utc::now().timestamp();
             let report = crate::personal_brain::sanitize_personal_agent_database(&mut store, now_ts)?;
-            let memories: Vec<Value> = store
-                .list_memory_profiles(None, "", true, 80)?
-                .iter()
-                .map(|m| crate::memory::enrich_memory_profile_json(&store, m))
-                .collect();
+            crate::personal_brain::invalidate_owner_voice_cache();
+            let memories_raw = store.list_memory_profiles(None, "", true, 80)?;
+            let memories: Vec<Value> =
+                crate::memory::enrich_memory_profiles_batch(&store, &memories_raw);
             Ok(json!({
                 "report": report,
                 "sessions": store.list_sessions()?,

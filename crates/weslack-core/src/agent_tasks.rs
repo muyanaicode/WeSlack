@@ -11,7 +11,50 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const EXECUTORS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn executors_cache(
+) -> &'static Mutex<Option<(String, Instant, Vec<(String, String, bool)>)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, Instant, Vec<(String, String, bool)>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_in_path(bin: &str, path_env: &str) -> bool {
+    if bin.contains('/') || bin.contains('\\') {
+        return is_executable_file(Path::new(bin));
+    }
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if is_executable_file(&dir.join(bin)) {
+            return true;
+        }
+    }
+    false
+}
 
 const SCAN_LIMIT: usize = 2000;
 const MAX_NEW_TASKS_PER_TICK: usize = 20;
@@ -89,23 +132,33 @@ fn is_pid_alive(pid: i32) -> bool {
 
 pub fn agent_executors() -> Vec<(String, String, bool)> {
     let path_env = enriched_path_env();
-    EXECUTORS
+    let mut cache_key = path_env.clone();
+    for (id, _, _) in EXECUTORS {
+        cache_key.push('\0');
+        if let Some(ov) = override_bin(id) {
+            cache_key.push_str(&ov);
+        }
+    }
+    if let Ok(guard) = executors_cache().lock() {
+        if let Some((cached_key, ts, cached)) = guard.as_ref() {
+            if cached_key == &cache_key && ts.elapsed() < EXECUTORS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let out: Vec<(String, String, bool)> = EXECUTORS
         .iter()
         .map(|(id, label, bin)| {
             let available = override_bin(id)
-                .map(|custom| std::path::Path::new(&custom).is_file())
-                .unwrap_or_else(|| {
-                    Command::new("bash")
-                        .arg("-lc")
-                        .arg(format!("command -v {} >/dev/null 2>&1", bin))
-                        .env("PATH", &path_env)
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false)
-                });
+                .map(|custom| Path::new(&custom).is_file())
+                .unwrap_or_else(|| find_in_path(bin, &path_env));
             ((*id).to_string(), (*label).to_string(), available)
         })
-        .collect()
+        .collect();
+    if let Ok(mut guard) = executors_cache().lock() {
+        *guard = Some((cache_key, Instant::now(), out.clone()));
+    }
+    out
 }
 
 /// 允许把执行器装在非标准路径（或为验收注入替身），例如 `WESLACK_AGENT_CLAUDE_BIN`。

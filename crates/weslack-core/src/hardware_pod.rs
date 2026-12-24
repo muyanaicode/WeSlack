@@ -14,11 +14,28 @@ use crate::wechat_ocr::run_offline_image_ocr;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const POD_STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type PodStatusKey = (PathBuf, String);
+
+fn pod_status_cache() -> &'static Mutex<HashMap<PodStatusKey, (Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PodStatusKey, (Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_hardware_pod_cache(db_path: &Path) {
+    if let Ok(mut guard) = pod_status_cache().lock() {
+        guard.retain(|(p, _), _| p != db_path);
+    }
+}
 
 pub const POD_PROTOCOL_VERSION: &str = "weslack-hid/v1";
 pub const MAX_POD_SENDS_PER_HOUR: usize = 25;
@@ -479,8 +496,28 @@ fn build_humanized_hid_plan(reply_chars: usize, seed: u64) -> (u64, Vec<Humanize
     (reading_delay_ms, steps)
 }
 
-/// 查询当前软硬一体外设与演练沙盒状态。
+/// 查询当前软硬一体外设与演练沙盒状态（30s TTL 缓存，演练/下发时失效）。
 pub fn hardware_pod_status(db_path: &Path) -> Value {
+    let mock_env = std::env::var("WESLACK_POD_SERIAL_MOCK").unwrap_or_default();
+    let key = (db_path.to_path_buf(), mock_env);
+    if let Ok(guard) = pod_status_cache().lock() {
+        if let Some((ts, cached)) = guard.get(&key) {
+            if ts.elapsed() < POD_STATUS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let val = hardware_pod_status_uncached(db_path);
+    if let Ok(mut guard) = pod_status_cache().lock() {
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(key, (Instant::now(), val.clone()));
+    }
+    val
+}
+
+fn hardware_pod_status_uncached(db_path: &Path) -> Value {
     let ports = discover_usb_pod_ports();
     let now = now_secs();
     let receipts = read_recent_receipts(db_path);
@@ -617,5 +654,6 @@ pub fn rehearse_or_dispatch_pod(
         created_at: now,
     };
     append_receipt(db_path, &receipt)?;
+    invalidate_hardware_pod_cache(db_path);
     Ok(receipt)
 }

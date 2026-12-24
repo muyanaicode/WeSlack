@@ -1148,6 +1148,63 @@ pub fn enrich_memory_profile_json(store: &HybridStore, prof: &MemoryProfile) -> 
     val
 }
 
+/// 批量将长期记忆档案序列化为前端 JSON，用单次批量查询拉取非家人朋友圈动态，彻底消除 N+1。
+pub fn enrich_memory_profiles_batch(store: &HybridStore, profiles: &[MemoryProfile]) -> Vec<Value> {
+    if profiles.is_empty() {
+        return Vec::new();
+    }
+    let mut contact_ids: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for prof in profiles {
+        if prof.circle == CircleTier::FamilyInner || prof.kind != MemoryEntityKind::Person {
+            continue;
+        }
+        for sid in &prof.linked_session_ids {
+            let trimmed = sid.trim();
+            if !trimmed.is_empty() && seen_ids.insert(trimmed.to_string()) {
+                contact_ids.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let moments_by_contact = store
+        .list_contact_moments_for_contacts(&contact_ids, 3)
+        .unwrap_or_default();
+
+    profiles
+        .iter()
+        .map(|prof| {
+            let mut val = serde_json::to_value(prof).unwrap_or_else(|_| json!({}));
+            let conflicts = detect_fact_conflicts(&prof.key_facts);
+            let mut moments = Vec::new();
+            if prof.circle != CircleTier::FamilyInner && prof.kind == MemoryEntityKind::Person {
+                for sid in &prof.linked_session_ids {
+                    if let Some(items) = moments_by_contact.get(sid) {
+                        for item in items {
+                            if item.circle == CircleTier::FamilyInner {
+                                continue;
+                            }
+                            let line = if item.time_str.is_empty() {
+                                truncate_chars(&item.content, 80)
+                            } else {
+                                format!("[{}] {}", item.time_str, truncate_chars(&item.content, 72))
+                            };
+                            if !moments.iter().any(|x| x == &line) && moments.len() < 4 {
+                                moments.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("conflict_alerts".to_string(), json!(conflicts));
+                obj.insert("recent_moments".to_string(), json!(moments));
+            }
+            val
+        })
+        .collect()
+}
+
 /// 一键生成「今日分身晨晚报」（外发 markdown_digest 强制过滤全部 FamilyInner 条目，并做本地脱敏）。
 pub fn generate_personal_brief(store: &HybridStore) -> Result<PersonalBriefReport> {
     let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();

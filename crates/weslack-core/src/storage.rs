@@ -17,9 +17,122 @@ use jieba_rs::Jieba;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const SCHEMA_INIT_REV: &str = "2026-12-24-perf100x-v1";
+const MAX_IDLE_CONNS_PER_DB: usize = 8;
+const MAX_VECTOR_CACHE_ENTRIES: usize = 2;
+const DOMINANT_SENDER_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DbFileKey {
+    canonical_path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+fn db_file_key(path: &Path) -> Option<DbFileKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, meta.len());
+    Some(DbFileKey {
+        canonical_path,
+        dev,
+        ino,
+    })
+}
+
+fn initialized_dbs() -> &'static Mutex<HashSet<DbFileKey>> {
+    static CACHE: OnceLock<Mutex<HashSet<DbFileKey>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn store_pool() -> &'static Mutex<HashMap<DbFileKey, Vec<HybridStore>>> {
+    static POOL: OnceLock<Mutex<HashMap<DbFileKey, Vec<HybridStore>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VectorCacheKey {
+    file_key: Option<DbFileKey>,
+    dim: usize,
+    msg_count: i64,
+    max_rowid: i64,
+    wl_hash: u64,
+    vector_rev: u64,
+}
+
+struct VectorMatrix {
+    key: VectorCacheKey,
+    dim: usize,
+    rowids: Vec<i64>,
+    /// Row-major contiguous embedding matrix of length `rowids.len() * dim`.
+    data: Vec<f32>,
+    last_used: Instant,
+}
+
+fn vector_matrix_cache() -> &'static Mutex<Vec<VectorMatrix>> {
+    static CACHE: OnceLock<Mutex<Vec<VectorMatrix>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+type DominantSenderKey = (DbFileKey, usize, i64, i64, u64);
+type DominantSenderVal = (Instant, Option<(String, String, usize)>);
+
+fn dominant_sender_cache() -> &'static Mutex<HashMap<DominantSenderKey, DominantSenderVal>> {
+    static CACHE: OnceLock<Mutex<HashMap<DominantSenderKey, DominantSenderVal>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 线程安全有界池化句柄：`Drop` 时校验事务已提交且文件 `(dev, ino)` 未变更后归还连接池。
+pub struct PooledStore {
+    inner: Option<HybridStore>,
+}
+
+impl Deref for PooledStore {
+    type Target = HybridStore;
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref().expect("pooled store active")
+    }
+}
+
+impl DerefMut for PooledStore {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner.as_mut().expect("pooled store active")
+    }
+}
+
+impl Drop for PooledStore {
+    fn drop(&mut self) {
+        let Some(store) = self.inner.take() else {
+            return;
+        };
+        if !store.conn.is_autocommit() {
+            return;
+        }
+        let Some(expected_key) = store.file_key.clone() else {
+            return;
+        };
+        if db_file_key(&store.db_path).as_ref() != Some(&expected_key) {
+            return;
+        }
+        if let Ok(mut pool) = store_pool().lock() {
+            let bucket = pool.entry(expected_key).or_default();
+            if bucket.len() < MAX_IDLE_CONNS_PER_DB {
+                bucket.push(store);
+            }
+        }
+    }
+}
 
 fn global_jieba() -> &'static Jieba {
     static JIEBA: OnceLock<Jieba> = OnceLock::new();
@@ -46,6 +159,11 @@ pub fn segment_for_fts(text: &str) -> String {
 
 /// 端侧确定性语义投影向量（支持断网离线语义召回，同时与外部自定义维度模型共享维度校验门禁）。
 pub fn compute_local_embedding(text: &str, dim: usize) -> Vec<f32> {
+    let segmented = segment_for_fts(text);
+    compute_local_embedding_with_terms(text, &segmented, dim)
+}
+
+fn compute_local_embedding_with_terms(text: &str, segmented_terms: &str, dim: usize) -> Vec<f32> {
     let dim = dim.max(8);
     let mut vec = vec![0.0_f32; dim];
     let lowered = text.to_lowercase();
@@ -71,8 +189,8 @@ pub fn compute_local_embedding(text: &str, dim: usize) -> Vec<f32> {
         }
     }
 
-    // 叠加 jieba 分词与双字特征哈希投影
-    for term in segment_for_fts(&lowered).split_whitespace() {
+    // 叠加 jieba 分词与双字特征哈希投影（复用已完成分词，避免重复切词）
+    for term in segmented_terms.split_whitespace() {
         let mut hasher = Sha256::new();
         hasher.update(term.as_bytes());
         let digest = hasher.finalize();
@@ -85,6 +203,15 @@ pub fn compute_local_embedding(text: &str, dim: usize) -> Vec<f32> {
     vec
 }
 
+#[inline]
+fn parse_json_vec<T: serde::de::DeserializeOwned>(raw: &str) -> Vec<T> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Vec::new();
+    }
+    serde_json::from_str(trimmed).unwrap_or_default()
+}
+
 fn normalize_l2(vec: &mut [f32]) {
     let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
     if norm > 1e-6 {
@@ -94,11 +221,67 @@ fn normalize_l2(vec: &mut [f32]) {
     }
 }
 
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
+fn cosine_similarity_blob(query: &[f32], blob: &[u8]) -> f32 {
+    let dim = query.len();
+    if dim == 0 || blob.len() != dim * 4 {
         return 0.0;
     }
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    let mut sum = 0.0_f32;
+    for (q, chunk) in query.iter().zip(blob.chunks_exact(4)) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        sum += q * v;
+    }
+    sum
+}
+
+#[inline]
+fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
+    if let (Ok(ax), Ok(bx)) = (<&[f32; 64]>::try_from(a), <&[f32; 64]>::try_from(b)) {
+        let mut s0 = 0.0_f32;
+        let mut s1 = 0.0_f32;
+        let mut s2 = 0.0_f32;
+        let mut s3 = 0.0_f32;
+        let mut i = 0;
+        while i < 64 {
+            s0 += ax[i] * bx[i];
+            s1 += ax[i + 1] * bx[i + 1];
+            s2 += ax[i + 2] * bx[i + 2];
+            s3 += ax[i + 3] * bx[i + 3];
+            i += 4;
+        }
+        return (s0 + s1) + (s2 + s3);
+    }
+    let n = a.len().min(b.len());
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut i = 0;
+    while i + 2 <= n {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        i += 2;
+    }
+    if i < n {
+        s0 += a[i] * b[i];
+    }
+    s0 + s1
+}
+
+/// 维持容量不超过 `cap` 的有序 Top-K（同分保留先出现的 rowid，与稳定排序完全等价），零额外堆分配。
+#[inline]
+fn push_top_k(top: &mut Vec<(i64, f32)>, cap: usize, rowid: i64, sim: f32) {
+    if sim <= 0.05 || cap == 0 {
+        return;
+    }
+    if top.len() == cap && sim <= top[cap - 1].1 {
+        return;
+    }
+    let pos = top.partition_point(|item| item.1 >= sim);
+    if pos < cap {
+        if top.len() == cap {
+            top.pop();
+        }
+        top.insert(pos, (rowid, sim));
+    }
 }
 
 fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
@@ -109,42 +292,167 @@ fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
     bytes
 }
 
-fn decode_f32_blob(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect()
-}
-
 pub struct HybridStore {
     conn: Connection,
     db_path: PathBuf,
+    file_key: Option<DbFileKey>,
+}
+
+fn apply_connection_pragmas(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA cache_size = -64000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA wal_autocheckpoint = 1000;",
+    )?;
+    Ok(())
 }
 
 impl HybridStore {
+    /// 从按 `(canonical_path, dev, ino)` 隔离的有界空闲连接池获取可复用 `HybridStore`。
+    pub fn open_pooled(db_path: &Path) -> Result<PooledStore> {
+        if let Some(key) = db_file_key(db_path) {
+            if let Ok(mut pool) = store_pool().lock() {
+                if let Some(bucket) = pool.get_mut(&key) {
+                    if let Some(store) = bucket.pop() {
+                        if db_file_key(&store.db_path).as_ref() == Some(&key)
+                            && store.conn.is_autocommit()
+                        {
+                            return Ok(PooledStore { inner: Some(store) });
+                        }
+                    }
+                }
+            }
+        }
+        let store = Self::open(db_path)?;
+        Ok(PooledStore { inner: Some(store) })
+    }
+
     pub fn open(db_path: &Path) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 ensure_secure_data_dir(parent)?;
             }
         }
+        let pre_key = db_file_key(db_path);
         let conn = Connection::open(db_path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        let store = Self {
+        apply_connection_pragmas(&conn)?;
+
+        let already_initialized = if let Some(ref key) = pre_key {
+            let cached = initialized_dbs()
+                .lock()
+                .map(|set| set.contains(key))
+                .unwrap_or(false);
+            if cached {
+                // 防 inode 复用：O(1) PK 读取核验当前库确已完成本版本 schema 初始化
+                conn.query_row(
+                    "SELECT val FROM engine_meta WHERE key = 'weslack_schema_rev'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .as_deref()
+                    == Some(SCHEMA_INIT_REV)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let mut store = Self {
             conn,
             db_path: db_path.to_path_buf(),
+            file_key: pre_key,
         };
-        store.init_schema()?;
-        #[cfg(unix)]
-        if db_path.exists() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        if !already_initialized {
+            store.init_schema()?;
+            #[cfg(unix)]
+            if db_path.exists() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+            }
+            store.file_key = db_file_key(db_path);
+            if let Some(ref key) = store.file_key {
+                if let Ok(mut set) = initialized_dbs().lock() {
+                    if set.len() > 256 {
+                        set.clear();
+                    }
+                    set.insert(key.clone());
+                }
+            }
         }
         Ok(store)
+    }
+
+    pub(crate) fn cache_fingerprint(&self) -> (Option<PathBuf>, u64, u64, i64, i64, u64) {
+        let (path, dev, ino) = match self.file_key.as_ref() {
+            Some(k) => (Some(k.canonical_path.clone()), k.dev, k.ino),
+            None => (None, 0, 0),
+        };
+        let msg_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(message_count), 0) FROM sessions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let max_rowid: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(rowid), 0) FROM messages", [], |r| r.get(0))
+            .unwrap_or(0);
+        let wl_hash = self.whitelist_hash();
+        (path, dev, ino, msg_count, max_rowid, wl_hash)
+    }
+
+    fn whitelist_hash(&self) -> u64 {
+        let mut xor_acc = 0u64;
+        let mut sum_acc = 0u64;
+        let mut count = 0u64;
+        if let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT session_id FROM sessions WHERE whitelisted = 1 AND blacklisted = 0",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                let s = r.get_ref(0)?.as_str()?;
+                let mut h: u64 = 0xcbf29ce484222325;
+                for b in s.as_bytes() {
+                    h ^= *b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                Ok(h)
+            }) {
+                for h in rows.flatten() {
+                    xor_acc ^= h;
+                    sum_acc = sum_acc.wrapping_add(h.rotate_left(17));
+                    count = count.wrapping_add(1);
+                }
+            }
+        }
+        xor_acc ^ sum_acc.rotate_left(11) ^ count.wrapping_mul(0x9e3779b97f4a7c15)
+    }
+
+    fn vector_rev(&self) -> u64 {
+        self.conn
+            .query_row(
+                "SELECT val FROM engine_meta WHERE key = 'vector_rev'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn bump_vector_rev(&self) {
+        let next = self.vector_rev().saturating_add(1);
+        let _ = self.engine_set("vector_rev", &next.to_string());
     }
 
     pub fn db_path(&self) -> &Path {
@@ -191,6 +499,7 @@ impl HybridStore {
                 blacklisted INTEGER NOT NULL DEFAULT 0,
                 last_message_preview TEXT NOT NULL DEFAULT '',
                 last_active_ts INTEGER NOT NULL DEFAULT 0,
+                message_count INTEGER NOT NULL DEFAULT 0,
                 agent_paused_until INTEGER NOT NULL DEFAULT 0,
                 pause_reason TEXT NOT NULL DEFAULT ''
             );
@@ -537,6 +846,50 @@ impl HybridStore {
         self.ensure_proactive_item_columns()?;
         self.ensure_memory_profile_columns()?;
         self.ensure_builtin_triage_channel()?;
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_messages_timestamp
+                ON messages(timestamp DESC);
+             CREATE INDEX IF NOT EXISTS idx_messages_sender_session
+                ON messages(sender_id, sender_name, session_id);
+             CREATE INDEX IF NOT EXISTS idx_messages_session_ts_id
+                ON messages(session_id, timestamp DESC, message_id DESC);
+             CREATE INDEX IF NOT EXISTS idx_messages_source_channel
+                ON messages(source_channel, message_id);
+             CREATE INDEX IF NOT EXISTS idx_proactive_status_priority_created
+                ON proactive_items(status, priority, created_at_ts DESC);
+             CREATE INDEX IF NOT EXISTS idx_span_messages_span_id
+                ON span_messages(span_id);
+             CREATE INDEX IF NOT EXISTS idx_agent_tasks_status_updated
+                ON agent_tasks(status, updated_ts DESC, created_ts DESC);
+             CREATE INDEX IF NOT EXISTS idx_memory_profiles_pinned_updated
+                ON memory_profiles(pinned DESC, updated_ts DESC);
+             CREATE INDEX IF NOT EXISTS idx_memory_profiles_kind_updated_v2
+                ON memory_profiles(kind, updated_ts DESC);
+             CREATE INDEX IF NOT EXISTS idx_todos_session_completed
+                ON todos(session_id, completed ASC, created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_todos_completed_created
+                ON todos(completed ASC, created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_todos_source_msg
+                ON todos(source_message_id);
+             CREATE TRIGGER IF NOT EXISTS trg_messages_after_insert_cnt
+                AFTER INSERT ON messages
+                BEGIN
+                    UPDATE sessions SET message_count = message_count + 1 WHERE session_id = NEW.session_id;
+                END;
+             CREATE TRIGGER IF NOT EXISTS trg_messages_after_delete_cnt
+                AFTER DELETE ON messages
+                BEGIN
+                    UPDATE sessions SET message_count = MAX(0, message_count - 1) WHERE session_id = OLD.session_id;
+                END;",
+        )?;
+        // 一次性回填 sessions.message_count 缓存列（随后由上述触发器原子增量维护）
+        self.conn.execute(
+            "UPDATE sessions
+             SET message_count = COALESCE((
+                 SELECT COUNT(*) FROM messages m WHERE m.session_id = sessions.session_id
+             ), 0)",
+            [],
+        )?;
         crate::ops_engine::init_ops_schema(&self.conn)?;
         crate::intel_graph::init_graph_schema(&self.conn)?;
         crate::ai_metering::init_metering_schema(&self.conn)?;
@@ -557,6 +910,7 @@ impl HybridStore {
             )?;
             self.save_settings(&defaults)?;
         }
+        self.engine_set("weslack_schema_rev", SCHEMA_INIT_REV)?;
         Ok(())
     }
 
@@ -649,6 +1003,7 @@ impl HybridStore {
             params![new_dim.to_string()],
         )?;
         tx.commit()?;
+        self.bump_vector_rev();
 
         let mut settings = self.load_settings()?;
         settings.embedding_dim = new_dim;
@@ -740,6 +1095,12 @@ impl HybridStore {
         if !cols.contains("pause_reason") {
             self.conn.execute(
                 "ALTER TABLE sessions ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !cols.contains("message_count") {
+            self.conn.execute(
+                "ALTER TABLE sessions ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -943,17 +1304,16 @@ impl HybridStore {
     pub fn get_session(&self, session_id: &str) -> Result<Option<ChatSession>> {
         let row = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT s.session_id, s.title, s.is_group, s.participant_count,
                         s.whitelisted, s.blacklisted, s.last_message_preview, s.last_active_ts,
-                        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS msg_cnt,
+                        s.message_count AS msg_cnt,
                         s.circle, s.proactive_muted, s.routing_mode, s.bound_channel_id,
                         s.agent_paused_until, s.pause_reason
                  FROM sessions s
                  WHERE s.session_id = ?1",
-                params![session_id],
-                map_session_row,
-            )
+            )?
+            .query_row(params![session_id], map_session_row)
             .optional()?;
         Ok(row)
     }
@@ -1135,14 +1495,12 @@ impl HybridStore {
     }
 
     pub fn list_sessions(&self) -> Result<Vec<ChatSession>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT s.session_id, s.title, s.is_group, s.participant_count,
                     s.whitelisted, s.blacklisted, s.last_message_preview, s.last_active_ts,
-                    COUNT(m.rowid) AS msg_cnt, s.circle, s.proactive_muted,
+                    s.message_count AS msg_cnt, s.circle, s.proactive_muted,
                     s.routing_mode, s.bound_channel_id, s.agent_paused_until, s.pause_reason
              FROM sessions s
-             LEFT JOIN messages m ON m.session_id = s.session_id
-             GROUP BY s.session_id
              ORDER BY s.whitelisted DESC, s.last_active_ts DESC, s.session_id ASC",
         )?;
         let rows = stmt.query_map([], map_session_row)?;
@@ -1251,58 +1609,163 @@ impl HybridStore {
 
         // 1. FTS5 BM25 召回
         let mut bm25_ranks: HashMap<i64, usize> = HashMap::new();
+        let active_session_filter = session_filter.filter(|s| !s.is_empty());
         if !terms.is_empty() {
             let fts_expr = terms
                 .iter()
                 .map(|t| format!("\"{}\"", t.replace('"', "")))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            let mut stmt = self.conn.prepare(
-                "SELECT f.rowid
-                 FROM messages_fts f
-                 INNER JOIN messages m ON m.rowid = f.rowid
-                 INNER JOIN sessions s ON s.session_id = m.session_id
-                 WHERE messages_fts MATCH ?1
-                   AND s.whitelisted = 1 AND s.blacklisted = 0
-                   AND (?2 IS NULL OR ?2 = '' OR m.session_id = ?2)
-                 ORDER BY bm25(messages_fts) ASC
-                 LIMIT ?3",
-            )?;
-            let rowids = stmt.query_map(
-                params![fts_expr, session_filter, candidate_limit as i64],
-                |r| r.get::<_, i64>(0),
-            )?;
-            for (idx, rowid_res) in rowids.enumerate() {
-                bm25_ranks.insert(rowid_res?, idx + 1);
+            if let Some(sid) = active_session_filter {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT f.rowid
+                     FROM messages_fts f
+                     INNER JOIN messages m ON m.rowid = f.rowid
+                     INNER JOIN sessions s ON s.session_id = m.session_id
+                     WHERE messages_fts MATCH ?1
+                       AND s.whitelisted = 1 AND s.blacklisted = 0
+                       AND m.session_id = ?2
+                     ORDER BY bm25(messages_fts) ASC
+                     LIMIT ?3",
+                )?;
+                let rowids = stmt.query_map(
+                    params![fts_expr, sid, candidate_limit as i64],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                for (idx, rowid_res) in rowids.enumerate() {
+                    bm25_ranks.insert(rowid_res?, idx + 1);
+                }
+            } else {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT f.rowid
+                     FROM messages_fts f
+                     INNER JOIN messages m ON m.rowid = f.rowid
+                     INNER JOIN sessions s ON s.session_id = m.session_id
+                     WHERE messages_fts MATCH ?1
+                       AND s.whitelisted = 1 AND s.blacklisted = 0
+                     ORDER BY bm25(messages_fts) ASC
+                     LIMIT ?2",
+                )?;
+                let rowids = stmt.query_map(
+                    params![fts_expr, candidate_limit as i64],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                for (idx, rowid_res) in rowids.enumerate() {
+                    bm25_ranks.insert(rowid_res?, idx + 1);
+                }
             }
         }
 
-        // 2. 向量余弦相似度召回
+        // 2. 向量余弦相似度召回（全局查走紧凑连续矩阵缓存；单会话走零拷贝 BLOB 直扫）
         let dim = self.locked_embedding_dim()?;
-        let query_vec = compute_local_embedding(trimmed, dim);
-        let mut vec_scored: Vec<(i64, f32)> = Vec::new();
-        {
-            let mut stmt = self.conn.prepare(
+        let query_vec = compute_local_embedding_with_terms(trimmed, &segmented_query, dim);
+        let mut vec_scored: Vec<(i64, f32)> = Vec::with_capacity(candidate_limit);
+        if let Some(sid) = active_session_filter {
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT m.rowid, m.embedding_blob
                  FROM messages m
                  INNER JOIN sessions s ON s.session_id = m.session_id
                  WHERE s.whitelisted = 1 AND s.blacklisted = 0
-                   AND (?1 IS NULL OR ?1 = '' OR m.session_id = ?1)",
+                   AND m.session_id = ?1",
             )?;
-            let iter = stmt.query_map(params![session_filter], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })?;
-            for item in iter {
-                let (rowid, blob) = item?;
-                let emb = decode_f32_blob(&blob);
-                let sim = cosine_similarity(&query_vec, &emb);
-                if sim > 0.05 {
-                    vec_scored.push((rowid, sim));
+            let mut rows = stmt.query(params![sid])?;
+            while let Some(r) = rows.next()? {
+                let rowid: i64 = r.get(0)?;
+                let blob = r.get_ref(1)?.as_blob().unwrap_or(&[]);
+                let sim = cosine_similarity_blob(&query_vec, blob);
+                push_top_k(&mut vec_scored, candidate_limit, rowid, sim);
+            }
+        } else {
+            let msg_count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(SUM(message_count), 0) FROM sessions",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let max_rowid: i64 = self
+                .conn
+                .query_row("SELECT COALESCE(MAX(rowid), 0) FROM messages", [], |r| r.get(0))
+                .unwrap_or(0);
+            let cache_key = VectorCacheKey {
+                file_key: self.file_key.clone(),
+                dim,
+                msg_count,
+                max_rowid,
+                wl_hash: self.whitelist_hash(),
+                vector_rev: self.vector_rev(),
+            };
+
+            let mut used_cache = false;
+            if cache_key.file_key.is_some() {
+                if let Ok(mut guard) = vector_matrix_cache().lock() {
+                    if let Some(mat) = guard.iter_mut().find(|m| m.key == cache_key) {
+                        mat.last_used = Instant::now();
+                        let mat_dim = mat.dim;
+                        let data = &mat.data;
+                        let rowids = &mat.rowids;
+                        let mut offset = 0;
+                        for &rowid in rowids {
+                            let sim = dot_product_f32(&query_vec, &data[offset..offset + mat_dim]);
+                            push_top_k(&mut vec_scored, candidate_limit, rowid, sim);
+                            offset += mat_dim;
+                        }
+                        used_cache = true;
+                    }
+                }
+            }
+
+            if !used_cache {
+                let mut rowids = Vec::with_capacity((msg_count.max(0) as usize).min(100_000));
+                let mut data = Vec::with_capacity(rowids.capacity().saturating_mul(dim));
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT m.rowid, m.embedding_blob
+                     FROM messages m
+                     INNER JOIN sessions s ON s.session_id = m.session_id
+                     WHERE s.whitelisted = 1 AND s.blacklisted = 0
+                     ORDER BY m.rowid ASC",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let rowid: i64 = r.get(0)?;
+                    let blob = r.get_ref(1)?.as_blob().unwrap_or(&[]);
+                    if blob.len() == dim * 4 {
+                        rowids.push(rowid);
+                        for chunk in blob.chunks_exact(4) {
+                            data.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                        }
+                    }
+                }
+                let mut offset = 0;
+                for &rowid in &rowids {
+                    let sim = dot_product_f32(&query_vec, &data[offset..offset + dim]);
+                    push_top_k(&mut vec_scored, candidate_limit, rowid, sim);
+                    offset += dim;
+                }
+                if cache_key.file_key.is_some() {
+                    if let Ok(mut guard) = vector_matrix_cache().lock() {
+                        guard.retain(|m| m.key.file_key != cache_key.file_key);
+                        if guard.len() >= MAX_VECTOR_CACHE_ENTRIES {
+                            if let Some((evict_idx, _)) = guard
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, m)| m.last_used)
+                            {
+                                guard.remove(evict_idx);
+                            }
+                        }
+                        guard.push(VectorMatrix {
+                            key: cache_key,
+                            dim,
+                            rowids,
+                            data,
+                            last_used: Instant::now(),
+                        });
+                    }
                 }
             }
         }
-        vec_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        vec_scored.truncate(candidate_limit);
 
         let mut vec_ranks: HashMap<i64, usize> = HashMap::new();
         for (idx, (rowid, _)) in vec_scored.iter().enumerate() {
@@ -1334,23 +1797,57 @@ impl HybridStore {
         fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         fused.truncate(top_k);
 
+        // 4. 单次批量水合 Top-K 消息（消除 K 次单行往返）
+        let mut msgs_by_rowid: HashMap<i64, NormalizedMessage> = HashMap::with_capacity(fused.len());
+        if !fused.is_empty() {
+            let placeholders = vec!["?"; fused.len()].join(",");
+            let sql = format!(
+                "SELECT rowid, message_id, session_id, session_title, sender_id, sender_name,
+                        timestamp, msg_type, display_text, segmented_terms, degradation, source_channel
+                 FROM messages WHERE rowid IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_iter = fused.iter().map(|(rowid, _, _, _)| *rowid);
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_iter), |r| {
+                let rowid: i64 = r.get(0)?;
+                let deg_str: String = r.get(10)?;
+                let degradation: DegradationKind =
+                    serde_json::from_value(serde_json::Value::String(deg_str)).unwrap_or_default();
+                Ok((
+                    rowid,
+                    NormalizedMessage {
+                        message_id: r.get(1)?,
+                        session_id: r.get(2)?,
+                        session_title: r.get(3)?,
+                        sender_id: r.get(4)?,
+                        sender_name: r.get(5)?,
+                        timestamp: r.get(6)?,
+                        msg_type: r.get(7)?,
+                        display_text: r.get(8)?,
+                        segmented_terms: r.get(9)?,
+                        degradation,
+                        source_channel: r.get(11)?,
+                    },
+                ))
+            })?;
+            for pair in rows {
+                let (rid, msg) = pair?;
+                msgs_by_rowid.insert(rid, msg);
+            }
+        }
+
         let mut hits = Vec::with_capacity(fused.len());
         for (rowid, rrf_score, bm25_rank, vector_rank) in fused {
-            let msg = self.conn.query_row(
-                "SELECT message_id, session_id, session_title, sender_id, sender_name,
-                        timestamp, msg_type, display_text, segmented_terms, degradation, source_channel
-                 FROM messages WHERE rowid = ?1",
-                params![rowid],
-                map_message_row,
-            )?;
-            let matched_snippet = msg.display_text.clone();
-            hits.push(HybridSearchHit {
-                message: msg,
-                bm25_rank,
-                vector_rank,
-                rrf_score: (rrf_score * 10000.0).round() / 10000.0,
-                matched_snippet,
-            });
+            if let Some(msg) = msgs_by_rowid.remove(&rowid) {
+                let matched_snippet = msg.display_text.clone();
+                hits.push(HybridSearchHit {
+                    message: msg,
+                    bm25_rank,
+                    vector_rank,
+                    rrf_score: (rrf_score * 10000.0).round() / 10000.0,
+                    matched_snippet,
+                });
+            }
         }
 
         let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
@@ -1372,7 +1869,32 @@ impl HybridStore {
         &self,
         min_sessions: usize,
     ) -> Result<Option<(String, String, usize)>> {
-        let mut stmt = self.conn.prepare(
+        let min_s = min_sessions.max(1);
+        let cache_key = self.file_key.clone().map(|fk| {
+            let msg_count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(SUM(message_count), 0) FROM sessions",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let max_rowid: i64 = self
+                .conn
+                .query_row("SELECT COALESCE(MAX(rowid), 0) FROM messages", [], |r| r.get(0))
+                .unwrap_or(0);
+            (fk, min_s, msg_count, max_rowid, self.whitelist_hash())
+        });
+        if let Some(ref key) = cache_key {
+            if let Ok(guard) = dominant_sender_cache().lock() {
+                if let Some((ts, val)) = guard.get(key) {
+                    if ts.elapsed() < DOMINANT_SENDER_CACHE_TTL {
+                        return Ok(val.clone());
+                    }
+                }
+            }
+        }
+        let mut stmt = self.conn.prepare_cached(
             "SELECT m.sender_id, m.sender_name, COUNT(DISTINCT m.session_id) AS s
              FROM messages m
              INNER JOIN sessions s2 ON s2.session_id = m.session_id
@@ -1383,22 +1905,31 @@ impl HybridStore {
              ORDER BY s DESC, COUNT(*) DESC
              LIMIT 1",
         )?;
-        let mut rows = stmt.query(params![min_sessions.max(1) as i64])?;
-        if let Some(row) = rows.next()? {
-            return Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?)));
+        let mut rows = stmt.query(params![min_s as i64])?;
+        let found = if let Some(row) = rows.next()? {
+            Some((row.get(0)?, row.get(1)?, row.get(2)?))
+        } else {
+            None
+        };
+        if let Some(key) = cache_key {
+            if let Ok(mut guard) = dominant_sender_cache().lock() {
+                if guard.len() > 64 {
+                    guard.clear();
+                }
+                guard.insert(key, (Instant::now(), found.clone()));
+            }
         }
-        Ok(None)
+        Ok(found)
     }
 
     pub fn total_whitelisted_messages(&self) -> Result<usize> {
         let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages m
-             INNER JOIN sessions s ON s.session_id = m.session_id
-             WHERE s.whitelisted = 1 AND s.blacklisted = 0",
+            "SELECT COALESCE(SUM(message_count), 0) FROM sessions
+             WHERE whitelisted = 1 AND blacklisted = 0",
             [],
             |r| r.get(0),
         )?;
-        Ok(count as usize)
+        Ok(count.max(0) as usize)
     }
 
     pub fn save_clusters(&mut self, session_id: &str, cards: &[ThreadClusterCard]) -> Result<()> {
@@ -1568,11 +2099,41 @@ impl HybridStore {
     }
 
     pub fn get_todo(&self, todo_id: &str) -> Result<ActionTodo> {
-        let todos = self.list_todos(None)?;
-        todos
-            .into_iter()
-            .find(|t| t.todo_id == todo_id)
-            .ok_or_else(|| WeSlackError::InvalidInput(format!("未找到待办项 {}", todo_id)))
+        let todo = self
+            .conn
+            .prepare_cached(
+                "SELECT t.todo_id, t.session_id, t.session_title, t.title, t.category,
+                        t.due_hint, t.amount_hint, t.owner_name, t.completed,
+                        t.source_message_id, t.source_excerpt, t.pushed_targets_json, t.created_at
+                 FROM todos t
+                 INNER JOIN sessions s ON s.session_id = t.session_id
+                 WHERE s.whitelisted = 1 AND s.blacklisted = 0 AND t.todo_id = ?1
+                 LIMIT 1",
+            )?
+            .query_row(params![todo_id], |r| {
+                let cat_str: String = r.get(4)?;
+                let pushed_str: String = r.get(11)?;
+                let category: TodoCategory =
+                    serde_json::from_value(serde_json::Value::String(cat_str))
+                        .unwrap_or(TodoCategory::Commitment);
+                Ok(ActionTodo {
+                    todo_id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    session_title: r.get(2)?,
+                    title: r.get(3)?,
+                    category,
+                    due_hint: r.get(5)?,
+                    amount_hint: r.get(6)?,
+                    owner_name: r.get(7)?,
+                    completed: r.get::<_, i32>(8)? != 0,
+                    source_message_id: r.get(9)?,
+                    source_excerpt: r.get(10)?,
+                    pushed_targets: serde_json::from_str(&pushed_str).unwrap_or_default(),
+                    created_at: r.get(12)?,
+                })
+            })
+            .optional()?;
+        todo.ok_or_else(|| WeSlackError::InvalidInput(format!("未找到待办项 {}", todo_id)))
     }
 
     pub fn save_analysis_entry(&self, draft: &DraftAnalysisEntry) -> Result<AnalysisEntry> {
@@ -1950,11 +2511,7 @@ impl HybridStore {
                         kw_score += 0.65;
                     }
                 }
-                let vec_sim = if blob.len() == dim * 4 {
-                    cosine_similarity(&q_vec, &decode_f32_blob(&blob)).max(0.0)
-                } else {
-                    0.0
-                };
+                let vec_sim = cosine_similarity_blob(&q_vec, &blob).max(0.0);
                 let total = kw_score + vec_sim;
                 if kw_score > 0.0 || vec_sim >= 0.35 {
                     Some((total, asset))
@@ -2119,37 +2676,90 @@ impl HybridStore {
         include_resolved: bool,
         limit: usize,
     ) -> Result<Vec<ProactiveItem>> {
-        let mut sql = String::from(
-            "SELECT item_id, dedup_key, kind, circle, priority, status,
-                    session_id, session_title, title, summary, evidence_excerpt,
-                    suggested_reply, matched_asset_ids_json, subscription_id,
-                    due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts, waiting_on
-             FROM proactive_items WHERE 1=1",
-        );
-        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(circle) = circle_filter {
-            sql.push_str(" AND circle = ?");
-            bind_vals.push(rusqlite::types::Value::Text(circle.as_str().to_string()));
-        }
-        if !include_resolved {
-            sql.push_str(" AND status IN ('pending', 'notified', 'snoozed')");
-        }
-        sql.push_str(
-            " ORDER BY CASE priority WHEN 'p0_urgent' THEN 0 WHEN 'p1_important' THEN 1 ELSE 2 END ASC,
-                       COALESCE(notified_at_ts, remind_at_ts, created_at_ts) DESC
-              LIMIT ?",
-        );
-        bind_vals.push(rusqlite::types::Value::Integer(limit.clamp(1, 5000) as i64));
+        let clamped_limit = limit.clamp(1, 5000) as i64;
+        let mut pairs: Vec<(ProactiveItem, Vec<String>)> = Vec::new();
+        let mut unique_asset_ids: Vec<String> = Vec::new();
+        let mut seen_asset_ids: HashSet<String> = HashSet::new();
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let raw_rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), map_proactive_row)?;
-        let mut out = Vec::new();
-        for pair in raw_rows {
-            let (mut item, asset_ids) = pair?;
+        if circle_filter.is_none() && !include_resolved {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT item_id, dedup_key, kind, circle, priority, status,
+                        session_id, session_title, title, summary, evidence_excerpt,
+                        suggested_reply, matched_asset_ids_json, subscription_id,
+                        due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts, waiting_on
+                 FROM proactive_items
+                 WHERE status IN ('pending', 'notified', 'snoozed')
+                 ORDER BY CASE priority WHEN 'p0_urgent' THEN 0 WHEN 'p1_important' THEN 1 ELSE 2 END ASC,
+                          COALESCE(notified_at_ts, remind_at_ts, created_at_ts) DESC
+                 LIMIT ?1",
+            )?;
+            let raw_rows = stmt.query_map(params![clamped_limit], map_proactive_row)?;
+            for pair in raw_rows {
+                let (item, asset_ids) = pair?;
+                for aid in &asset_ids {
+                    if !aid.is_empty() && seen_asset_ids.insert(aid.clone()) {
+                        unique_asset_ids.push(aid.clone());
+                    }
+                }
+                pairs.push((item, asset_ids));
+            }
+        } else {
+            let mut sql = String::from(
+                "SELECT item_id, dedup_key, kind, circle, priority, status,
+                        session_id, session_title, title, summary, evidence_excerpt,
+                        suggested_reply, matched_asset_ids_json, subscription_id,
+                        due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts, waiting_on
+                 FROM proactive_items WHERE 1=1",
+            );
+            let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(circle) = circle_filter {
+                sql.push_str(" AND circle = ?");
+                bind_vals.push(rusqlite::types::Value::Text(circle.as_str().to_string()));
+            }
+            if !include_resolved {
+                sql.push_str(" AND status IN ('pending', 'notified', 'snoozed')");
+            }
+            sql.push_str(
+                " ORDER BY CASE priority WHEN 'p0_urgent' THEN 0 WHEN 'p1_important' THEN 1 ELSE 2 END ASC,
+                           COALESCE(notified_at_ts, remind_at_ts, created_at_ts) DESC
+                  LIMIT ?",
+            );
+            bind_vals.push(rusqlite::types::Value::Integer(clamped_limit));
+
+            let mut stmt = self.conn.prepare(&sql)?;
+            let raw_rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), map_proactive_row)?;
+            for pair in raw_rows {
+                let (item, asset_ids) = pair?;
+                for aid in &asset_ids {
+                    if !aid.is_empty() && seen_asset_ids.insert(aid.clone()) {
+                        unique_asset_ids.push(aid.clone());
+                    }
+                }
+                pairs.push((item, asset_ids));
+            }
+        }
+
+        let mut materials_map: HashMap<String, MaterialAsset> = HashMap::new();
+        for chunk in unique_asset_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let m_sql = format!(
+                "SELECT asset_id, title, kind, file_path, content_or_url, tags,
+                        use_count, last_used_ts, updated_at
+                 FROM material_assets WHERE asset_id IN ({placeholders})"
+            );
+            let mut m_stmt = self.conn.prepare(&m_sql)?;
+            let m_rows = m_stmt.query_map(rusqlite::params_from_iter(chunk.iter()), map_material_row)?;
+            for asset in m_rows.flatten() {
+                materials_map.insert(asset.asset_id.clone(), asset);
+            }
+        }
+
+        let mut out = Vec::with_capacity(pairs.len());
+        for (mut item, asset_ids) in pairs {
             let mut materials = Vec::new();
             for aid in asset_ids {
-                if let Ok(Some(asset)) = self.get_material(&aid) {
-                    materials.push(asset);
+                if let Some(asset) = materials_map.get(&aid) {
+                    materials.push(asset.clone());
                 }
             }
             item.matched_materials = materials;
@@ -2388,14 +2998,19 @@ impl HybridStore {
             by_channel.entry(a.channel_id.clone()).or_default().push(a);
         }
 
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT c.channel_id, c.slug, c.display_name, c.kind, c.circle,
                     c.primary_domain, c.crm_account_hint, c.summary_snapshot,
                     c.pinned, c.archived, c.unread_span_count,
-                    MAX(c.last_active_ts, COALESCE((SELECT MAX(s.end_ts) FROM message_spans s WHERE s.channel_id = c.channel_id), 0)) AS active_ts,
+                    MAX(c.last_active_ts, COALESCE(agg.max_end_ts, 0)) AS active_ts,
                     c.created_at, c.updated_at,
-                    (SELECT COUNT(*) FROM message_spans s WHERE s.channel_id = c.channel_id) AS span_cnt
+                    COALESCE(agg.span_cnt, 0) AS span_cnt
              FROM virtual_channels c
+             LEFT JOIN (
+                 SELECT channel_id, MAX(end_ts) AS max_end_ts, COUNT(*) AS span_cnt
+                 FROM message_spans
+                 GROUP BY channel_id
+             ) agg ON agg.channel_id = c.channel_id
              WHERE c.archived = 0
              ORDER BY
                CASE c.kind
@@ -2498,7 +3113,7 @@ impl HybridStore {
     }
 
     pub fn list_all_channel_anchors(&self) -> Result<Vec<ChannelAnchor>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT anchor_id, channel_id, anchor_type, anchor_value, normalized_value,
                     weight, is_mutex, source, hit_count, created_at
              FROM channel_anchors
@@ -2574,7 +3189,7 @@ impl HybridStore {
     }
 
     pub fn list_channel_spans(&self, channel_id: &str, limit: usize) -> Result<Vec<MessageSpan>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT span_id, channel_id, session_id, session_title, visibility_lane,
                     start_ts, end_ts, message_ids_json, message_count, topic_headline,
                     extracted_domains_json, extracted_people_json, extracted_files_json,
@@ -2586,11 +3201,38 @@ impl HybridStore {
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![channel_id, limit as i64], map_message_span_row)?;
-        let mut spans = Vec::new();
+        let mut spans: Vec<MessageSpan> = Vec::new();
+        let mut all_ids: Vec<String> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
         for item in rows {
-            let mut span = item?;
-            self.hydrate_span_messages(&mut span)?;
+            let span = item?;
+            for mid in &span.message_ids {
+                if seen_ids.insert(mid.clone()) {
+                    all_ids.push(mid.clone());
+                }
+            }
             spans.push(span);
+        }
+        if !all_ids.is_empty() {
+            let fetched = self.get_messages_by_ids(&all_ids)?;
+            let msg_map: HashMap<String, NormalizedMessage> = fetched
+                .into_iter()
+                .map(|m| (m.message_id.clone(), m))
+                .collect();
+            for span in &mut spans {
+                let mut msgs: Vec<NormalizedMessage> = span
+                    .message_ids
+                    .iter()
+                    .filter_map(|id| msg_map.get(id).cloned())
+                    .collect();
+                msgs.sort_by_key(|m| m.timestamp);
+                span.preview_lines = msgs
+                    .iter()
+                    .take(5)
+                    .map(|m| format!("{}: {}", m.sender_name, m.display_text))
+                    .collect();
+                span.messages = msgs;
+            }
         }
         Ok(spans)
     }
@@ -2614,14 +3256,17 @@ impl HybridStore {
             return Ok(Vec::new());
         }
         let mut out = Vec::with_capacity(ids.len());
-        let mut stmt = self.conn.prepare(
-            "SELECT message_id, session_id, session_title, sender_id, sender_name,
-                    timestamp, msg_type, display_text, segmented_terms, degradation, source_channel
-             FROM messages WHERE message_id = ?1",
-        )?;
-        for id in ids {
-            if let Some(msg) = stmt.query_row(params![id], map_message_row).optional()? {
-                out.push(msg);
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT message_id, session_id, session_title, sender_id, sender_name,
+                        timestamp, msg_type, display_text, segmented_terms, degradation, source_channel
+                 FROM messages WHERE message_id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), map_message_row)?;
+            for msg in rows {
+                out.push(msg?);
             }
         }
         out.sort_by_key(|m| m.timestamp);
@@ -3095,20 +3740,19 @@ fn map_message_span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSpan> 
         visibility_lane: VisibilityLane::from_str_lossy(&lane_raw),
         start_ts: r.get(5)?,
         end_ts: r.get(6)?,
-        message_ids: serde_json::from_str(&ids_raw).unwrap_or_default(),
+        message_ids: parse_json_vec(&ids_raw),
         message_count: r.get::<_, i64>(8)?.max(0) as usize,
         topic_headline: r.get(9)?,
         preview_lines: Vec::new(),
         messages: Vec::new(),
-        extracted_domains: serde_json::from_str(&dom_raw).unwrap_or_default(),
-        extracted_people: serde_json::from_str(&ppl_raw).unwrap_or_default(),
-        extracted_files: serde_json::from_str(&files_raw).unwrap_or_default(),
+        extracted_domains: parse_json_vec(&dom_raw),
+        extracted_people: parse_json_vec(&ppl_raw),
+        extracted_files: parse_json_vec(&files_raw),
         has_call_boundary: r.get::<_, i32>(13)? != 0,
         confidence: r.get(14)?,
         bind_reason: r.get(15)?,
         proposed_channel,
-        candidate_channels: serde_json::from_str::<Vec<CandidateChannelHint>>(&cands_raw)
-            .unwrap_or_default(),
+        candidate_channels: parse_json_vec::<CandidateChannelHint>(&cands_raw),
         manually_locked: r.get::<_, i32>(18)? != 0,
         updated_at: r.get(19)?,
     })
@@ -3173,7 +3817,7 @@ fn map_proactive_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(ProactiveItem, 
     let prio_raw: String = r.get(4)?;
     let status_raw: String = r.get(5)?;
     let asset_ids_raw: String = r.get(12)?;
-    let asset_ids: Vec<String> = serde_json::from_str(&asset_ids_raw).unwrap_or_default();
+    let asset_ids: Vec<String> = parse_json_vec(&asset_ids_raw);
     let item = ProactiveItem {
         item_id: r.get(0)?,
         dedup_key: r.get(1)?,
@@ -3440,7 +4084,7 @@ impl HybridStore {
     }
 
     pub fn list_agent_tasks(&self, limit: usize) -> Result<Vec<AgentTask>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT task_id, created_ts, updated_ts, source_session_id, source_session_title,
                     source_message_ids_json, title, trigger_text, status, plan, result, agent_id, run_pid
              FROM agent_tasks
@@ -3846,6 +4490,7 @@ impl HybridStore {
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![rowid, new_seg, new_disp, sender_name, session_title],
             )?;
+            self.bump_vector_rev();
             let _ = self.bump_proactive_rev();
         }
         Ok(())
@@ -3965,6 +4610,7 @@ impl HybridStore {
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![rowid, new_seg, new_disp, sender_name, session_title],
             )?;
+            self.bump_vector_rev();
             let _ = self.bump_proactive_rev();
         }
         Ok(())
@@ -4058,6 +4704,50 @@ impl HybridStore {
             }
         }
         Ok(out)
+    }
+
+    /// 批量拉取多个非家人联系人的近期朋友圈动态，按 contact_id 分组并各自截断至 per_contact_limit。
+    pub fn list_contact_moments_for_contacts(
+        &self,
+        contact_ids: &[String],
+        per_contact_limit: usize,
+    ) -> Result<HashMap<String, Vec<ContactMomentItem>>> {
+        let mut grouped: HashMap<String, Vec<ContactMomentItem>> = HashMap::new();
+        if contact_ids.is_empty() {
+            return Ok(grouped);
+        }
+        let per_cap = per_contact_limit.clamp(1, 20);
+        for chunk in contact_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT tid, contact_id, contact_name, circle, timestamp, time_str, content, links_json
+                 FROM contact_moments
+                 WHERE contact_id IN ({placeholders}) AND circle != 'family_inner'
+                 ORDER BY timestamp DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                let circle_raw: String = r.get(3)?;
+                let links_raw: String = r.get(7)?;
+                Ok(ContactMomentItem {
+                    tid: r.get(0)?,
+                    contact_id: r.get(1)?,
+                    contact_name: r.get(2)?,
+                    circle: CircleTier::from_str_lossy(&circle_raw),
+                    timestamp: r.get(4)?,
+                    time_str: r.get(5)?,
+                    content: r.get(6)?,
+                    links: serde_json::from_str(&links_raw).unwrap_or_default(),
+                })
+            })?;
+            for item in rows.flatten() {
+                let entry = grouped.entry(item.contact_id.clone()).or_default();
+                if entry.len() < per_cap {
+                    entry.push(item);
+                }
+            }
+        }
+        Ok(grouped)
     }
 
     pub fn load_agent_persona(&self) -> Result<PersonalAgentPersona> {
@@ -4190,28 +4880,43 @@ impl HybridStore {
         limit: usize,
     ) -> Result<Vec<MemoryProfile>> {
         let lim = limit.clamp(1, 5000) as i64;
-        let mut stmt = self.conn.prepare(
-            "SELECT memory_id, kind, title, subtitle, circle, summary,
-                    key_facts_json, commitments_json, preferences_json,
-                    linked_session_ids_json, linked_channel_id, workspace_path,
-                    recent_files_json, pinned, manual_notes, source_count, updated_ts
-             FROM memory_profiles
-             ORDER BY pinned DESC, updated_ts DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![lim * 3], map_memory_profile_row)?;
         let q = query.trim().to_lowercase();
         let terms: Vec<&str> = q.split_whitespace().collect();
+        let mut collected: Vec<MemoryProfile> = Vec::new();
+        if let Some(k) = kind {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT memory_id, kind, title, subtitle, circle, summary,
+                        key_facts_json, commitments_json, preferences_json,
+                        linked_session_ids_json, linked_channel_id, workspace_path,
+                        recent_files_json, pinned, manual_notes, source_count, updated_ts
+                 FROM memory_profiles
+                 WHERE kind = ?1
+                 ORDER BY pinned DESC, updated_ts DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![k.as_str(), lim * 3], map_memory_profile_row)?;
+            for row in rows {
+                collected.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT memory_id, kind, title, subtitle, circle, summary,
+                        key_facts_json, commitments_json, preferences_json,
+                        linked_session_ids_json, linked_channel_id, workspace_path,
+                        recent_files_json, pinned, manual_notes, source_count, updated_ts
+                 FROM memory_profiles
+                 ORDER BY pinned DESC, updated_ts DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim * 3], map_memory_profile_row)?;
+            for row in rows {
+                collected.push(row?);
+            }
+        }
         let mut out = Vec::new();
-        for row in rows {
-            let item = row?;
+        for item in collected {
             if !include_family && item.circle == CircleTier::FamilyInner {
                 continue;
-            }
-            if let Some(k) = kind {
-                if item.kind != k {
-                    continue;
-                }
             }
             if !terms.is_empty() {
                 let haystack = format!(
@@ -4247,12 +4952,14 @@ impl HybridStore {
 
     /// 检测库中是否存在真实 `wechat_vault` 同步来的消息（区分真实主理人库与合成单元测试夹具库）。
     pub fn has_real_vault_messages(&self) -> Result<bool> {
-        let cnt: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE source_channel = 'wechat_vault' AND message_id LIKE 'vault-%'",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(cnt > 0)
+        let exists: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM messages WHERE source_channel = 'wechat_vault' AND message_id LIKE 'vault-%' LIMIT 1",
+            )?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        Ok(exists.is_some())
     }
 
     /// 提取主理人最近发出的纯文本样本（用于习得本人真实微信说话口吻）。
@@ -4570,13 +5277,13 @@ fn map_memory_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryProfi
         subtitle: r.get(3)?,
         circle: CircleTier::from_str_lossy(&circle_raw),
         summary: r.get(5)?,
-        key_facts: serde_json::from_str(&key_facts_raw).unwrap_or_default(),
-        commitments: serde_json::from_str(&commitments_raw).unwrap_or_default(),
-        preferences: serde_json::from_str(&preferences_raw).unwrap_or_default(),
-        linked_session_ids: serde_json::from_str(&sessions_raw).unwrap_or_default(),
+        key_facts: parse_json_vec(&key_facts_raw),
+        commitments: parse_json_vec(&commitments_raw),
+        preferences: parse_json_vec(&preferences_raw),
+        linked_session_ids: parse_json_vec(&sessions_raw),
         linked_channel_id: r.get(10)?,
         workspace_path: r.get(11)?,
-        recent_files: serde_json::from_str(&files_raw).unwrap_or_default(),
+        recent_files: parse_json_vec(&files_raw),
         pinned: r.get::<_, i64>(13)? != 0,
         manual_notes: r.get(14)?,
         source_count: r.get::<_, i64>(15)? as usize,

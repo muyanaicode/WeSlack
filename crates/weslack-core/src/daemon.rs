@@ -239,7 +239,7 @@ pub fn run_daemon_tick(
     trigger_external_sync: bool,
     send_os_notification: bool,
 ) -> Result<DaemonTickReport> {
-    let mut store = HybridStore::open(db_path)?;
+    let mut store = HybridStore::open_pooled(db_path)?;
     let _ = crate::personal_brain::maybe_run_auto_hygiene(&mut store, now_ts);
     let p_cfg = store.load_proactive_settings()?;
     let app_settings = store.load_settings()?;
@@ -247,6 +247,8 @@ pub fn run_daemon_tick(
     let mut cdc_synced_messages = 0usize;
     let mut last_cdc_ts = 0i64;
     let mut sync_error = prev_status.last_sync_error.clone();
+    // 复用会话列表，杜绝单 tick 重复全量读取 4 次 list_sessions()
+    let mut local_sessions = store.list_sessions().unwrap_or_default();
 
     if trigger_external_sync && p_cfg.daemon_enabled {
         // 1. 若配置了本机 wechat-vault，静默增量刷新并只拉取白名单会话游标之后的新消息
@@ -273,7 +275,6 @@ pub fn run_daemon_tick(
                     }
                 }
                 if let Ok(remote_sessions) = vault.fetch_recent_sessions(5000) {
-                    let local_sessions = store.list_sessions().unwrap_or_default();
                     let mut step1_backfills = 0usize;
                     for ls in local_sessions.iter().filter(|s| s.whitelisted && !s.blacklisted) {
                         if let Some(rs) = remote_sessions.iter().find(|r| r.session_id == ls.session_id) {
@@ -318,7 +319,6 @@ pub fn run_daemon_tick(
 
         // 2. 若配置了 Beeper 本地回环，拉取白名单 Beeper 会话增量
         if let Ok(beeper) = BeeperAdapter::from_settings(&app_settings) {
-            let local_sessions = store.list_sessions().unwrap_or_default();
             for ls in local_sessions
                 .iter()
                 .filter(|s| s.whitelisted && !s.blacklisted && s.session_id.starts_with("beeper:"))
@@ -354,7 +354,6 @@ pub fn run_daemon_tick(
             None,
             Some(app_settings.windows_snapshot_dir.as_str()).filter(|s| !s.trim().is_empty()),
         );
-        let local_sessions = store.list_sessions().unwrap_or_default();
         let mut backfilled = 0usize;
         let backfill_ready = vault.is_installed();
         for ls in local_sessions
@@ -447,10 +446,12 @@ pub fn run_daemon_tick(
     // 3. 逐个白名单会话运行主动事件分诊（仅近 7 天活跃 + 全局积压封顶，避免全量会话洪泛）
     // 先检测主理人非客套外发回复 -> 自动暂停对应会话的跟进与派单（绝不抑制 filehelper 或未来定时提醒）
     let mut new_proactive_items = 0usize;
-    let sessions = store.list_sessions()?;
+    if cdc_synced_messages > 0 {
+        local_sessions = store.list_sessions()?;
+    }
     if p_cfg.owner_takeover_pause_hours > 0 {
         let pause_secs = (p_cfg.owner_takeover_pause_hours as i64).saturating_mul(3600);
-        for session in sessions.iter().filter(|s| {
+        for session in local_sessions.iter_mut().filter(|s| {
             s.whitelisted
                 && !s.blacklisted
                 && s.session_id != "filehelper"
@@ -478,15 +479,16 @@ pub fn run_daemon_tick(
                         paused_until,
                         "owner_replied_in_wechat",
                     );
+                    session.agent_paused_until = paused_until;
+                    session.pause_reason = "owner_replied_in_wechat".to_string();
                 }
             }
         }
     }
-    let sessions = store.list_sessions()?;
     // 旧积压自动归档，避免历史回填把待处理数量顶爆。
     let _ = store.archive_stale_proactive_items(now_ts - 7 * 24 * 3600);
     let recent_cutoff = now_ts - 7 * 24 * 3600;
-    for session in sessions
+    for session in local_sessions
         .iter()
         .filter(|s| s.whitelisted && !s.blacklisted && s.last_active_ts >= recent_cutoff)
     {
@@ -616,14 +618,15 @@ where
     let stop_clone = Arc::clone(&stop_flag);
     let join_handle = thread::spawn(move || {
         let mut tracker = CdcFingerprintTracker::default();
-        let mut last_rev = 0u64;
+        let mut last_rev: Option<u64> = None;
+        let mut last_pending_total: Option<usize> = None;
         let mut last_sched_tick = Instant::now() - Duration::from_secs(15);
         let mut last_external_sync = Instant::now() - Duration::from_secs(60);
         let mut first_boot_sync = true;
 
         while !stop_clone.load(Ordering::Relaxed) {
             let now_inst = Instant::now();
-            let staging_dir = HybridStore::open(&db_path)
+            let staging_dir = HybridStore::open_pooled(&db_path)
                 .ok()
                 .and_then(|s| s.load_settings().ok())
                 .map(|s| s.staging_dir)
@@ -643,7 +646,7 @@ where
                 }
                 let now_ts = chrono::Utc::now().timestamp();
                 if let Ok(report) = run_daemon_tick(&db_path, now_ts, do_sync, true) {
-                    let desktop_enabled = HybridStore::open(&db_path)
+                    let desktop_enabled = HybridStore::open_pooled(&db_path)
                         .ok()
                         .and_then(|s| s.load_proactive_settings().ok())
                         .map(|c| c.desktop_notifications)
@@ -653,8 +656,11 @@ where
                     } else {
                         &[]
                     };
-                    if report.proactive_rev != last_rev || !active_notes.is_empty() {
-                        last_rev = report.proactive_rev;
+                    let rev_changed = last_rev != Some(report.proactive_rev);
+                    let pending_changed = last_pending_total != Some(report.pending_total_count);
+                    if rev_changed || pending_changed || !active_notes.is_empty() {
+                        last_rev = Some(report.proactive_rev);
+                        last_pending_total = Some(report.pending_total_count);
                         on_tick(report.proactive_rev, report.pending_total_count, active_notes);
                     }
                 }

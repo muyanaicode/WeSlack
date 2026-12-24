@@ -12,8 +12,22 @@ use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const RUNTIME_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn runtime_cache() -> &'static Mutex<Option<(String, Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_local_runtime_cache() {
+    if let Ok(mut guard) = runtime_cache().lock() {
+        *guard = None;
+    }
+}
 
 const AUTO_AGENT_ORDER: &[&str] = &["claude", "kimi", "codex", "gemini", "opencode", "agy", "qwen"];
 const DEFAULT_LOCAL_AGENT_TIMEOUT_SECS: u64 = 45;
@@ -329,8 +343,31 @@ fn read_managed_llama_state() -> Option<(u32, u16, String)> {
     }
 }
 
-/// 探测本机无云端推理就绪态：已装 CLI 智能体 + Apple Silicon 原生 `llama-server` 与本地 GGUF 权重。
+/// 探测本机无云端推理就绪态：已装 CLI 智能体 + Apple Silicon 原生 `llama-server` 与本地 GGUF 权重（30s TTL 缓存）。
 pub fn probe_local_inference_runtime(cfg: &StoredProviderConfig) -> Value {
+    let cache_key = format!(
+        "{:?}|{:?}|{}|{}|{}",
+        cfg.active,
+        cfg.providers.local.provider_type,
+        std::env::var("WESLACK_LLAMA_SERVER_BIN").unwrap_or_default(),
+        std::env::var("WESLACK_MODELS_DIR").unwrap_or_default(),
+        std::env::var("WESLACK_LLAMA_STATE_PATH").unwrap_or_default(),
+    );
+    if let Ok(guard) = runtime_cache().lock() {
+        if let Some((cached_key, ts, cached)) = guard.as_ref() {
+            if cached_key == &cache_key && ts.elapsed() < RUNTIME_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let out = probe_local_inference_runtime_uncached(cfg);
+    if let Ok(mut guard) = runtime_cache().lock() {
+        *guard = Some((cache_key, Instant::now(), out.clone()));
+    }
+    out
+}
+
+fn probe_local_inference_runtime_uncached(cfg: &StoredProviderConfig) -> Value {
     let llama_bin = resolve_llama_server_bin();
     let models_dir = resolve_models_dir();
     let gguf_models = scan_gguf_models(&models_dir);
@@ -460,6 +497,7 @@ pub fn control_local_llama_server(
             .map_err(|e| WeSlackError::StorageIo(format!("序列化离线模型状态失败: {}", e)))?;
             write_secure_file_atomic(&state_path, &state_bytes)?;
             thread::sleep(Duration::from_millis(250));
+            invalidate_local_runtime_cache();
             Ok(json!({
                 "ok": true,
                 "message": format!("已启动本机 Metal 离线推理服务（127.0.0.1:{}，PID {}）", bind_port, pid),
@@ -473,6 +511,7 @@ pub fn control_local_llama_server(
                 thread::sleep(Duration::from_millis(120));
             }
             let _ = fs::remove_file(&state_path);
+            invalidate_local_runtime_cache();
             Ok(json!({
                 "ok": true,
                 "message": "已停止本机托管离线模型服务",

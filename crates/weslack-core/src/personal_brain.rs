@@ -19,11 +19,36 @@ use crate::workspace_binding::find_binding_for_session;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const VOICE_PROFILE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type VoiceCacheKey = (Option<PathBuf>, u64, u64, i64, i64, u64, u64);
+
+fn voice_profile_cache() -> &'static Mutex<HashMap<VoiceCacheKey, (Instant, OwnerVoiceProfile)>> {
+    static CACHE: OnceLock<Mutex<HashMap<VoiceCacheKey, (Instant, OwnerVoiceProfile)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_owner_voice_cache() {
+    if let Ok(mut guard) = voice_profile_cache().lock() {
+        guard.clear();
+    }
+}
+
+fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
 
 const HYGIENE_FLAG_KEY: &str = "pa_hygiene_v2_done";
 const FILEHELPER_CURSOR_KEY: &str = "filehelper_cmd_cursor";
@@ -122,8 +147,41 @@ pub fn excerpt_authored_by_owner(excerpt: &str, owners: &HashSet<String>) -> boo
     false
 }
 
-/// 从主理人真实历史聊天记录习得本人微信说话口吻（零云端依赖，100% 本地统计）。
+/// 从主理人真实历史聊天记录习得本人微信说话口吻（零云端依赖，100% 本地统计，60s TTL 缓存）。
 pub fn learn_owner_voice_profile(store: &HybridStore) -> OwnerVoiceProfile {
+    let (p, dev, ino, msg_count, max_rowid, wl_hash) = store.cache_fingerprint();
+    let mut cfg_hash: u64 = 0xcbf29ce484222325;
+    if let Ok(Some(raw)) = store.engine_get("app_settings") {
+        cfg_hash = fnv1a_bytes(cfg_hash, raw.as_bytes());
+    }
+    cfg_hash = fnv1a_bytes(cfg_hash, b"|");
+    if let Ok(Some(raw)) = store.engine_get("personal_agent_persona_v1") {
+        cfg_hash = fnv1a_bytes(cfg_hash, raw.as_bytes());
+    }
+    let cache_key = (p, dev, ino, msg_count, max_rowid, wl_hash, cfg_hash);
+    let can_cache = cache_key.0.is_some();
+    if can_cache {
+        if let Ok(guard) = voice_profile_cache().lock() {
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < VOICE_PROFILE_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+    let profile = learn_owner_voice_profile_uncached(store);
+    if can_cache {
+        if let Ok(mut guard) = voice_profile_cache().lock() {
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(cache_key, (Instant::now(), profile.clone()));
+        }
+    }
+    profile
+}
+
+fn learn_owner_voice_profile_uncached(store: &HybridStore) -> OwnerVoiceProfile {
     let owners = resolve_owner_identities(store);
     let detected_owner_name = store
         .dominant_sender_identity(2)
@@ -983,7 +1041,7 @@ pub fn triage_and_prepare_matter(
 /// 泛个人事务后台预办：对未绑定客户代码仓的 1:1 私聊/办公/生活 `proposed` 任务，
 /// 自动完成上下文核查与本人语感拟复并直接推到 `needs_confirmation`（待你拍板）。
 pub fn auto_prepare_personal_tasks(db_path: &Path, allow_live_model: bool) -> Result<usize> {
-    let store = HybridStore::open(db_path)?;
+    let store = HybridStore::open_pooled(db_path)?;
     let now_ts = now_secs();
     let sessions: std::collections::HashMap<String, ChatSession> = store
         .list_sessions()?
@@ -1036,7 +1094,7 @@ pub fn auto_prepare_personal_tasks(db_path: &Path, allow_live_model: bool) -> Re
 
 /// 保障全局唯一持久主分身对话（`chat-chief-of-staff`）始终存在。
 pub fn ensure_chief_of_staff_chat(db_path: &Path) -> Result<AgentChat> {
-    let store = HybridStore::open(db_path)?;
+    let store = HybridStore::open_pooled(db_path)?;
     if let Some(existing) = store.get_agent_chat(CHIEF_OF_STAFF_CHAT_ID)? {
         return Ok(existing);
     }

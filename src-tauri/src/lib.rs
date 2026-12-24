@@ -20,32 +20,56 @@ pub struct SidecarAppState {
 }
 
 #[tauri::command]
-fn weslack_rpc(state: State<'_, SidecarAppState>, method: String, params: Value) -> Value {
+async fn weslack_rpc(
+    state: State<'_, SidecarAppState>,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
     let db_path = state
         .db_path
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| PathBuf::from(".weslack-data/weslack.db"));
-    dispatch_rpc(&db_path, &method, &params)
+    match tauri::async_runtime::spawn_blocking(move || dispatch_rpc(&db_path, &method, &params)).await {
+        Ok(val) => Ok(val),
+        Err(e) => Ok(json!({
+            "ok": false,
+            "error": {
+                "error_code": "ERR_STORAGE_IO",
+                "message": format!("后台任务执行中断: {e}"),
+                "hint": "请重试当前操作。"
+            }
+        })),
+    }
 }
 
 #[tauri::command]
-fn sync_sidecar_bounds(window: WebviewWindow, desired_width: Option<i32>) -> SidecarSnapPlan {
-    let plan = probe_desktop_wechat_snap(desired_width.unwrap_or(390));
+async fn sync_sidecar_bounds(window: WebviewWindow, desired_width: Option<i32>) -> SidecarSnapPlan {
+    let width = desired_width.unwrap_or(390);
+    let plan = tauri::async_runtime::spawn_blocking(move || probe_desktop_wechat_snap(width))
+        .await
+        .unwrap_or_else(|_| weslack_core::window_tracker::compute_sidecar_snap(
+            None,
+            false,
+            weslack_core::models::Rect { x: 0, y: 25, width: 1512, height: 945 },
+            width,
+            6,
+            false,
+            "macos-ax-window-observer",
+        ));
     if plan.target_detected {
-        if plan.should_show_sidecar {
-            let _ = window.set_position(LogicalPosition::new(
-                plan.sidecar_rect.x as f64,
-                plan.sidecar_rect.y as f64,
-            ));
-            let _ = window.set_size(LogicalSize::new(
-                plan.sidecar_rect.width as f64,
-                plan.sidecar_rect.height as f64,
-            ));
-            let _ = window.show();
-        } else {
-            let _ = window.hide();
-        }
+        let win = window.clone();
+        let rect = plan.sidecar_rect.clone();
+        let show = plan.should_show_sidecar;
+        let _ = window.run_on_main_thread(move || {
+            if show {
+                let _ = win.set_position(LogicalPosition::new(rect.x as f64, rect.y as f64));
+                let _ = win.set_size(LogicalSize::new(rect.width as f64, rect.height as f64));
+                let _ = win.show();
+            } else {
+                let _ = win.hide();
+            }
+        });
     }
     plan
 }
@@ -198,26 +222,32 @@ pub fn run() {
                 .on_menu_event(move |app_handle, event| match event.id().as_ref() {
                     "tray_show" => show_main_window(app_handle),
                     "tray_patrol" => {
-                        let now_ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0);
+                        let app_bg = app_handle.clone();
                         let target_db = app_handle
                             .try_state::<SidecarAppState>()
                             .and_then(|s| s.db_path.lock().ok().map(|g| g.clone()))
                             .unwrap_or_else(|| PathBuf::from(".weslack-data/weslack.db"));
-                        if let Ok(report) = run_daemon_tick(&target_db, now_ts, true, true) {
-                            let _ = app_handle.emit(
-                                "weslack://proactive-delta",
-                                json!({
-                                    "proactive_rev": report.proactive_rev,
-                                    "pending_total": report.pending_total_count
-                                }),
-                            );
-                            macos_notify::set_dock_badge(report.pending_total_count);
-                            deliver_native_notifications(app_handle, &report.notifications);
-                        }
-                        show_main_window(app_handle);
+                        std::thread::spawn(move || {
+                            let now_ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            if let Ok(report) = run_daemon_tick(&target_db, now_ts, true, true) {
+                                let _ = app_bg.emit(
+                                    "weslack://proactive-delta",
+                                    json!({
+                                        "proactive_rev": report.proactive_rev,
+                                        "pending_total": report.pending_total_count
+                                    }),
+                                );
+                                macos_notify::set_dock_badge(report.pending_total_count);
+                                deliver_native_notifications(&app_bg, &report.notifications);
+                            }
+                            let app_show = app_bg.clone();
+                            let _ = app_bg.run_on_main_thread(move || {
+                                show_main_window(&app_show);
+                            });
+                        });
                     }
                     "tray_quit" => {
                         if let Some(state) = app_handle.try_state::<SidecarAppState>() {
