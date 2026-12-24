@@ -113,6 +113,13 @@ export function subscribeProactiveEvents(onDelta: () => void): () => void {
         });
     }
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      // Event listener already pushes live deltas; keep interval only as fallback when listen failed.
+      if (unlistenFn) {
+        return;
+      }
       onDelta();
     }, 15000);
     return () => {

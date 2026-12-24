@@ -7,11 +7,12 @@ import {
   type ReactElement,
   type RefObject,
 } from "react";
-import { IconCheck, IconClose, IconCopy, IconMore, IconUndo } from "../components/Icons";
+import { IconClose, IconCopy, IconMore } from "../components/Icons";
 import { printDossier } from "../lib/dossierExport";
 import { recordUxSignal } from "../lib/frictionTelemetry";
 import { attachDialogEnhancements } from "../lib/modernWebEnhancements";
 import type { PersonalBriefReport } from "../types";
+import { AppToaster, LiveMetricNumber } from "./primitives/index";
 
 export interface OverflowMenuItem {
   id: string;
@@ -30,18 +31,21 @@ export function ActionOverflowMenu({
 }): ReactElement | null {
   const detailsRef = useRef<HTMLDetailsElement | null>(null);
   const summaryRef = useRef<HTMLElement | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
+    if (!menuOpen) return;
     const onPointerDown = (ev: PointerEvent) => {
       const el = detailsRef.current;
       if (!el?.open) return;
       if (ev.target instanceof Node && !el.contains(ev.target)) {
         el.open = false;
+        setMenuOpen(false);
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, []);
+  }, [menuOpen]);
 
   if (items.length === 0) return null;
 
@@ -52,6 +56,7 @@ export function ActionOverflowMenu({
       ev.preventDefault();
       ev.stopPropagation();
       el.open = false;
+      setMenuOpen(false);
       summaryRef.current?.focus();
       return;
     }
@@ -76,7 +81,11 @@ export function ActionOverflowMenu({
   };
 
   return (
-    <details ref={detailsRef} className="overflow-menu">
+    <details
+      ref={detailsRef}
+      className="overflow-menu"
+      onToggle={(ev) => setMenuOpen(ev.currentTarget.open)}
+    >
       <summary
         ref={summaryRef}
         className="btn btn-compact overflow-menu-trigger"
@@ -125,23 +134,11 @@ export interface UndoToastItem {
 export function UndoToastRegion({
   toasts,
   modalOpen,
-  onDismiss,
 }: {
   toasts: UndoToastItem[];
   modalOpen: boolean;
-  onDismiss: (id: string) => void;
+  onDismiss?: (id: string) => void;
 }): ReactElement {
-  const [paused, setPaused] = useState(false);
-
-  useEffect(() => {
-    if (paused || modalOpen || toasts.length === 0) return;
-    const latest = toasts[toasts.length - 1];
-    const timer = window.setTimeout(() => {
-      onDismiss(latest.id);
-    }, 5200);
-    return () => window.clearTimeout(timer);
-  }, [toasts, paused, modalOpen, onDismiss]);
-
   const latestText = toasts.length > 0 ? toasts[toasts.length - 1].message : "";
 
   return (
@@ -149,52 +146,7 @@ export function UndoToastRegion({
       <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
         {latestText}
       </div>
-      {!modalOpen && toasts.length > 0 && (
-        <div
-          className="toast-region"
-          role="region"
-          aria-label="操作反馈通知"
-          data-testid="undo-toast-region"
-          onPointerEnter={() => setPaused(true)}
-          onPointerLeave={() => setPaused(false)}
-          onFocusCapture={() => setPaused(true)}
-          onBlurCapture={() => setPaused(false)}
-        >
-          {toasts.slice(-2).map((toast) => (
-            <div key={toast.id} className="toast-card">
-              <span className="toast-message">
-                <IconCheck size={16} />
-                <span>{toast.message}</span>
-              </span>
-              <div className="toast-actions">
-                {toast.onUndo && (
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    data-testid="toast-undo-btn"
-                    onClick={() => {
-                      recordUxSignal("undoSaves");
-                      toast.onUndo?.();
-                      onDismiss(toast.id);
-                    }}
-                  >
-                    <IconUndo size={16} />
-                    <span>{toast.undoLabel ?? "撤销"}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-compact"
-                  aria-label="关闭通知"
-                  onClick={() => onDismiss(toast.id)}
-                >
-                  <IconClose size={16} />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
+      <AppToaster modalOpen={modalOpen} />
     </>
   );
 }
@@ -371,15 +323,21 @@ export function StructuredBriefCard({
 
       <div className="structured-brief-grid">
         <div className="brief-metric">
-          <strong className="mono">{brief.urgent_commitments.length}</strong>
+          <strong>
+            <LiveMetricNumber value={brief.urgent_commitments.length} />
+          </strong>
           <span>优先承诺</span>
         </div>
         <div className="brief-metric">
-          <strong className="mono">{brief.pending_confirmations.length}</strong>
+          <strong>
+            <LiveMetricNumber value={brief.pending_confirmations.length} />
+          </strong>
           <span>待拍板任务</span>
         </div>
         <div className="brief-metric">
-          <strong className="mono">{brief.conflict_warnings.length}</strong>
+          <strong>
+            <LiveMetricNumber value={brief.conflict_warnings.length} />
+          </strong>
           <span>口径冲突</span>
         </div>
       </div>

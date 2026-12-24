@@ -336,3 +336,20 @@ export function connectorDisplayName(target: string): string {
       return target;
   }
 }
+
+export function humanizeProactiveDisplay(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(/\[Auto-Fork\s+[^\]]+\]/g, "[系统预警]")
+    .replace(/\[[A-Z]{2,6}告警\]/g, "[采集提醒]")
+    .replace(/探针退化/g, "状态波动")
+    .replace(/\bdegraded\s*=\s*True\b/gi, "采集暂缓")
+    .replace(/\bdegraded\s*=\s*False\b/gi, "采集正常")
+    .replace(/\bweslack_running\s*=\s*True\b/gi, "应用运行中")
+    .replace(/\bweslack_running\s*=\s*False\b/gi, "应用未运行")
+    .replace(/\b[a-z][a-z0-9]*(?:\.[a-z][a-z0-9_]*){1,}\b(?=\s|\(|$|[,，])/g, (match) =>
+      match.includes("_") ? "系统自动检查项" : match,
+    )
+    .replace(/\(0:[^)]*\)/g, "（响应超时）")
+    .replace(/\b[a-z][a-z0-9_]*=(?:True|False|\d+)\b/g, "状态已记录");
+}

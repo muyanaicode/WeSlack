@@ -640,6 +640,8 @@ code,
   flex-direction: column;
   gap: var(--space-1);
   min-inline-size: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--control-height-lg) * 2);
 }
 
 .msg-highlighted {
@@ -812,7 +814,6 @@ dialog.modal-sheet:modal {
 
 dialog.modal-sheet::backdrop {
   background-color: var(--color-backdrop);
-  backdrop-filter: blur(var(--backdrop-blur));
   overflow: hidden;
   overscroll-behavior: contain;
 }
@@ -1226,6 +1227,8 @@ dialog.modal-sheet::backdrop {
   cursor: pointer;
   text-align: start;
   min-inline-size: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--control-height-lg) * 2);
   transition:
     background-color var(--motion-duration) var(--motion-ease),
     border-color var(--motion-duration) var(--motion-ease);
@@ -1360,6 +1363,8 @@ dialog.modal-sheet::backdrop {
   border-radius: var(--radius-sm);
   background-color: var(--color-bg);
   min-inline-size: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--control-height-lg) * 2);
 }
 
 .span-msg-body {
@@ -1400,7 +1405,6 @@ dialog.modal-sheet::backdrop {
   place-items: center;
   padding: var(--space-4);
   background-color: var(--color-backdrop);
-  backdrop-filter: blur(var(--backdrop-blur));
 }
 
 .onboarding-card {
@@ -1664,6 +1668,8 @@ dialog.modal-sheet::backdrop {
   color: var(--color-text);
   text-align: start;
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--control-height-lg) * 2);
 }
 
 .agent-chat-item:hover {
@@ -1729,6 +1735,8 @@ dialog.modal-sheet::backdrop {
   border-radius: var(--radius-md);
   border: var(--border-hairline) solid var(--color-border);
   background-color: var(--color-surface-subtle);
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--control-height-lg) * 2);
 }
 
 .agent-turn-user {
@@ -1952,6 +1960,13 @@ dialog.modal-sheet::backdrop {
   border: var(--border-hairline) solid var(--color-border);
   background-color: var(--color-surface);
   min-inline-size: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--space-8) * 5);
+}
+
+.memory-card:focus-within,
+.memory-card:has(.overflow-menu[open]) {
+  content-visibility: visible;
 }
 
 .memory-card-pinned {
@@ -2026,7 +2041,14 @@ dialog.modal-sheet::backdrop {
   border: var(--border-hairline) solid var(--color-border);
   background-color: var(--color-surface);
   min-inline-size: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--space-8) * 5);
   transition: border-color var(--motion-duration) var(--motion-ease);
+}
+
+.decision-card:focus-within,
+.decision-card:has(.overflow-menu[open]) {
+  content-visibility: visible;
 }
 
 .decision-card.is-kb-focused {
@@ -2179,6 +2201,8 @@ dialog.modal-sheet::backdrop {
   color: var(--color-text);
   text-align: start;
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--control-height-lg) * 2);
 }
 
 .cmd-palette-item.is-selected {
@@ -2406,7 +2430,14 @@ dialog.modal-sheet::backdrop {
   border: var(--border-hairline) solid var(--color-border);
   background-color: var(--color-surface-subtle);
   min-inline-size: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--control-height-lg) * 2);
   transition: border-color var(--motion-duration) var(--motion-ease);
+}
+
+.settings-session-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--control-height-lg) * 2);
 }
 
 .wechat-reminder-row.is-urgent {

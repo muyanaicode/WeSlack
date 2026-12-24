@@ -16,8 +16,20 @@
     "test": "node scripts/lint-invariants.mjs && node scripts/lint-invariants.mjs --selftest && tsc --noEmit && node --test tests/frontend-rpc.test.mjs tests/proactive-agent.test.mjs tests/virtual-channels.test.mjs tests/personal-agent.test.mjs tests/china-ecosystem-2026.test.mjs tests/ux-commercial-grade.test.mjs tests/macos-local-and-pod.test.mjs tests/landing-page-gate.test.mjs tests/chief-of-staff-agent.test.mjs tests/zapflow-100x-pick.test.mjs && npm run verify:d041"
   },
   "dependencies": {
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@dnd-kit/utilities": "^3.2.2",
+    "@floating-ui/react": "^0.27.20",
+    "@number-flow/react": "^0.6.2",
+    "@tanstack/react-table": "^9.3.7",
+    "cmdk": "^1.1.1",
+    "embla-carousel-react": "^8.6.0",
+    "input-otp": "^1.5.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-day-picker": "^10.0.3",
+    "react-dom": "^19.0.0",
+    "react-dropzone": "^20.2.3",
+    "sonner": "^2.0.8"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",

@@ -47,7 +47,7 @@ export const HELP_BUNDLES: Record<"zh" | "en", HelpBundle> = {
       {
         code: "ERR_WEBHOOK_DELIVERY_FAILED",
         title: "外部连接器推送未送达",
-        fix: "打开「设置」核对飞书、企业微信、钉钉或 Notion 的 HTTPS Webhook 地址，保存后重试推送。"
+        fix: "打开「设置」核对飞书、企业微信、钉钉或 Notion 的消息推送地址，保存后重试推送。"
       }
     ]
   },
@@ -85,7 +85,7 @@ export const HELP_BUNDLES: Record<"zh" | "en", HelpBundle> = {
       {
         code: "ERR_WEBHOOK_DELIVERY_FAILED",
         title: "External connector delivery failed",
-        fix: "Verify your Feishu, WeCom, DingTalk, or Notion HTTPS Webhook URL in Settings and retry pushing the item."
+        fix: "Verify your Feishu, WeCom, DingTalk, or Notion message push address in Settings and retry pushing the item."
       }
     ]
   }
