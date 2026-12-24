@@ -47,6 +47,7 @@ import type {
   SheetJourneyView,
 } from "../features/MemorySheet360Dialog";
 import type { ConfirmDialogState, UndoToastItem } from "../ui/Primitives";
+import { dismissAllToasts, notifyToast } from "../ui/primitives/index";
 import type {
   ActionTodo,
   AgentChat,
@@ -239,12 +240,18 @@ export function useWeSlackState() {
     githubUrl: string;
   } | null>(null);
 
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [helpOpen, setHelpOpen] = useState<boolean>(false);
+  const [cloudOpen, setCloudOpen] = useState<boolean>(false);
+  const [commandOpen, setCommandOpen] = useState<boolean>(false);
+  const [pairingOpen, setPairingOpen] = useState<boolean>(false);
   const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
   const helpDialogRef = useRef<HTMLDialogElement | null>(null);
   const cloudDialogRef = useRef<HTMLDialogElement | null>(null);
   const commandDialogRef = useRef<HTMLDialogElement | null>(null);
   const confirmDialogRef = useRef<HTMLDialogElement | null>(null);
   const sheetDialogRef = useRef<HTMLDialogElement | null>(null);
+  const pairingDialogRef = useRef<HTMLDialogElement | null>(null);
   const draftsRef = useRef<Record<string, string>>(loadPersistedDrafts());
   const sendLockRef = useRef(createSendLock());
   const activeChatIdRef = useRef<string>("chat-chief-of-staff");
@@ -255,6 +262,16 @@ export function useWeSlackState() {
   const providerFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const archiveTimerRef = useRef<number | undefined>(undefined);
+  const materialTimerRef = useRef<number | undefined>(undefined);
+  const countersInFlightRef = useRef<Promise<void> | null>(null);
+  const countersDirtyRef = useRef<boolean>(false);
+  const proactiveInFlightRef = useRef<Promise<void> | null>(null);
+  const proactiveDirtyRef = useRef<boolean>(false);
+  const channelsDirtyRef = useRef<boolean>(false);
+  const hiddenSyncDirtyRef = useRef<boolean>(false);
+  const turnsInFlightRef = useRef<boolean>(false);
+  const tabRef = useRef<ActiveTab>(tab);
+  tabRef.current = tab;
 
   const pushToast = useCallback(
     (message: string, undo?: { label?: string; onUndo: () => void }) => {
@@ -263,12 +280,22 @@ export function useWeSlackState() {
         ...prev.slice(-3),
         { id, message, undoLabel: undo?.label, onUndo: undo?.onUndo },
       ]);
+      notifyToast(message, {
+        undoLabel: undo?.label,
+        onUndo: undo?.onUndo
+          ? () => {
+              undo.onUndo();
+              setToasts((prev) => prev.filter((t) => t.id !== id));
+            }
+          : undefined,
+      });
     },
     [],
   );
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+    dismissAllToasts();
   }, []);
 
   const requestConfirm = useCallback((cfg: ConfirmDialogState) => {
@@ -286,10 +313,27 @@ export function useWeSlackState() {
 
   const openCommandPalette = useCallback(() => {
     setTelemetry(recordUxSignal("cmdKOpens"));
+    setCommandOpen(true);
     if (commandDialogRef.current && !commandDialogRef.current.open) {
       commandDialogRef.current.showModal();
     }
   }, []);
+
+  const openPairingDialog = useCallback(() => {
+    setPairingOpen(true);
+    if (pairingDialogRef.current && !pairingDialogRef.current.open) {
+      pairingDialogRef.current.showModal();
+    }
+  }, []);
+
+  const anyModalOpen =
+    settingsOpen ||
+    helpOpen ||
+    cloudOpen ||
+    commandOpen ||
+    pairingOpen ||
+    Boolean(sheetProfileId) ||
+    Boolean(confirmState);
 
   const isAnyModalOpen = () =>
     Boolean(
@@ -298,7 +342,8 @@ export function useWeSlackState() {
         cloudDialogRef.current?.open ||
         commandDialogRef.current?.open ||
         confirmDialogRef.current?.open ||
-        sheetDialogRef.current?.open,
+        sheetDialogRef.current?.open ||
+        pairingDialogRef.current?.open,
     );
 
   const familySessionIds = useMemo(() => {
@@ -312,11 +357,18 @@ export function useWeSlackState() {
     return ids;
   }, [sessions, agentChats]);
 
+  const familySessionKey = useMemo(
+    () => Array.from(familySessionIds).sort().join("\0"),
+    [familySessionIds],
+  );
+  const lastSavedFamilyKeyRef = useRef<string | null>(null);
   const familySessionIdsRef = useRef<ReadonlySet<string>>(familySessionIds);
   useEffect(() => {
     familySessionIdsRef.current = familySessionIds;
+    if (lastSavedFamilyKeyRef.current === familySessionKey) return;
+    lastSavedFamilyKeyRef.current = familySessionKey;
     savePersistedDrafts(draftsRef.current, familySessionIds);
-  }, [familySessionIds]);
+  }, [familySessionKey, familySessionIds]);
 
   useEffect(() => {
     activeChatIdRef.current = activeChatId;
@@ -397,12 +449,27 @@ export function useWeSlackState() {
   );
 
   const refreshUnifiedCounters = useCallback(async () => {
-    const res = await callBackendRpc<UnifiedCounters>("unified_counters", {});
-    if (res.ok) {
-      setUnifiedCounters(res.data);
-    } else {
-      console.warn("[WeSlack] unified_counters refresh skipped:", res.error.error_code);
+    if (countersInFlightRef.current) {
+      countersDirtyRef.current = true;
+      return countersInFlightRef.current;
     }
+    const run = (async () => {
+      try {
+        do {
+          countersDirtyRef.current = false;
+          const res = await callBackendRpc<UnifiedCounters>("unified_counters", {});
+          if (res.ok) {
+            setUnifiedCounters(res.data);
+          } else {
+            console.warn("[WeSlack] unified_counters refresh skipped:", res.error.error_code);
+          }
+        } while (countersDirtyRef.current);
+      } finally {
+        countersInFlightRef.current = null;
+      }
+    })();
+    countersInFlightRef.current = run;
+    return run;
   }, []);
 
   useEffect(() => {
@@ -426,10 +493,33 @@ export function useWeSlackState() {
   }, []);
 
   useEffect(() => {
+    const watchDialog = (
+      dialog: HTMLDialogElement | null,
+      setter: (open: boolean) => void,
+    ) => {
+      if (!dialog) return () => {};
+      setter(dialog.open);
+      const observer = new MutationObserver(() => setter(dialog.open));
+      observer.observe(dialog, { attributes: true, attributeFilter: ["open"] });
+      const onClose = () => setter(false);
+      dialog.addEventListener("close", onClose);
+      return () => {
+        observer.disconnect();
+        dialog.removeEventListener("close", onClose);
+      };
+    };
     const cleanSettings = attachDialogEnhancements(settingsDialogRef.current);
     const cleanHelp = attachDialogEnhancements(helpDialogRef.current);
     const cleanCloud = attachDialogEnhancements(cloudDialogRef.current);
+    const unwatch = [
+      watchDialog(settingsDialogRef.current, setSettingsOpen),
+      watchDialog(helpDialogRef.current, setHelpOpen),
+      watchDialog(cloudDialogRef.current, setCloudOpen),
+      watchDialog(commandDialogRef.current, setCommandOpen),
+      watchDialog(pairingDialogRef.current, setPairingOpen),
+    ];
     return () => {
+      for (const fn of unwatch) fn();
       cleanSettings();
       cleanHelp();
       cleanCloud();
@@ -552,33 +642,12 @@ export function useWeSlackState() {
       setHighlightedMessageIds(new Set(d.clusters[0].message_ids));
     }
     if (params.get("modal") === "cloud" && cloudDialogRef.current && !cloudDialogRef.current.open) {
+      setCloudOpen(true);
       cloudDialogRef.current.showModal();
     }
   };
 
-  const refreshProactiveFeedSilent = async () => {
-    const res = await callBackendRpc<{
-      items: ProactiveItem[];
-      agent_tasks?: AgentTask[];
-      daemon_status: DaemonRuntimeStatus;
-    }>("list_proactive_feed", { include_resolved: false });
-    if (res.ok) {
-      setProactiveItems(res.data.items);
-      setDaemonStatus(res.data.daemon_status);
-      if (Array.isArray(res.data.agent_tasks)) {
-        setAgentTasks(res.data.agent_tasks);
-      }
-      const nowTs = Date.now() / 1000;
-      setTodayEvents(
-        res.data.items
-          .filter(
-            (item) =>
-              nowTs - (item.notified_at_ts ?? item.created_at_ts) < 86400 &&
-              (item.priority === "p0_urgent" || item.priority === "p1_important"),
-          )
-          .slice(0, 10),
-      );
-    }
+  const refreshChannelsSilent = useCallback(async () => {
     const chRes = await callBackendRpc<{
       channels: VirtualChannel[];
       last_channel_op?: ChannelBindOp | null;
@@ -586,15 +655,83 @@ export function useWeSlackState() {
     if (chRes.ok) {
       setChannels(chRes.data.channels);
       setLastChannelOp(chRes.data.last_channel_op ?? null);
+      channelsDirtyRef.current = false;
     }
-  };
+  }, []);
+
+  const refreshProactiveFeedSilent = useCallback(async () => {
+    if (proactiveInFlightRef.current) {
+      proactiveDirtyRef.current = true;
+      return proactiveInFlightRef.current;
+    }
+    const run = (async () => {
+      try {
+        do {
+          proactiveDirtyRef.current = false;
+          const res = await callBackendRpc<{
+            items: ProactiveItem[];
+            agent_tasks?: AgentTask[];
+            daemon_status: DaemonRuntimeStatus;
+          }>("list_proactive_feed", { include_resolved: false });
+          if (res.ok) {
+            setProactiveItems(res.data.items);
+            setDaemonStatus(res.data.daemon_status);
+            if (Array.isArray(res.data.agent_tasks)) {
+              setAgentTasks(res.data.agent_tasks);
+            }
+            const nowTs = Date.now() / 1000;
+            setTodayEvents(
+              res.data.items
+                .filter(
+                  (item) =>
+                    nowTs - (item.notified_at_ts ?? item.created_at_ts) < 86400 &&
+                    (item.priority === "p0_urgent" || item.priority === "p1_important"),
+                )
+                .slice(0, 10),
+            );
+          }
+          if (tabRef.current === "channels") {
+            await refreshChannelsSilent();
+          } else {
+            channelsDirtyRef.current = true;
+          }
+        } while (proactiveDirtyRef.current);
+      } finally {
+        proactiveInFlightRef.current = null;
+      }
+    })();
+    proactiveInFlightRef.current = run;
+    return run;
+  }, [refreshChannelsSilent]);
+
+  useEffect(() => {
+    if (tab === "channels" && channelsDirtyRef.current && !document.hidden) {
+      void refreshChannelsSilent();
+    }
+  }, [tab, refreshChannelsSilent]);
 
   useEffect(() => {
     void loadBootstrap(true);
     const unsub = subscribeProactiveEvents(() => {
+      if (document.hidden) {
+        hiddenSyncDirtyRef.current = true;
+        channelsDirtyRef.current = true;
+        return;
+      }
       void refreshProactiveFeedSilent();
       emitLiveSync(["proactive", "tasks", "channels"]);
     });
+    const onVisibilityChange = () => {
+      if (document.hidden) return;
+      if (hiddenSyncDirtyRef.current) {
+        hiddenSyncDirtyRef.current = false;
+        void refreshProactiveFeedSilent();
+        emitLiveSync(["proactive", "tasks", "channels"]);
+      } else if (tabRef.current === "channels" && channelsDirtyRef.current) {
+        void refreshChannelsSilent();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     const unsubNotify = subscribeNotificationPayloads(
       (notes) => {
         void refreshProactiveFeedSilent();
@@ -622,6 +759,7 @@ export function useWeSlackState() {
       },
     );
     return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       unsub();
       unsubNotify();
     };
@@ -645,45 +783,66 @@ export function useWeSlackState() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const loadAgentTurns = async (chatId: string) => {
+  const loadAgentTurns = useCallback(async (chatId: string) => {
     if (!chatId) {
       setAgentTurns([]);
       return;
     }
-    const res = await callBackendRpc<{
-      chat: AgentChat | null;
-      turns: AgentChatTurn[];
-      always_allowed?: string[];
-    }>("agent_chat_turns", { chat_id: chatId });
-    if (!res.ok) return;
-    setAgentTurns(res.data.turns);
-    setAgentAlwaysAllowed(res.data.always_allowed ?? []);
-    if (res.data.chat) {
-      setAgentChats((prev) =>
-        prev.some((c) => c.chat_id === res.data.chat?.chat_id)
-          ? prev.map((c) => (c.chat_id === res.data.chat?.chat_id ? (res.data.chat as AgentChat) : c))
-          : [res.data.chat as AgentChat, ...prev],
-      );
+    if (turnsInFlightRef.current) return;
+    turnsInFlightRef.current = true;
+    try {
+      const res = await callBackendRpc<{
+        chat: AgentChat | null;
+        turns: AgentChatTurn[];
+        always_allowed?: string[];
+      }>("agent_chat_turns", { chat_id: chatId });
+      if (!res.ok) return;
+      setAgentTurns(res.data.turns);
+      setAgentAlwaysAllowed(res.data.always_allowed ?? []);
+      if (res.data.chat) {
+        setAgentChats((prev) =>
+          prev.some((c) => c.chat_id === res.data.chat?.chat_id)
+            ? prev.map((c) => (c.chat_id === res.data.chat?.chat_id ? (res.data.chat as AgentChat) : c))
+            : [res.data.chat as AgentChat, ...prev],
+        );
+      }
+    } finally {
+      turnsInFlightRef.current = false;
     }
-  };
+  }, []);
+
+  const hasRunningTurn = useMemo(
+    () => agentTurns.some((t) => t.role === "agent" && t.status === "running"),
+    [agentTurns],
+  );
 
   useEffect(() => {
     if (tab !== "agent" || !activeChatId) return;
-    const running = agentTurns.some((t) => t.role === "agent" && t.status === "running");
-    const timer = window.setInterval(() => void loadAgentTurns(activeChatId), running ? 4000 : 20000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void loadAgentTurns(activeChatId);
+    }, hasRunningTurn ? 4000 : 20000);
     return () => window.clearInterval(timer);
-  }, [tab, activeChatId, agentTurns]);
+  }, [tab, activeChatId, hasRunningTurn, loadAgentTurns]);
 
-  const handleRefreshAgentTasks = async () => {
+  const handleRefreshAgentTasks = useCallback(async () => {
     const res = await callBackendRpc<{ tasks: AgentTask[] }>("agent_tasks", {});
     if (res.ok) setAgentTasks(res.data.tasks);
-  };
+  }, []);
+
+  const hasRunningTask = useMemo(
+    () => agentTasks.some((t) => t.status === "running"),
+    [agentTasks],
+  );
 
   useEffect(() => {
-    if (!agentTasks.some((t) => t.status === "running")) return;
-    const timer = window.setInterval(() => void handleRefreshAgentTasks(), 8000);
+    if (!hasRunningTask) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void handleRefreshAgentTasks();
+    }, 8000);
     return () => window.clearInterval(timer);
-  }, [agentTasks]);
+  }, [hasRunningTask, handleRefreshAgentTasks]);
 
   const decisionItems = useMemo(
     () =>
@@ -862,10 +1021,42 @@ export function useWeSlackState() {
   };
 
   // Global keyboard workflows: Cmd+K floating palette, Cmd+\ sidecar toggle, Cmd+1..3, Cmd+Z undo, j/k/e/Cmd+Enter
+  const keydownCtxRef = useRef({
+    shellMode,
+    tab,
+    agentSubView,
+    focusItems,
+    focusedDecisionIdx,
+    toasts,
+    updateShellMode,
+    openCommandPalette,
+    dismissToast,
+    handleApproveAgentTask,
+    handleStageAgentHandoff,
+    handleCompleteAgentTask,
+    handleActProactiveItem,
+  });
+  keydownCtxRef.current = {
+    shellMode,
+    tab,
+    agentSubView,
+    focusItems,
+    focusedDecisionIdx,
+    toasts,
+    updateShellMode,
+    openCommandPalette,
+    dismissToast,
+    handleApproveAgentTask,
+    handleStageAgentHandoff,
+    handleCompleteAgentTask,
+    handleActProactiveItem,
+  };
+
   useEffect(() => {
     const tabOrder: ActiveTab[] = ["agent", "channels", "memory"];
     const onGlobalKeyDown = (ev: globalThis.KeyboardEvent) => {
       if (ev.isComposing || ev.altKey) return;
+      const ctx = keydownCtxRef.current;
       const modalOpen = isAnyModalOpen();
       const key = ev.key.toLowerCase();
 
@@ -874,7 +1065,7 @@ export function useWeSlackState() {
         if (commandDialogRef.current?.open) {
           commandDialogRef.current.close();
         } else if (!modalOpen) {
-          openCommandPalette();
+          ctx.openCommandPalette();
         }
         return;
       }
@@ -883,7 +1074,7 @@ export function useWeSlackState() {
 
       if ((ev.metaKey || ev.ctrlKey) && ev.key === "\\") {
         ev.preventDefault();
-        updateShellMode(shellMode === "sidecar" ? "studio" : "sidecar");
+        ctx.updateShellMode(ctx.shellMode === "sidecar" ? "studio" : "sidecar");
         return;
       }
 
@@ -897,13 +1088,13 @@ export function useWeSlackState() {
       );
       if (inEditable) return;
 
-      if ((ev.metaKey || ev.ctrlKey) && key === "z" && toasts.length > 0) {
-        const latestUndo = toasts.findLast((t) => t.onUndo);
+      if ((ev.metaKey || ev.ctrlKey) && key === "z" && ctx.toasts.length > 0) {
+        const latestUndo = ctx.toasts.findLast((t) => t.onUndo);
         if (latestUndo?.onUndo) {
           ev.preventDefault();
           setTelemetry(recordUxSignal("undoSaves"));
           latestUndo.onUndo();
-          dismissToast(latestUndo.id);
+          ctx.dismissToast(latestUndo.id);
           return;
         }
       }
@@ -916,45 +1107,46 @@ export function useWeSlackState() {
           setContextExpanded(false);
           return;
         }
-        if (ev.key === "Enter" && tab === "agent" && agentSubView === "inbox") {
-          const item = focusItems[focusedDecisionIdx];
+        if (ev.key === "Enter" && ctx.tab === "agent" && ctx.agentSubView === "inbox") {
+          const item = ctx.focusItems[ctx.focusedDecisionIdx];
           if (!item) return;
           ev.preventDefault();
           if (item.task?.status === "proposed") {
-            void handleApproveAgentTask(item.task.task_id);
+            void ctx.handleApproveAgentTask(item.task.task_id);
           } else if (item.suggestedReply) {
-            void handleStageAgentHandoff("copy_reply", item.suggestedReply, undefined, true);
+            void ctx.handleStageAgentHandoff("copy_reply", item.suggestedReply, undefined, true);
           } else if (item.task) {
-            void handleCompleteAgentTask(item.task.task_id);
+            void ctx.handleCompleteAgentTask(item.task.task_id);
           } else if (item.proactive) {
-            void handleActProactiveItem(item.proactive.item_id, "done");
+            void ctx.handleActProactiveItem(item.proactive.item_id, "done");
           }
           return;
         }
         return;
       }
 
-      if (tab === "agent" && agentSubView === "inbox" && focusItems.length > 0) {
+      if (ctx.tab === "agent" && ctx.agentSubView === "inbox" && ctx.focusItems.length > 0) {
         if (key === "j") {
           ev.preventDefault();
           setTelemetry(recordUxSignal("keyboardNavSteps"));
-          setFocusedDecisionIdx((prev) => (prev + 1) % focusItems.length);
+          setFocusedDecisionIdx((prev) => (prev + 1) % ctx.focusItems.length);
         } else if (key === "k") {
           ev.preventDefault();
           setTelemetry(recordUxSignal("keyboardNavSteps"));
-          setFocusedDecisionIdx((prev) => (prev - 1 + focusItems.length) % focusItems.length);
+          setFocusedDecisionIdx(
+            (prev) => (prev - 1 + ctx.focusItems.length) % ctx.focusItems.length,
+          );
         } else if (key === "e") {
           ev.preventDefault();
-          const item = focusItems[focusedDecisionIdx];
-          if (item?.task) void handleCompleteAgentTask(item.task.task_id);
-          else if (item?.proactive) void handleActProactiveItem(item.proactive.item_id, "done");
+          const item = ctx.focusItems[ctx.focusedDecisionIdx];
+          if (item?.task) void ctx.handleCompleteAgentTask(item.task.task_id);
+          else if (item?.proactive) void ctx.handleActProactiveItem(item.proactive.item_id, "done");
         }
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shellMode, tab, agentSubView, decisionItems, focusedDecisionIdx, toasts]);
+  }, []);
 
   const handleScanAll = async () => {
     setBusyAction("scan-all");
@@ -1463,7 +1655,11 @@ export function useWeSlackState() {
     selectedPlanId, setSelectedPlanId, waitlistEmail, setWaitlistEmail, waitlistScenario,
     setWaitlistScenario, waitlistConsent, setWaitlistConsent, waitlistResult, setWaitlistResult,
     settingsDialogRef, helpDialogRef, cloudDialogRef, commandDialogRef, confirmDialogRef,
+    pairingDialogRef, openPairingDialog,
+    settingsOpen, setSettingsOpen, helpOpen, setHelpOpen, cloudOpen, setCloudOpen,
+    commandOpen, setCommandOpen, pairingOpen, setPairingOpen, anyModalOpen,
     waitlistEmailRef, pasteFormRef, pasteTextRef, providerFieldsetRef, searchInputRef, archiveTimerRef,
+    materialTimerRef,
     decisionItems, onboardingAhaCard, isAnyModalOpen, openCommandPalette, loadBootstrap,
     handleScanAll, handleSelectChannel, handleCreateChannel, handleConfirmProposedChannel,
     handleAssignSpanChannel, handleSplitSpan, handleAddAnchor, handleDeleteAnchor,

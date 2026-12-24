@@ -20,6 +20,7 @@ import {
   type ConfirmDialogState,
   type OverflowMenuItem,
 } from "../ui/Primitives";
+import { MediaPreviewCarousel } from "../ui/primitives/index";
 
 export type SheetCommitmentKind =
   | "preference"
@@ -663,14 +664,15 @@ export function MemorySheet360Dialog({
 
                 {profile.recent_files.length > 0 && (
                   <section className="field-group">
-                    <span className="field-label">最近关联资料</span>
-                    <ul className="decision-box">
-                      {profile.recent_files.map((file, idx) => (
-                        <li key={`file-${idx}`} className="decision-item mono">
-                          {file}
-                        </li>
-                      ))}
-                    </ul>
+                    <MediaPreviewCarousel
+                      ariaLabel="最近关联资料"
+                      slides={profile.recent_files.map((file, idx) => ({
+                        id: `${profile.memory_id}-file-${idx}`,
+                        title: file.split(/[\\/]/).pop() || file,
+                        kindLabel: "关联资料",
+                        subtitle: file,
+                      }))}
+                    />
                   </section>
                 )}
               </div>

@@ -1,9 +1,10 @@
-import type { ReactElement } from "react";
+import { memo, type ReactElement } from "react";
 import { IconBell, IconCheck, IconCopy } from "../components/Icons";
-import { formatDateTimeShort, proactiveKindLabel } from "../lib/formatters";
+import { formatDateTimeShort, humanizeProactiveDisplay, proactiveKindLabel } from "../lib/formatters";
+import { LiveMetricNumber } from "../ui/primitives/index";
 import type { ProactiveItem } from "../types";
 
-export function WeChatRemindersStrip({
+export const WeChatRemindersStrip = memo(function WeChatRemindersStrip({
   items,
   highlightedItemId,
   busyAction,
@@ -39,7 +40,9 @@ export function WeChatRemindersStrip({
         <div className="wechat-reminders-title-row">
           <IconBell size={16} />
           <h3 className="card-title">微信实时提醒</h3>
-          <span className="count-pill">{items.length}</span>
+          <span className="count-pill">
+            <LiveMetricNumber value={items.length} ariaLabel={`实时提醒 ${items.length} 条`} />
+          </span>
         </div>
         <button
           type="button"
@@ -84,8 +87,8 @@ export function WeChatRemindersStrip({
                     {formatDateTimeShort(ts)}
                   </span>
                 </div>
-                <p className="wechat-reminder-title">{item.title}</p>
-                {excerpt && <p className="muted-copy wechat-reminder-excerpt">{excerpt}</p>}
+                <p className="wechat-reminder-title">{humanizeProactiveDisplay(item.title)}</p>
+                {excerpt && <p className="muted-copy wechat-reminder-excerpt">{humanizeProactiveDisplay(excerpt)}</p>}
                 <div className="wechat-reminder-actions">
                   {reply ? (
                     <button
@@ -130,4 +133,4 @@ export function WeChatRemindersStrip({
       )}
     </section>
   );
-}
+});

@@ -1,27 +1,10 @@
-import type { FormEvent, ReactElement } from "react";
-import {
-  IconChevronDown,
-  IconClose,
-  IconHash,
-  IconLock,
-  IconPlus,
-  IconRefresh,
-  IconSearch,
-  IconUndo,
-} from "../components/Icons";
-import {
-  anchorTypeLabel,
-  channelKindLabel,
-  formatClock,
-  formatDateTimeShort,
-  laneMeta,
-  richCardBadgeLabel,
-  TRIAGE_INBOX_CHANNEL_ID,
-  type ChannelSubView,
-  type ShellMode,
-} from "../lib/formatters";
+import { memo, useDeferredValue, useMemo, useState, type FormEvent, type ReactElement } from "react";
+import { IconChevronDown, IconClose, IconHash, IconLock, IconPlus, IconRefresh, IconSearch, IconUndo } from "../components/Icons";
+import { anchorTypeLabel, channelKindLabel, formatClock, formatDateTimeShort, laneMeta, richCardBadgeLabel, TRIAGE_INBOX_CHANNEL_ID, type ChannelSubView, type ShellMode } from "../lib/formatters";
 import { ActionOverflowMenu, type OverflowMenuItem } from "../ui/Primitives";
+import { MediaPreviewCarousel, SortableChannelList } from "../ui/primitives/index";
 import { VoiceClipPlayer } from "../ui/VoiceClipPlayer";
+import { applyChannelOrder, buildSpanMediaSlides, DEFAULT_VISIBLE_CHANNELS, loadChannelOrder, saveChannelOrder, sliceChannelsWithActive } from "./channelHelpers";
 import { ChannelTodosAndClusters } from "./ChannelTodosAndClusters";
 import type {
   ActionTodo,
@@ -37,7 +20,7 @@ import type {
   VirtualChannel,
 } from "../types";
 
-export function ChannelsView(props: {
+export const ChannelsView = memo(function ChannelsView(props: {
   shellMode: ShellMode;
   subView: ChannelSubView;
   onSubViewChange: (next: ChannelSubView) => void;
@@ -137,25 +120,30 @@ export function ChannelsView(props: {
     busyAction,
   } = props;
 
-  const activeChannel = channels.find((c) => c.channel_id === activeChannelId) ?? null;
-  const activeSession = sessions.find((s) => s.session_id === activeSessionId) ?? null;
-  const triageChannel = channels.find((c) => c.channel_id === TRIAGE_INBOX_CHANNEL_ID) ?? null;
-  const businessChannels = channels.filter(
-    (c) => c.channel_id !== TRIAGE_INBOX_CHANNEL_ID && c.kind !== "family_private",
+  const deferredChannelFilter = useDeferredValue(channelFilter);
+  const [channelOrder, setChannelOrder] = useState<string[]>(() => loadChannelOrder());
+  const [channelLimit, setChannelLimit] = useState(DEFAULT_VISIBLE_CHANNELS);
+  const [rawSessionsOpen, setRawSessionsOpen] = useState(false);
+
+  const activeChannel = useMemo(() => channels.find((c) => c.channel_id === activeChannelId) ?? null, [channels, activeChannelId]);
+  const activeSession = useMemo(() => sessions.find((s) => s.session_id === activeSessionId) ?? null, [sessions, activeSessionId]);
+  const triageChannel = useMemo(() => channels.find((c) => c.channel_id === TRIAGE_INBOX_CHANNEL_ID) ?? null, [channels]);
+  const businessChannels = useMemo(
+    () => channels.filter((c) => c.channel_id !== TRIAGE_INBOX_CHANNEL_ID && c.kind !== "family_private"),
+    [channels],
   );
-  const normFilter = channelFilter.trim().toLowerCase();
-  const matchesFilter = (ch: VirtualChannel): boolean => {
-    if (!normFilter) return true;
-    return (
-      ch.display_name.toLowerCase().includes(normFilter) ||
-      (ch.primary_domain?.toLowerCase().includes(normFilter) ?? false) ||
-      ch.anchors.some((a) => a.anchor_value.toLowerCase().includes(normFilter))
-    );
-  };
-  const customerChannels = channels.filter((c) => c.kind === "customer_deal" && matchesFilter(c));
-  const partnerChannels = channels.filter((c) => c.kind === "partner_ops" && matchesFilter(c));
-  const radarChannels = channels.filter((c) => c.kind === "topic_radar" && matchesFilter(c));
-  const familyChannels = channels.filter((c) => c.kind === "family_private" && matchesFilter(c));
+  const { customerChannels, partnerChannels, radarChannels, familyChannels } = useMemo(() => {
+    const q = deferredChannelFilter.trim().toLowerCase();
+    const match = (ch: VirtualChannel) =>
+      !q || ch.display_name.toLowerCase().includes(q) || (ch.primary_domain?.toLowerCase().includes(q) ?? false) || ch.anchors.some((a) => a.anchor_value.toLowerCase().includes(q));
+    return {
+      customerChannels: applyChannelOrder(channels.filter((c) => c.kind === "customer_deal" && match(c)), channelOrder),
+      partnerChannels: channels.filter((c) => c.kind === "partner_ops" && match(c)),
+      radarChannels: channels.filter((c) => c.kind === "topic_radar" && match(c)),
+      familyChannels: channels.filter((c) => c.kind === "family_private" && match(c)),
+    };
+  }, [channels, deferredChannelFilter, channelOrder]);
+  const mobileChannelOptions = useMemo(() => sliceChannelsWithActive(channels, DEFAULT_VISIBLE_CHANNELS, activeChannelId).visible, [channels, activeChannelId]);
 
   return (
     <div className="primary-column">
@@ -276,7 +264,7 @@ export function ChannelsView(props: {
                 value={activeChannelId}
                 onChange={(e) => props.onSelectChannel(e.target.value)}
               >
-                {channels.map((ch) => (
+                {mobileChannelOptions.map((ch) => (
                   <option key={ch.channel_id} value={ch.channel_id}>
                     #{ch.display_name}（{ch.span_count} 段）
                   </option>
@@ -320,6 +308,7 @@ export function ChannelsView(props: {
                     id="new-channel-name"
                     type="text"
                     required
+                    aria-label="新频道名称"
                     className="text-input"
                     placeholder="客户/项目频道名，如 枣阳军创"
                     value={newChannelName}
@@ -328,6 +317,7 @@ export function ChannelsView(props: {
                   <input
                     id="new-channel-domain"
                     type="text"
+                    aria-label="新频道关联主域名"
                     className="text-input"
                     placeholder="主域名（可选），如 zyjcxs.com"
                     value={newChannelDomain}
@@ -374,33 +364,46 @@ export function ChannelsView(props: {
                   ["机会雷达", radarChannels, false],
                   ["家人与至亲", familyChannels, true],
                 ] as const
-              ).map(([heading, list, isLock]) =>
-                list.length === 0 ? null : (
+              ).map(([heading, list, isLock]) => {
+                if (list.length === 0) return null;
+                const { visible, remaining } = sliceChannelsWithActive(list, channelLimit, activeChannelId);
+                return (
                   <div key={heading} className="channel-rail-group">
                     <span className="channel-rail-heading">{heading}</span>
-                    {list.map((ch) => (
-                      <button
-                        key={ch.channel_id}
-                        type="button"
-                        data-testid={`channel-nav-${ch.channel_id}`}
-                        className={`channel-nav-item ${
-                          activeChannelId === ch.channel_id ? "channel-nav-item-active" : ""
-                        }`}
-                        onClick={() => props.onSelectChannel(ch.channel_id)}
-                      >
-                        <span className="channel-nav-label">
-                          {isLock ? <IconLock size={16} /> : <IconHash size={16} />}
-                          <span>{ch.display_name}</span>
-                        </span>
+                    {heading === "客户与商机" && visible.length > 1 ? (
+                      <SortableChannelList
+                        items={visible.map((ch) => ({ id: ch.channel_id, label: ch.display_name, ch }))}
+                        ariaLabel="客户频道置顶排序"
+                        onReorder={(ids) => {
+                          const nextIds = [...ids, ...list.slice(visible.length).map((c) => c.channel_id)];
+                          setChannelOrder(nextIds);
+                          saveChannelOrder(nextIds);
+                        }}
+                        renderItem={({ ch }) => (
+                          <button type="button" data-testid={`channel-nav-${ch.channel_id}`} className={`channel-nav-item ${activeChannelId === ch.channel_id ? "channel-nav-item-active" : ""}`} onClick={() => props.onSelectChannel(ch.channel_id)}>
+                            <span className="channel-nav-label"><IconHash size={16} /><span>{ch.display_name}</span></span>
+                            <span className="count-pill">{ch.span_count}</span>
+                          </button>
+                        )}
+                      />
+                    ) : visible.map((ch) => (
+                      <button key={ch.channel_id} type="button" data-testid={`channel-nav-${ch.channel_id}`} className={`channel-nav-item ${activeChannelId === ch.channel_id ? "channel-nav-item-active" : ""}`} onClick={() => props.onSelectChannel(ch.channel_id)}>
+                        <span className="channel-nav-label">{isLock ? <IconLock size={16} /> : <IconHash size={16} />}<span>{ch.display_name}</span></span>
                         <span className="count-pill">{ch.span_count}</span>
                       </button>
                     ))}
+                    {remaining > 0 && (
+                      <button type="button" className="btn btn-compact" onClick={() => setChannelLimit((n) => n + DEFAULT_VISIBLE_CHANNELS)}>
+                        显示更多（剩余 {remaining} 条）
+                      </button>
+                    )}
                   </div>
-                ),
-              )}
+                );
+              })}
 
-              <details className="raw-details">
+              <details className="raw-details" onToggle={(e) => setRawSessionsOpen(e.currentTarget.open)}>
                 <summary className="raw-summary">原始微信会话与路由（{sessions.length}）</summary>
+                {rawSessionsOpen && (
                 <div className="form-stack">
                   <div className="select-wrap">
                     <select
@@ -444,6 +447,7 @@ export function ChannelsView(props: {
                     </div>
                   )}
                 </div>
+                )}
               </details>
             </aside>
           )}
@@ -562,6 +566,7 @@ export function ChannelsView(props: {
                       <input
                         id="anchor-value-input"
                         type="text"
+                        aria-label="锚点取值"
                         className="text-input"
                         placeholder="例如：zyjcxs.com / Grace Qian"
                         value={newAnchorValue}
@@ -673,6 +678,7 @@ export function ChannelsView(props: {
                             <input
                               id={`prop-name-${span.span_id}`}
                               type="text"
+                              aria-label="建议新建频道名称"
                               className="text-input"
                               value={proposalNames[span.span_id] ?? proposal.suggested_name}
                               onChange={(e) =>
@@ -721,6 +727,9 @@ export function ChannelsView(props: {
                       </ul>
                     ) : (
                       <div className="span-msg-list">
+                        {buildSpanMediaSlides(span).length > 0 && (
+                          <MediaPreviewCarousel slides={buildSpanMediaSlides(span)} ariaLabel="本段媒体与文件预览" />
+                        )}
                         {span.messages.map((msg, idx) => {
                           const richBadge = richCardBadgeLabel(msg.display_text);
                           return (
@@ -815,4 +824,4 @@ export function ChannelsView(props: {
       )}
     </div>
   );
-}
+});

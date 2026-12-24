@@ -62,15 +62,15 @@ export function OnboardingOverlay({
             <div className="onboarding-actions">
               <button
                 type="button"
-                className="btn btn-primary"
+                className={candidates.length === 0 ? "btn btn-primary" : "btn"}
                 disabled={busyAction === "onboarding-sync"}
                 onClick={onSyncSessions}
               >
-                {busyAction === "onboarding-sync" ? "扫描中" : "扫描本机微信"}
+                {busyAction === "onboarding-sync" ? "扫描中" : candidates.length === 0 ? "扫描本机微信" : "重新扫描"}
               </button>
               <button
                 type="button"
-                className="btn btn-primary"
+                className={candidates.length > 0 ? "btn btn-primary" : "btn"}
                 onClick={onBeginPick}
                 disabled={candidates.length === 0}
               >

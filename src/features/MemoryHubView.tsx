@@ -1,4 +1,4 @@
-import type { FormEvent, KeyboardEvent, ReactElement, RefObject } from "react";
+import { memo, useDeferredValue, useMemo, useState, type FormEvent, type KeyboardEvent, type ReactElement, type RefObject } from "react";
 import {
   IconChevronDown,
   IconCopy,
@@ -10,6 +10,7 @@ import {
 import { CIRCLE_META, type MemorySubView, type ShellMode } from "../lib/formatters";
 import { ActionOverflowMenu } from "../ui/Primitives";
 import { MemoryDeepAndSearch } from "./MemoryDeepAndSearch";
+import { MemoryLedgerTable } from "./MemoryLedgerTable";
 import type {
   AnalysisEntry,
   HybridSearchResponse,
@@ -20,7 +21,9 @@ import type {
   VirtualChannel,
 } from "../types";
 
-export function MemoryHubView(props: {
+const DEFAULT_VISIBLE_MEMORIES = 60;
+
+export const MemoryHubView = memo(function MemoryHubView(props: {
   shellMode: ShellMode;
   subView: MemorySubView;
   onSubViewChange: (next: MemorySubView) => void;
@@ -113,15 +116,27 @@ export function MemoryHubView(props: {
     totalIndexed,
     busyAction,
   } = props;
+  const [memoryViewMode, setMemoryViewMode] = useState<"cards" | "table">("cards");
+  const [memoryLimit, setMemoryLimit] = useState(DEFAULT_VISIBLE_MEMORIES);
+  const deferredMemoryQuery = useDeferredValue(memoryQuery);
+  const deferredMaterialQuery = useDeferredValue(props.materialQuery);
 
-  const filteredMemoryProfiles = memoryProfiles.filter((item) => {
-    if (memoryKindFilter !== "all" && item.kind !== memoryKindFilter) return false;
-    const q = memoryQuery.trim().toLowerCase();
-    if (!q) return true;
-    const hay =
-      `${item.title} ${item.subtitle} ${item.summary} ${item.manual_notes} ${item.key_facts.join(" ")} ${item.commitments.join(" ")}`.toLowerCase();
-    return hay.includes(q);
-  });
+  const filteredMemoryProfiles = useMemo(() => {
+    const q = deferredMemoryQuery.trim().toLowerCase();
+    return memoryProfiles.filter((item) => {
+      if (memoryKindFilter !== "all" && item.kind !== memoryKindFilter) return false;
+      if (!q) return true;
+      const hay =
+        `${item.title} ${item.subtitle} ${item.summary} ${item.manual_notes} ${item.key_facts.join(" ")} ${item.commitments.join(" ")}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [memoryProfiles, memoryKindFilter, deferredMemoryQuery]);
+
+  const visibleMemoryProfiles =
+    filteredMemoryProfiles.length > memoryLimit
+      ? filteredMemoryProfiles.slice(0, memoryLimit)
+      : filteredMemoryProfiles;
+  const remainingMemories = Math.max(0, filteredMemoryProfiles.length - visibleMemoryProfiles.length);
 
   return (
     <div className="primary-column">
@@ -213,15 +228,36 @@ export function MemoryHubView(props: {
           <section className="surface-card" data-testid="memory-profiles-panel">
             <div className="card-header">
               <h2 className="card-title">人物与事项长期记忆档案</h2>
-              <button
-                type="button"
-                className="btn btn-primary btn-compact"
-                disabled={busyAction === "memory-synth"}
-                onClick={props.onSynthesizeMemories}
-              >
-                <IconRefresh size={16} />
-                <span>{busyAction === "memory-synth" ? "合成中" : "从微信脉络刷新"}</span>
-              </button>
+              <div className="topbar-row">
+                <div className="ws-view-toggle" role="group" aria-label="切换展示方式">
+                  <button
+                    type="button"
+                    className={`pill-filter-btn ${memoryViewMode === "cards" ? "is-active" : ""}`}
+                    aria-pressed={memoryViewMode === "cards"}
+                    onClick={() => setMemoryViewMode("cards")}
+                  >
+                    卡片
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-filter-btn ${memoryViewMode === "table" ? "is-active" : ""}`}
+                    aria-pressed={memoryViewMode === "table"}
+                    data-testid="memory-view-table-btn"
+                    onClick={() => setMemoryViewMode("table")}
+                  >
+                    表格
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-compact"
+                  disabled={busyAction === "memory-synth"}
+                  onClick={props.onSynthesizeMemories}
+                >
+                  <IconRefresh size={16} />
+                  <span>{busyAction === "memory-synth" ? "合成中" : "从微信脉络刷新"}</span>
+                </button>
+              </div>
             </div>
             <div className="pill-filter-bar" role="group" aria-label="按记忆类型筛选">
               {(
@@ -280,6 +316,7 @@ export function MemoryHubView(props: {
                     id="new-mem-title"
                     type="text"
                     required
+                    aria-label="记忆档案名称"
                     className="text-input"
                     placeholder="名称，如：老陈 / 9-11月财税申报"
                     value={props.newMemTitle}
@@ -290,6 +327,7 @@ export function MemoryHubView(props: {
                   <input
                     id="new-mem-sub"
                     type="text"
+                    aria-label="身份或主题标签"
                     className="text-input"
                     placeholder="身份或主题标签（可选）"
                     value={props.newMemSubtitle}
@@ -298,6 +336,7 @@ export function MemoryHubView(props: {
                   <input
                     id="new-mem-notes"
                     type="text"
+                    aria-label="永久备注与偏好禁忌"
                     className="text-input"
                     placeholder="永久备注与偏好禁忌（分身必循）"
                     value={props.newMemNotes}
@@ -307,6 +346,7 @@ export function MemoryHubView(props: {
                 <input
                   id="new-mem-summary"
                   type="text"
+                  aria-label="背景或当前进展概括"
                   className="text-input"
                   placeholder="一句话概括背景或当前进展"
                   value={props.newMemSummary}
@@ -326,7 +366,15 @@ export function MemoryHubView(props: {
             </details>
           </section>
 
-          {filteredMemoryProfiles.length === 0 ? (
+          {memoryViewMode === "table" ? (
+            <section className="surface-card">
+              <MemoryLedgerTable
+                profiles={filteredMemoryProfiles}
+                onOpenSheet={props.onOpenMemorySheet}
+                onRefresh={props.onSynthesizeMemories}
+              />
+            </section>
+          ) : filteredMemoryProfiles.length === 0 ? (
             <section className="surface-card">
               <h3 className="card-title">
                 {memoryQuery.trim() || memoryKindFilter !== "all"
@@ -349,8 +397,9 @@ export function MemoryHubView(props: {
               )}
             </section>
           ) : (
-            <div className={shellMode === "sidecar" ? "primary-column" : "memory-grid"}>
-              {filteredMemoryProfiles.map((prof) => {
+            <>
+              <div className={shellMode === "sidecar" ? "primary-column" : "memory-grid"}>
+                {visibleMemoryProfiles.map((prof) => {
                 const isFamily = prof.circle === "family_inner";
                 const noteValue =
                   memoryNoteDrafts[prof.memory_id] !== undefined
@@ -418,6 +467,7 @@ export function MemoryHubView(props: {
                       <input
                         id={`mem-note-${prof.memory_id}`}
                         type="text"
+                        aria-label={`「${prof.title}」的永久备注或偏好`}
                         className="text-input memory-notes-input"
                         placeholder="添加永久备注或偏好（自动刷新永不覆盖）"
                         value={noteValue}
@@ -484,7 +534,19 @@ export function MemoryHubView(props: {
                   </article>
                 );
               })}
-            </div>
+              </div>
+              {remainingMemories > 0 && (
+                <div className="topbar-row">
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    onClick={() => setMemoryLimit((n) => n + DEFAULT_VISIBLE_MEMORIES)}
+                  >
+                    显示更多（剩余 {remainingMemories} 条）
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </>
       )}
@@ -517,9 +579,11 @@ export function MemoryHubView(props: {
                   <input
                     id="material-search-input"
                     type="search"
+                    aria-label="搜索随手资料"
                     className="text-input"
                     placeholder="按资料名、产品规格、案例或发送场景秒搜…"
                     value={props.materialQuery}
+                    aria-busy={props.materialQuery !== deferredMaterialQuery || undefined}
                     onChange={(e) => props.onSearchMaterials(e.target.value)}
                   />
                 </div>
@@ -541,6 +605,7 @@ export function MemoryHubView(props: {
                   <input
                     id="scan-dir-input"
                     type="text"
+                    aria-label="本地资料夹路径"
                     className="text-input mono"
                     placeholder="输入本地资料夹路径一键建索引，例如：~/Documents/对外资料"
                     value={props.scanDirInput}
@@ -559,6 +624,7 @@ export function MemoryHubView(props: {
                     id="mat-title-input"
                     type="text"
                     required
+                    aria-label="资料标题"
                     className="text-input"
                     placeholder="资料标题，如：2026 公司简介与核心案例集"
                     value={props.newMatTitle}
@@ -583,6 +649,7 @@ export function MemoryHubView(props: {
                   <input
                     id="mat-path-input"
                     type="text"
+                    aria-label="本地资料文件路径"
                     className="text-input mono"
                     placeholder="/Users/yourname/Documents/company-profile.pdf"
                     value={props.newMatFilePath}
@@ -591,6 +658,7 @@ export function MemoryHubView(props: {
                 )}
                 <textarea
                   id="mat-content-input"
+                  aria-label="配套发送话术或链接内容"
                   className="textarea-input"
                   placeholder="配套发送话术或链接内容"
                   value={props.newMatContent}
@@ -601,6 +669,7 @@ export function MemoryHubView(props: {
                     <input
                       id="mat-tags-input"
                       type="text"
+                      aria-label="资料匹配关键词"
                       className="text-input"
                       placeholder="匹配关键词：案例 报价 介绍"
                       value={props.newMatTags}
@@ -681,4 +750,4 @@ export function MemoryHubView(props: {
       )}
     </div>
   );
-}
+});

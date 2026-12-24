@@ -1,111 +1,117 @@
 import {
+  memo,
+  useDeferredValue,
   useEffect,
   useMemo,
-  useRef,
   useState,
-  type KeyboardEvent,
   type ReactElement,
   type RefObject,
 } from "react";
-import { IconClose, IconHash, IconSearch } from "../components/Icons";
 import { callBackendRpc } from "../lib/bridge";
 import type { ActiveTab, ShellMode } from "../lib/formatters";
 import { attachDialogEnhancements } from "../lib/modernWebEnhancements";
-import type { HybridSearchHit, HybridSearchResponse, MemoryProfile, VirtualChannel } from "../types";
+import { CommandMenu, type CommandMenuEntry } from "../ui/primitives/index";
+import type {
+  ChatSession,
+  HybridSearchHit,
+  HybridSearchResponse,
+  MemoryProfile,
+  VirtualChannel,
+} from "../types";
 
-interface PaletteEntry {
-  id: string;
-  group: string;
-  title: string;
-  subtitle: string;
-  badge?: string;
-  warning?: boolean;
-  onRun: () => void;
-}
-
-export function CommandPaletteDialog({
+export const CommandPaletteDialog = memo(function CommandPaletteDialog({
   dialogRef,
+  open: controlledOpen,
   shellMode,
   channels,
+  sessions = [],
   memoryProfiles,
   onToggleShellMode,
   onGenerateBrief,
   onPatrol,
   onOpenSettings,
+  onOpenPairing,
   onNavigateTab,
   onSelectChannel,
+  onSelectSession,
   onSelectMemory,
   onCopyQuote,
 }: {
   dialogRef: RefObject<HTMLDialogElement | null>;
+  open?: boolean;
   shellMode: ShellMode;
   channels: VirtualChannel[];
+  sessions?: ChatSession[];
   memoryProfiles: MemoryProfile[];
   onToggleShellMode: () => void;
   onGenerateBrief: () => void;
   onPatrol: () => void;
   onOpenSettings: (scrollToProviders?: boolean) => void;
+  onOpenPairing?: () => void;
   onNavigateTab: (tab: ActiveTab) => void;
   onSelectChannel: (channelId: string) => void;
+  onSelectSession?: (sessionId: string) => void;
   onSelectMemory: (query: string) => void;
   onCopyQuote: (text: string) => void;
 }): ReactElement {
   const [query, setQuery] = useState("");
-  const [selectedIdx, setSelectedIdx] = useState(0);
+  const deferredQuery = useDeferredValue(query);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen ?? internalOpen;
   const [hits, setHits] = useState<HybridSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const timerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     const cleanup = attachDialogEnhancements(dialog);
     if (!dialog) return cleanup;
+    const observer = new MutationObserver(() => {
+      setInternalOpen(dialog.open);
+    });
+    observer.observe(dialog, { attributes: true, attributeFilter: ["open"] });
     const onClose = () => {
+      setInternalOpen(false);
       setQuery("");
-      setSelectedIdx(0);
       setHits([]);
     };
     dialog.addEventListener("close", onClose);
     return () => {
+      observer.disconnect();
       dialog.removeEventListener("close", onClose);
       cleanup();
     };
   }, [dialogRef]);
 
   useEffect(() => {
+    if (!open) return;
     const trimmed = query.trim();
-    window.clearTimeout(timerRef.current);
     if (trimmed.length < 2) {
       setHits([]);
       setSearching(false);
       return;
     }
     setSearching(true);
-    timerRef.current = window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
       void (async () => {
         const res = await callBackendRpc<HybridSearchResponse>("hybrid_search", {
           query: trimmed,
           top_k: 5,
         });
         setSearching(false);
-        if (res.ok) {
-          setHits(res.data.hits);
-        }
+        if (res.ok) setHits(res.data.hits);
       })();
     }, 180);
-    return () => window.clearTimeout(timerRef.current);
-  }, [query]);
+    return () => window.clearTimeout(timer);
+  }, [open, query]);
 
-  const closePalette = () => {
-    dialogRef.current?.close();
-  };
+  const closePalette = () => dialogRef.current?.close();
 
-  const entries = useMemo<PaletteEntry[]>(() => {
-    const q = query.trim().toLowerCase();
-    const out: PaletteEntry[] = [];
+  const entries = useMemo<CommandMenuEntry[]>(() => {
+    if (!open) return [];
+    const q = deferredQuery.trim().toLowerCase();
+    const out: CommandMenuEntry[] = [];
 
-    const quickCommands: PaletteEntry[] = [
+    const quickCommands: CommandMenuEntry[] = [
       {
         id: "cmd-shell-mode",
         group: "快捷指令",
@@ -121,7 +127,7 @@ export function CommandPaletteDialog({
         id: "cmd-brief",
         group: "快捷指令",
         title: "生成今日分身简报",
-        subtitle: "汇总优先承诺、待拍板任务与口径冲突（自动跳过家人私密）",
+        subtitle: "汇总优先承诺、待拍板任务与口径冲突（跳过家人私密）",
         badge: "简报",
         onRun: () => {
           closePalette();
@@ -140,11 +146,26 @@ export function CommandPaletteDialog({
           onPatrol();
         },
       },
+      ...(onOpenPairing
+        ? [
+            {
+              id: "cmd-pairing-otp",
+              group: "快捷指令",
+              title: "输入 6 位设备配对码",
+              subtitle: "本地核验手机伴侣或外设配对口令",
+              badge: "配对",
+              onRun: () => {
+                closePalette();
+                onOpenPairing();
+              },
+            },
+          ]
+        : []),
       {
         id: "cmd-settings-model",
         group: "快捷指令",
         title: "切换推理模型与企微/钉钉/飞书连接器",
-        subtitle: "DeepSeek / 通义千问 / Kimi / 豆包 / 本机离线一键预设",
+        subtitle: "DeepSeek / 通义千问 / Kimi / 豆包 / 本机离线预设",
         badge: "设置",
         onRun: () => {
           closePalette();
@@ -170,10 +191,34 @@ export function CommandPaletteDialog({
       }
     }
 
+    const matchedContacts = sessions
+      .filter((sess) => sess.whitelisted && !sess.blacklisted && sess.circle !== "family_inner")
+      .filter((sess) => {
+        if (!q) return false;
+        return `${sess.title} ${sess.last_message_preview}`.toLowerCase().includes(q);
+      })
+      .slice(0, 4);
+    for (const sess of matchedContacts) {
+      out.push({
+        id: `sess-${sess.session_id}`,
+        group: "微信联系人与会话",
+        title: sess.title,
+        subtitle: sess.last_message_preview || `共 ${sess.message_count} 条记录`,
+        badge: sess.is_group ? "群聊" : "联系人",
+        onRun: () => {
+          closePalette();
+          if (onSelectSession) onSelectSession(sess.session_id);
+          else onNavigateTab("channels");
+        },
+      });
+    }
+
     const matchedChannels = channels
       .filter((ch) => {
         if (!q) return true;
-        return `${ch.display_name} ${ch.primary_domain ?? ""} ${ch.anchors.map((a) => a.anchor_value).join(" ")}`
+        return `${ch.display_name} ${ch.primary_domain ?? ""} ${ch.anchors
+          .map((a) => a.anchor_value)
+          .join(" ")}`
           .toLowerCase()
           .includes(q);
       })
@@ -183,7 +228,9 @@ export function CommandPaletteDialog({
         id: `ch-${ch.channel_id}`,
         group: "#频道直达",
         title: `#${ch.display_name}`,
-        subtitle: ch.primary_domain ? `${ch.primary_domain} · ${ch.span_count} 段对话` : `${ch.span_count} 段对话`,
+        subtitle: ch.primary_domain
+          ? `${ch.primary_domain} · ${ch.span_count} 段对话`
+          : `${ch.span_count} 段对话`,
         badge: "频道",
         onRun: () => {
           closePalette();
@@ -195,7 +242,9 @@ export function CommandPaletteDialog({
     const matchedMemories = memoryProfiles
       .filter((m) => {
         if (!q) return true;
-        return `${m.title} ${m.subtitle} ${m.summary} ${m.manual_notes}`.toLowerCase().includes(q);
+        return `${m.title} ${m.subtitle} ${m.summary} ${m.manual_notes}`
+          .toLowerCase()
+          .includes(q);
       })
       .slice(0, 4);
     for (const mem of matchedMemories) {
@@ -205,7 +254,7 @@ export function CommandPaletteDialog({
         group: "人物与事项记忆",
         title: mem.title,
         subtitle: hasConflict
-          ? mem.conflict_alerts?.[0] ?? mem.summary
+          ? (mem.conflict_alerts?.[0] ?? mem.summary)
           : mem.summary || mem.subtitle || "已沉淀长期记忆",
         badge: hasConflict ? "口径冲突" : mem.kind === "person" ? "人物" : "事项",
         warning: hasConflict,
@@ -232,35 +281,24 @@ export function CommandPaletteDialog({
 
     return out;
   }, [
-    query,
+    open,
+    deferredQuery,
     shellMode,
     channels,
+    sessions,
     memoryProfiles,
     hits,
     onToggleShellMode,
     onGenerateBrief,
     onPatrol,
     onOpenSettings,
+    onOpenPairing,
     onNavigateTab,
     onSelectChannel,
+    onSelectSession,
     onSelectMemory,
     onCopyQuote,
   ]);
-
-  const safeIdx = entries.length > 0 ? Math.min(selectedIdx, entries.length - 1) : 0;
-
-  const handleKeyDown = (ev: KeyboardEvent<HTMLInputElement>) => {
-    if (ev.key === "ArrowDown") {
-      ev.preventDefault();
-      if (entries.length > 0) setSelectedIdx((prev) => (prev + 1) % entries.length);
-    } else if (ev.key === "ArrowUp") {
-      ev.preventDefault();
-      if (entries.length > 0) setSelectedIdx((prev) => (prev - 1 + entries.length) % entries.length);
-    } else if (ev.key === "Enter") {
-      ev.preventDefault();
-      entries[safeIdx]?.onRun();
-    }
-  };
 
   return (
     <dialog
@@ -270,77 +308,16 @@ export function CommandPaletteDialog({
       aria-label="全局快捷指令与跨群检索"
       data-testid="command-palette-dialog"
     >
-      <div className="cmd-palette-head">
-        <IconSearch size={16} />
-        <label htmlFor="cmd-palette-input" className="visually-hidden">
-          全局快捷指令与微信原话检索
-        </label>
-        <input
-          ref={inputRef}
-          id="cmd-palette-input"
-          type="search"
-          className="cmd-palette-input"
-          placeholder="搜微信原话、跳 #频道、查人物记忆，或输入快捷指令…"
-          value={query}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            setSelectedIdx(0);
-          }}
-          onKeyDown={handleKeyDown}
-          {...({ autofocus: "" } as Record<string, string>)}
+      {open && (
+        <CommandMenu
+          open={open}
+          query={query}
+          onQueryChange={setQuery}
+          entries={entries}
+          searching={searching}
+          onClose={closePalette}
         />
-        <button
-          type="button"
-          className="btn btn-compact"
-          aria-label="关闭指令盘"
-          onClick={closePalette}
-        >
-          <IconClose size={16} />
-        </button>
-      </div>
-
-      <div className="cmd-palette-body" role="listbox" aria-label="快捷结果列表">
-        {searching && <p className="muted-copy cmd-palette-status">正在检索本机白名单原话…</p>}
-        {entries.length === 0 ? (
-          <p className="muted-copy cmd-palette-status">
-            未找到匹配指令或记录，请尝试输入客户简称、产品关键词或切换模式。
-          </p>
-        ) : (
-          entries.map((item, idx) => {
-            const showGroup = idx === 0 || entries[idx - 1].group !== item.group;
-            return (
-              <div key={item.id}>
-                {showGroup && <div className="cmd-palette-group">{item.group}</div>}
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={idx === safeIdx}
-                  className={`cmd-palette-item ${idx === safeIdx ? "is-selected" : ""}`}
-                  onMouseEnter={() => setSelectedIdx(idx)}
-                  onClick={item.onRun}
-                >
-                  <span className="cmd-palette-item-main">
-                    <span className="cmd-palette-item-title">
-                      {item.group === "#频道直达" && <IconHash size={16} />}
-                      <span>{item.title}</span>
-                    </span>
-                    <span className="muted-copy cmd-palette-item-sub">{item.subtitle}</span>
-                  </span>
-                  {item.badge && (
-                    <span className={`tag-badge ${item.warning ? "tag-warning" : ""}`}>
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              </div>
-            );
-          })
-        )}
-      </div>
-
-      <div className="cmd-palette-foot">
-        <span className="muted-copy">↑/↓ 选择 · ⏎ 执行 · Esc 返回原位（不丢失当前上下文）</span>
-      </div>
+      )}
     </dialog>
   );
-}
+});

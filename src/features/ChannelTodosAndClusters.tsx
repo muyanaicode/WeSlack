@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import { memo, type ReactElement } from "react";
 import { IconChevronDown } from "../components/Icons";
 import {
   categoryLabel,
@@ -17,7 +17,7 @@ import type {
   VaultStatusReport,
 } from "../types";
 
-export function ChannelTodosAndClusters({
+export const ChannelTodosAndClusters = memo(function ChannelTodosAndClusters({
   subView,
   onSubViewChange,
   sessions,
@@ -434,4 +434,4 @@ export function ChannelTodosAndClusters({
       )}
     </div>
   );
-}
+});

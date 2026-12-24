@@ -38,10 +38,10 @@ Built with a Rust core (SQLite WAL, jieba Chinese full-text search, hybrid vecto
 - Two-second clipboard handoff (suggested reply plus POSIX file reference) back to WeChat with zero process memory injection and zero simulated keyboard/mouse automation.
 
 ## Plans
-- Community 开源自托管版 (¥0 永久免费): 适合开发者、效率极客与本地优先个人用户. 本地自托管核心能力完整不阉割; 支持免密钥直连本机已装智能体、离线本地模型或自备主流国产模型账号.
+- Community 开源自托管版 (¥0 永久免费): 适合开发者、Claude / Cursor / DSH 等桌面智能体用户与本地自托管玩家. 本地自托管核心能力完整不阉割; 支持免密钥直连本机已装智能体、离线本地模型或自备主流国产模型账号.
 - Cloud Pro 个人托管版 (¥49 每月): 适合外贸业务员、独立猎头、MCN 媒介与一人公司主理人. 年付折合 ¥39 / 月，开通即享 14 天托管体验额度; 含每月 3,000 次群聊话题折叠与 50,000 条跨群历史记忆托管容量.
 - Cloud Team 团队协同版 (¥129 每席每月): 适合 3–50 人外贸销售组、精品猎头团队与咨询项目组. 3 席起订，年付折合 ¥99 / 席 / 月; 团队共享双倍算力配额池与商机进展共享看板.
-- Enterprise 私有网关与定制 (按需定制 专属方案): 适合中大型出海企业、律所财税咨询机构与高敏合规组织. 支持年度采购合同、增值税专用发票与专属 SLA; 独享企业专属隔离推理网关与自定义业务系统连接器.
+- Enterprise 私有网关与定制 (按需定制 专属方案): 适合中大型出海企业、律所财税咨询机构与高敏合规组织. 支持年度采购合同、增值税专用发票与专属响应保障; 独享专属模型推理网关与自定义业务系统连接器.
 
 ## Optional
 - [Design System Tokens & Spec](https://github.com/muyanaicode/WeSlack/blob/main/design/DESIGN.md): Design language specification and semantic token rules shared across the Tauri desktop workbench and static landing site.

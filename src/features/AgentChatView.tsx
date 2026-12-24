@@ -1,4 +1,4 @@
-import type { FormEvent, KeyboardEvent, ReactElement } from "react";
+import { memo, useState, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
 import {
   IconChevronDown,
   IconCopy,
@@ -13,6 +13,7 @@ import {
   type ShellMode,
 } from "../lib/formatters";
 import { ActionOverflowMenu } from "../ui/Primitives";
+import { ContextDropzone, type DroppedContextFile } from "../ui/primitives/index";
 import type {
   AgentChat,
   AgentChatTurn,
@@ -21,7 +22,7 @@ import type {
   ChatSession,
 } from "../types";
 
-export function AgentChatView({
+export const AgentChatView = memo(function AgentChatView({
   shellMode,
   sessions,
   activeSessionId,
@@ -46,6 +47,7 @@ export function AgentChatView({
   onClearAlwaysAllowed,
   onTranscribeSessionVoices,
   onStageHandoff,
+  onNotify,
 }: {
   shellMode: ShellMode;
   sessions: ChatSession[];
@@ -76,7 +78,9 @@ export function AgentChatView({
     filePath?: string,
     activateWechat?: boolean,
   ) => void;
+  onNotify?: (message: string) => void;
 }): ReactElement {
+  const [contextFiles, setContextFiles] = useState<DroppedContextFile[]>([]);
   const activeChat = agentChats.find((c) => c.chat_id === activeChatId);
   const whitelistedSessions = sessions.filter((s) => s.whitelisted && !s.blacklisted);
   const isRunning = agentTurns.some((t) => t.role === "agent" && t.status === "running");
@@ -386,7 +390,7 @@ export function AgentChatView({
                           </span>
                           <button
                             type="button"
-                            className="btn btn-primary btn-compact"
+                            className="btn btn-compact"
                             data-testid="permission-once"
                             disabled={busyAction === "agent-permission"}
                             onClick={() => onRespondPermission("once")}
@@ -419,7 +423,21 @@ export function AgentChatView({
               )}
             </div>
 
-            <form className="form-stack" onSubmit={onSendMessage}>
+            <form className="form-stack" onSubmit={(e) => {
+              if (contextFiles.length > 0 && agentDraft.trim()) {
+                onAgentDraftChange(
+                  `${agentDraft}\n\n参考文件：${contextFiles.map((f) => f.name).join("、")}`,
+                );
+                setContextFiles([]);
+              }
+              onSendMessage(e);
+            }}>
+              <ContextDropzone
+                files={contextFiles}
+                onFilesChange={setContextFiles}
+                onNotify={onNotify}
+                compact
+              />
               <div className="field-group">
                 <label htmlFor="agent-draft" className="visually-hidden">
                   对智能体说的话
@@ -455,4 +473,4 @@ export function AgentChatView({
       </div>
     </section>
   );
-}
+});

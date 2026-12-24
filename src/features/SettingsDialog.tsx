@@ -1,4 +1,4 @@
-import { useId, type FormEvent, type ReactElement, type RefObject } from "react";
+import { memo, useDeferredValue, useId, useMemo, useState, type FormEvent, type ReactElement, type RefObject } from "react";
 import { IconAlert, IconChevronDown, IconClose } from "../components/Icons";
 import {
   PROVIDER_META,
@@ -19,8 +19,9 @@ import type {
   PublicProviderSettings,
 } from "../types";
 
-export function SettingsDialog({
+export const SettingsDialog = memo(function SettingsDialog({
   dialogRef,
+  open = false,
   providerFieldsetRef,
   settings,
   onSettingsChange,
@@ -35,6 +36,7 @@ export function SettingsDialog({
   onRefreshLocalRuntime,
   onControlLocalRuntime,
   onRehearseHardwarePod,
+  onOpenPairingDialog,
   proactiveSettings,
   onProactiveSettingsChange,
   sessions,
@@ -56,6 +58,7 @@ export function SettingsDialog({
   busyAction,
 }: {
   dialogRef: RefObject<HTMLDialogElement | null>;
+  open?: boolean;
   providerFieldsetRef: RefObject<HTMLFieldSetElement | null>;
   settings: AppSettings | null;
   onSettingsChange: (next: AppSettings) => void;
@@ -70,6 +73,7 @@ export function SettingsDialog({
   onRefreshLocalRuntime: () => void;
   onControlLocalRuntime: (action: "start" | "stop", modelPath?: string) => void;
   onRehearseHardwarePod: (sessionId: string) => void;
+  onOpenPairingDialog?: () => void;
   proactiveSettings: ProactiveSettings | null;
   onProactiveSettingsChange: (next: ProactiveSettings) => void;
   sessions: ChatSession[];
@@ -98,12 +102,15 @@ export function SettingsDialog({
   const dimInputId = useId();
   const dimErrId = useId();
 
-  const filteredSessions = sessions
-    .filter((s) => {
-      const q = settingsSessionQuery.trim().toLowerCase();
-      return !q || s.title.toLowerCase().includes(q);
-    })
-    .slice(0, 120);
+  const deferredSessionQuery = useDeferredValue(settingsSessionQuery);
+  const [sessionLimit, setSessionLimit] = useState(60);
+  const matchedSessions = useMemo(() => {
+    if (!open) return [];
+    const q = deferredSessionQuery.trim().toLowerCase();
+    return q ? sessions.filter((s) => s.title.toLowerCase().includes(q)) : sessions;
+  }, [open, sessions, deferredSessionQuery]);
+  const filteredSessions = matchedSessions.slice(0, sessionLimit);
+  const remainingSessions = Math.max(0, matchedSessions.length - filteredSessions.length);
 
   return (
     <dialog
@@ -126,7 +133,7 @@ export function SettingsDialog({
         </button>
       </div>
 
-      {settings && (
+      {open && settings && (
         <form className="modal-body" onSubmit={onSaveSettings}>
           <fieldset className="provider-fieldset">
             <legend className="field-label">界面形态、快捷键与本地体验统计</legend>
@@ -205,7 +212,7 @@ export function SettingsDialog({
                 <option value="wechat_vault">本机微信只读数据底座（默认推荐）</option>
                 <option value="visual_ocr">屏幕视觉 OCR 零侵入模式</option>
                 <option value="local_staging">本地只读消息暂存目录监听</option>
-                <option value="external_mcp">外部标准只读 MCP 服务接入</option>
+                <option value="external_mcp">外部标准只读智能体服务接入</option>
               </select>
               <IconChevronDown size={16} className="select-chevron" />
             </div>
@@ -512,6 +519,9 @@ export function SettingsDialog({
             <fieldset className="provider-fieldset">
               <legend className="field-label">CRM 自动报价连接器（可选）</legend>
               <div className="provider-card">
+                <label htmlFor="crm-quote-endpoint" className="visually-hidden">
+                  CRM 自动报价接收地址
+                </label>
                 <input
                   id="crm-quote-endpoint"
                   type="url"
@@ -528,6 +538,9 @@ export function SettingsDialog({
                     })
                   }
                 />
+                <label htmlFor="crm-quote-auth" className="visually-hidden">
+                  CRM 访问密钥
+                </label>
                 <input
                   id="crm-quote-auth"
                   type="password"
@@ -554,13 +567,13 @@ export function SettingsDialog({
             <legend className="field-label">外部职场连接器（企业微信 / 钉钉 / 飞书 / Notion）</legend>
             <div className="field-group">
               <label htmlFor="wecom-webhook-input" className="field-label">
-                企业微信群机器人 Webhook 地址
+                企业微信群机器人消息推送地址
               </label>
               <input
                 id="wecom-webhook-input"
                 type="url"
                 className="text-input"
-                placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+                placeholder="粘贴企业微信群机器人的 https:// 接收链接"
                 value={settings.wecom_webhook_url ?? ""}
                 onChange={(e) =>
                   onSettingsChange({ ...settings, wecom_webhook_url: e.target.value })
@@ -569,13 +582,13 @@ export function SettingsDialog({
             </div>
             <div className="field-group">
               <label htmlFor="dingtalk-webhook-input" className="field-label">
-                钉钉自定义机器人 Webhook 地址
+                钉钉自定义机器人消息推送地址
               </label>
               <input
                 id="dingtalk-webhook-input"
                 type="url"
                 className="text-input"
-                placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
+                placeholder="粘贴钉钉群机器人的 https:// 接收链接"
                 value={settings.dingtalk_webhook_url ?? ""}
                 onChange={(e) =>
                   onSettingsChange({ ...settings, dingtalk_webhook_url: e.target.value })
@@ -584,13 +597,13 @@ export function SettingsDialog({
             </div>
             <div className="field-group">
               <label htmlFor={feishuInputId} className="field-label">
-                飞书多维表格 / 机器人 Webhook 地址
+                飞书多维表格 / 机器人消息推送地址
               </label>
               <input
                 id={feishuInputId}
                 type="url"
                 className="text-input"
-                placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                placeholder="粘贴飞书机器人的 https:// 接收链接"
                 value={settings.feishu_webhook_url}
                 data-error={feishuErrId}
                 onChange={(e) =>
@@ -599,12 +612,12 @@ export function SettingsDialog({
               />
               <div id={feishuErrId} className="field-error">
                 <IconAlert size={16} />
-                <span>请输入合法的 https:// 飞书 Webhook 地址。</span>
+                <span>请输入合法的 https:// 飞书消息推送地址。</span>
               </div>
             </div>
             <div className="field-group">
               <label htmlFor={notionInputId} className="field-label">
-                Notion 数据库 Webhook 地址
+                Notion 数据库消息推送地址
               </label>
               <input
                 id={notionInputId}
@@ -721,14 +734,21 @@ export function SettingsDialog({
                       ? `已发现 USB 外设：${hardwarePod.usb_ports[0]}`
                       : "虚拟演练沙盒（未插 ESP32-S3 时仅做端侧标题核验与报文审计）"}
                   </span>
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    disabled={!activeSessionId || busyAction === `pod-rehearse-${activeSessionId}`}
-                    onClick={() => onRehearseHardwarePod(activeSessionId)}
-                  >
-                    演练窗口 OCR 互锁
-                  </button>
+                  <div className="topbar-actions">
+                    {onOpenPairingDialog && (
+                      <button type="button" className="btn btn-compact" data-testid="open-pairing-otp-btn" onClick={onOpenPairingDialog}>
+                        输入 6 位配对码
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      disabled={!activeSessionId || busyAction === `pod-rehearse-${activeSessionId}`}
+                      onClick={() => onRehearseHardwarePod(activeSessionId)}
+                    >
+                      演练窗口 OCR 互锁
+                    </button>
+                  </div>
                 </div>
                 <div className="meta-row mono">
                   <span>协议 {hardwarePod.protocol}</span>
@@ -771,16 +791,23 @@ export function SettingsDialog({
               aria-label="搜索会话名称"
             />
             {filteredSessions.map((s) => (
-              <label key={s.session_id} className="checkbox-label">
+              <label key={s.session_id} htmlFor={`wl-session-${s.session_id}`} className="checkbox-label settings-session-row">
                 <input
+                  id={`wl-session-${s.session_id}`}
                   type="checkbox"
                   className="checkbox-input"
+                  aria-label={`监听会话 ${s.title}`}
                   checked={s.whitelisted}
                   onChange={(e) => onToggleSessionWhitelist(s.session_id, e.target.checked)}
                 />
                 <span>{s.title}</span>
               </label>
             ))}
+            {remainingSessions > 0 && (
+              <button type="button" className="btn btn-compact" onClick={() => setSessionLimit((n) => n + 60)}>
+                显示更多（剩余 {remainingSessions} 条）
+              </button>
+            )}
           </div>
 
           <div className="modal-footer">
@@ -799,4 +826,4 @@ export function SettingsDialog({
       )}
     </dialog>
   );
-}
+});

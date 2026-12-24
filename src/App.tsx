@@ -1,4 +1,4 @@
-import type { FormEvent, KeyboardEvent, ReactElement } from "react";
+import { useMemo, useRef, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
 import {
   BrandLogoMark,
   IconAlert,
@@ -23,6 +23,11 @@ import { callBackendRpc } from "./lib/bridge";
 import { copyTextWithFallback } from "./lib/clipboard";
 import { describeDataDestination, TRIAGE_INBOX_CHANNEL_ID } from "./lib/formatters";
 import { ConfirmActionDialog, UndoToastRegion } from "./ui/Primitives";
+import {
+  ContextualTooltip,
+  DevicePairingOtpDialog,
+  LiveMetricNumber,
+} from "./ui/primitives/index";
 import type {
   AnalysisEntry,
   ChatSession,
@@ -88,26 +93,357 @@ export function App(): ReactElement {
   const forcedOnboardingPreview =
     new URLSearchParams(window.location.search).get("onboarding") === "1";
   const showOnboarding = (!s.onboarded || forcedOnboardingPreview) && !s.loading && !s.errorState;
-  const onboardingCandidates = s.sessions
-    .filter((sess) => !sess.blacklisted && !sess.whitelisted && sess.circle !== "family_inner")
-    .sort((x, y) => y.message_count - x.message_count)
-    .slice(0, 8);
-  const destination = describeDataDestination(s.providerSettings);
-  const triageChannel = s.channels.find((c) => c.channel_id === TRIAGE_INBOX_CHANNEL_ID) ?? null;
-  const channelsBadgeCount =
-    triageChannel && triageChannel.span_count > 0
+  const onboardingCandidates = useMemo(
+    () =>
+      showOnboarding
+        ? s.sessions
+            .filter((sess) => !sess.blacklisted && !sess.whitelisted && sess.circle !== "family_inner")
+            .sort((x, y) => y.message_count - x.message_count)
+            .slice(0, 8)
+        : [],
+    [showOnboarding, s.sessions],
+  );
+  const destination = useMemo(
+    () => describeDataDestination(s.providerSettings),
+    [s.providerSettings],
+  );
+  const channelsBadgeCount = useMemo(() => {
+    const triageChannel = s.channels.find((c) => c.channel_id === TRIAGE_INBOX_CHANNEL_ID) ?? null;
+    return triageChannel && triageChannel.span_count > 0
       ? triageChannel.span_count
       : s.channels.filter((c) => c.channel_id !== TRIAGE_INBOX_CHANNEL_ID).length;
-  const scopedMessages =
-    s.highlightedMessageIds.size > 0
-      ? s.messages.filter((m) => s.highlightedMessageIds.has(m.message_id))
-      : s.messages;
-  const sheetProfile = s.sheetProfileId
-    ? (s.memoryProfiles.find((m) => m.memory_id === s.sheetProfileId) ?? null)
-    : null;
-  const pausedSessionsCount =
-    s.unifiedCounters?.paused_sessions ??
-    s.sessions.filter((sess) => (sess.agent_paused_until ?? 0) > Date.now() / 1000).length;
+  }, [s.channels]);
+  const scopedMessages = useMemo(
+    () =>
+      s.highlightedMessageIds.size > 0
+        ? s.messages.filter((m) => s.highlightedMessageIds.has(m.message_id))
+        : s.messages,
+    [s.messages, s.highlightedMessageIds],
+  );
+  const sheetProfile = useMemo(
+    () =>
+      s.sheetProfileId
+        ? (s.memoryProfiles.find((m) => m.memory_id === s.sheetProfileId) ?? null)
+        : null,
+    [s.sheetProfileId, s.memoryProfiles],
+  );
+  const pausedSessionsCount = useMemo(
+    () =>
+      s.unifiedCounters?.paused_sessions ??
+      s.sessions.filter((sess) => (sess.agent_paused_until ?? 0) > Date.now() / 1000).length,
+    [s.unifiedCounters?.paused_sessions, s.sessions],
+  );
+
+  // Latest-ref event bridge keeps callback identities stable so React.memo views skip unrelated re-renders.
+  const latestRef = useRef({ s, a, handleAnalyzePaste, handleTriggerCrmQuote });
+  latestRef.current = { s, a, handleAnalyzePaste, handleTriggerCrmQuote };
+
+  const cb = useMemo(
+    () => ({
+      selectSession: (sid: string) => void latestRef.current.s.handleSelectSession(sid),
+      selectAgentChat: (cid: string) => void latestRef.current.a.handleSelectAgentChat(cid),
+      createAgentChat: (sid: string, cid: string, spid?: string) =>
+        void latestRef.current.a.handleCreateAgentChat(sid, cid, spid),
+      openDedicatedChats: () => latestRef.current.s.setAgentSubView("chat"),
+      agentChoiceChange: (id: string) => latestRef.current.s.setAgentChoice(id),
+      agentDraftChange: (text: string) => latestRef.current.s.setAgentDraft(text),
+      sendAgentMessage: (e: FormEvent<HTMLFormElement>) =>
+        void latestRef.current.a.handleSendAgentMessage(e),
+      sendChiefDirectPrompt: (txt: string) =>
+        void latestRef.current.a.handleSendChiefDirectPrompt(txt),
+      respondPermission: (d: "once" | "always" | "reject") =>
+        void latestRef.current.a.handleRespondPermission(d),
+      clearAlwaysAllowed: () => void latestRef.current.a.handleClearAlwaysAllowed(),
+      transcribeSessionVoices: (sid: string) =>
+        void latestRef.current.a.handleTranscribeSessionVoices(sid),
+      stageHandoff: (
+        m: "copy_reply" | "clipboard_file" | "reveal_finder" | "activate_wechat" | "bundle_handoff",
+        t?: string,
+        f?: string,
+        act?: boolean,
+      ) => void latestRef.current.s.handleStageAgentHandoff(m, t, f, act),
+      agentPersonaChange: (next: typeof s.agentPersona) => latestRef.current.s.setAgentPersona(next),
+      savePersona: (e: FormEvent<HTMLFormElement>) => void latestRef.current.a.handleSavePersona(e),
+      generateBrief: () => void latestRef.current.a.handleGenerateBrief(),
+      pushBrief: (target: "feishu" | "wecom" | "dingtalk") =>
+        void latestRef.current.s.handlePushPersonalBrief(target),
+      sanitizeWorkspace: () => void latestRef.current.a.handleSanitizePersonalAgent(),
+      pollFilehelper: () => void latestRef.current.a.handlePollFilehelper(),
+      selectFocusedIdx: (idx: number) => latestRef.current.s.setFocusedDecisionIdx(idx),
+      decisionFilterChange: (next: typeof s.decisionFilter) => {
+        latestRef.current.s.setDecisionFilter(next);
+        latestRef.current.s.setFocusedDecisionIdx(0);
+      },
+      quickCommandChange: (val: string) => latestRef.current.s.setQuickCommand(val),
+      quickCommandSubmit: (e: FormEvent<HTMLFormElement>) =>
+        void latestRef.current.s.handleQuickCommandOrReminder(e),
+      subNameChange: (val: string) => latestRef.current.s.setSubName(val),
+      subQueryChange: (val: string) => latestRef.current.s.setSubQuery(val),
+      subExcludeChange: (val: string) => latestRef.current.s.setSubExclude(val),
+      addSubscription: (e: FormEvent<HTMLFormElement>) =>
+        void latestRef.current.a.handleAddSubscription(e),
+      toggleSubscription: (sub: (typeof s.subscriptions)[number]) =>
+        void latestRef.current.a.handleToggleSubscription(sub),
+      deleteSubscription: (id: string) => void latestRef.current.a.handleDeleteSubscription(id),
+      scanAll: () => void latestRef.current.s.handleScanAll(),
+      refreshTasks: () => void latestRef.current.s.handleRefreshAgentTasks(),
+      pruneTasks: () => void latestRef.current.a.handlePruneTasks(),
+      approveTask: (id: string) => void latestRef.current.s.handleApproveAgentTask(id),
+      completeTask: (id: string) => void latestRef.current.s.handleCompleteAgentTask(id),
+      dismissTask: (id: string) => void latestRef.current.s.handleDismissAgentTask(id),
+      loadTaskDeliverables: (id: string) => void latestRef.current.a.handleLoadTaskDeliverables(id),
+      actProactive: (id: string, act: "done" | "dismiss" | "snooze", preset?: string) =>
+        void latestRef.current.s.handleActProactiveItem(id, act, preset),
+      muteSession: (sid: string) => void latestRef.current.a.handleMuteSession(sid),
+      stageMaterial: (
+        asset: (typeof s.materials)[number],
+        mode: "copy_text" | "clipboard_file" | "reveal_finder",
+      ) => void latestRef.current.a.handleStageMaterial(asset, mode),
+      jumpToSession: (sid: string) => {
+        void latestRef.current.s.handleSelectSession(sid);
+        latestRef.current.s.setTab("channels");
+        latestRef.current.s.setChannelSubView("stream");
+      },
+      rehearseHardwarePod: (sid: string, reply?: string, file?: string) =>
+        void latestRef.current.a.handleRehearseHardwarePod(sid, reply, file, false),
+      toggleSessionPause: (sid: string, paused: boolean) =>
+        void latestRef.current.a.handleToggleSessionPause(sid, paused),
+      generateFollowupDraft: (sid: string, title?: string) =>
+        void latestRef.current.a.handleGenerateFollowupDraft(sid, title),
+      channelSubViewChange: (next: typeof s.channelSubView) => {
+        latestRef.current.s.setChannelSubView(next);
+        if (next !== "clusters") latestRef.current.s.setContextExpanded(false);
+      },
+      selectChannel: (cid: string) => void latestRef.current.s.handleSelectChannel(cid),
+      toggleCreateChannel: () => latestRef.current.s.setShowCreateChannel((p) => !p),
+      toggleAddAnchor: () => latestRef.current.s.setShowAddAnchor((p) => !p),
+      channelFilterChange: (val: string) => latestRef.current.s.setChannelFilter(val),
+      newChannelNameChange: (val: string) => latestRef.current.s.setNewChannelName(val),
+      newChannelDomainChange: (val: string) => latestRef.current.s.setNewChannelDomain(val),
+      createChannel: (e: FormEvent<HTMLFormElement>) =>
+        void latestRef.current.s.handleCreateChannel(e),
+      newAnchorTypeChange: (val: typeof s.newAnchorType) =>
+        latestRef.current.s.setNewAnchorType(val),
+      newAnchorValueChange: (val: string) => latestRef.current.s.setNewAnchorValue(val),
+      addAnchor: (e: FormEvent<HTMLFormElement>) => void latestRef.current.s.handleAddAnchor(e),
+      deleteAnchor: (aid: string) => void latestRef.current.s.handleDeleteAnchor(aid),
+      confirmProposedChannel: (sp: (typeof s.channelSpans)[number]) =>
+        void latestRef.current.s.handleConfirmProposedChannel(sp),
+      proposalNameChange: (sid: string, val: string) =>
+        latestRef.current.s.setProposalNames((prev) => ({ ...prev, [sid]: val })),
+      proposalBindPeopleChange: (sid: string, checked: boolean) =>
+        latestRef.current.s.setProposalBindPeople((prev) => ({ ...prev, [sid]: checked })),
+      assignSpanChannel: (sp: (typeof s.channelSpans)[number], cid: string, learn: boolean) =>
+        void latestRef.current.s.handleAssignSpanChannel(sp, cid, learn),
+      splitSpan: (spid: string, mid: string) =>
+        void latestRef.current.s.handleSplitSpan(spid, mid),
+      toggleSpanExpanded: (spid: string) =>
+        latestRef.current.s.setExpandedSpanIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(spid)) next.delete(spid);
+          else next.add(spid);
+          return next;
+        }),
+      undoChannelOp: () => void latestRef.current.s.handleUndoChannelOp(),
+      rebuildChannels: () => void latestRef.current.s.handleRebuildChannels(),
+      muteChannel: (cid: string) => void latestRef.current.a.handleMuteChannel(cid),
+      searchInChannel: (cid: string) => {
+        latestRef.current.s.setSearchChannelId(cid);
+        latestRef.current.s.setTab("memory");
+        latestRef.current.s.setMemorySubView("search");
+        if (latestRef.current.s.searchQuery.trim()) {
+          void latestRef.current.a.handleRunHybridSearch(undefined, cid);
+        }
+      },
+      transcribeVoiceMessage: (mid: string) =>
+        void latestRef.current.a.handleTranscribeVoiceMessage(mid),
+      extractImageText: (mid: string) => void latestRef.current.a.handleExtractImageText(mid),
+      setSessionCircle: (sid: string, circle: ChatSession["circle"]) =>
+        void latestRef.current.a.handleSetSessionCircle(sid, circle),
+      setSessionRouting: (sid: string, mode: typeof s.sessions[number]["routing_mode"]) =>
+        mode && void latestRef.current.s.handleSetSessionRouting(sid, mode),
+      syncVaultSessions: () => void latestRef.current.a.handleSyncVaultSessions(),
+      syncBeeperSessions: () => void latestRef.current.a.handleSyncBeeperSessions(),
+      syncBeeperHistory: () => void latestRef.current.a.handleSyncBeeperHistory(),
+      syncVaultHistory: () => void latestRef.current.a.handleSyncVaultHistory(),
+      refreshClusters: () => void latestRef.current.a.handleRefreshClusters(),
+      locateClusterContext: (card: (typeof s.clusters)[number]) => {
+        const cur = latestRef.current.s;
+        if (cur.selectedClusterId === card.cluster_id && cur.contextExpanded) {
+          cur.setContextExpanded(false);
+          return;
+        }
+        cur.setSelectedClusterId(card.cluster_id);
+        cur.setHighlightedMessageIds(new Set(card.message_ids));
+        cur.setContextExpanded(true);
+      },
+      closeContextDrawer: () => latestRef.current.s.setContextExpanded(false),
+      syncInsight: (k: "topic" | "action", id: string, prev: string) =>
+        latestRef.current.s.handleSyncInsight(k, id, prev),
+      toggleTodo: (t: (typeof s.todos)[number]) => void latestRef.current.a.handleToggleTodo(t),
+      startEditTodo: (t: (typeof s.todos)[number]) => {
+        latestRef.current.s.setEditingTodoId(t.todo_id);
+        latestRef.current.s.setEditingTodoTitle(t.title);
+      },
+      editTodoTitleChange: (val: string) => latestRef.current.s.setEditingTodoTitle(val),
+      saveTodoTitle: (id: string) => void latestRef.current.a.handleSaveTodoTitle(id),
+      cancelEditTodo: () => latestRef.current.s.setEditingTodoId(null),
+      deleteTodo: (id: string) => void latestRef.current.a.handleDeleteTodo(id),
+      pushTodo: (id: string, target: "feishu" | "notion" | "wecom" | "dingtalk") =>
+        void latestRef.current.s.handlePushTodo(id, target),
+      exportTodoIcs: (id: string) => void latestRef.current.a.handleExportTodoIcs(id),
+      memorySubViewChange: (next: typeof s.memorySubView) =>
+        latestRef.current.s.setMemorySubView(next),
+      memoryKindFilterChange: (next: typeof s.memoryKindFilter) =>
+        latestRef.current.s.setMemoryKindFilter(next),
+      memoryQueryChange: (val: string) => latestRef.current.s.setMemoryQuery(val),
+      memoryNoteDraftChange: (id: string, val: string) =>
+        latestRef.current.s.setMemoryNoteDrafts((prev) => ({ ...prev, [id]: val })),
+      newMemTitleChange: (val: string) => latestRef.current.s.setNewMemTitle(val),
+      newMemKindChange: (val: typeof s.newMemKind) => latestRef.current.s.setNewMemKind(val),
+      newMemSubtitleChange: (val: string) => latestRef.current.s.setNewMemSubtitle(val),
+      newMemSummaryChange: (val: string) => latestRef.current.s.setNewMemSummary(val),
+      newMemNotesChange: (val: string) => latestRef.current.s.setNewMemNotes(val),
+      synthesizeMemories: () => void latestRef.current.a.handleSynthesizeMemories(),
+      createMemoryProfile: (e: FormEvent<HTMLFormElement>) =>
+        void latestRef.current.a.handleCreateMemoryProfile(e),
+      saveMemoryNote: (prof: (typeof s.memoryProfiles)[number], pin?: boolean) =>
+        void latestRef.current.a.handleSaveMemoryNote(prof, pin),
+      deleteMemoryProfile: (mid: string) => void latestRef.current.a.handleDeleteMemoryProfile(mid),
+      startAgentWithMemory: async (prof: (typeof s.memoryProfiles)[number]) => {
+        const cur = latestRef.current;
+        await cur.a.handleCreateAgentChat(
+          prof.linked_session_ids[0] ?? cur.s.activeSessionId,
+          prof.linked_channel_id ?? cur.s.activeChannelId,
+        );
+        cur.s.setAgentDraft(
+          `结合「${prof.title}」的长期记忆与历史承诺，梳理下一步动作并拟一版人话回复。`,
+        );
+      },
+      syncContactMoments: (sid: string) => void latestRef.current.a.handleSyncContactMoments(sid),
+      openMemorySheet: (prof: (typeof s.memoryProfiles)[number]) =>
+        latestRef.current.a.handleOpenMemorySheet(prof),
+      searchMaterials: (q: string) => void latestRef.current.a.handleSearchMaterials(q),
+      newMatTitleChange: (val: string) => latestRef.current.s.setNewMatTitle(val),
+      newMatKindChange: (val: typeof s.newMatKind) => latestRef.current.s.setNewMatKind(val),
+      newMatFilePathChange: (val: string) => latestRef.current.s.setNewMatFilePath(val),
+      newMatContentChange: (val: string) => latestRef.current.s.setNewMatContent(val),
+      newMatTagsChange: (val: string) => latestRef.current.s.setNewMatTags(val),
+      scanDirInputChange: (val: string) => latestRef.current.s.setScanDirInput(val),
+      addMaterial: (e: FormEvent<HTMLFormElement>) => void latestRef.current.a.handleAddMaterial(e),
+      scanMaterialDir: (e: FormEvent<HTMLFormElement>) =>
+        void latestRef.current.a.handleScanMaterialDir(e),
+      syncWechatFavorites: () => void latestRef.current.a.handleSyncWechatFavorites(),
+      deleteMaterial: (id: string) => void latestRef.current.a.handleDeleteMaterial(id),
+      pasteChatChange: (val: string) => latestRef.current.s.setPasteChat(val),
+      pasteTextChange: (val: string) => latestRef.current.s.setPasteText(val),
+      analyzePaste: (e: FormEvent<HTMLFormElement>) => void latestRef.current.handleAnalyzePaste(e),
+      pasteKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          latestRef.current.s.pasteFormRef.current?.requestSubmit();
+        }
+      },
+      archiveQueryChange: (val: string) => {
+        const cur = latestRef.current;
+        cur.s.setArchiveQuery(val);
+        window.clearTimeout(cur.s.archiveTimerRef.current);
+        cur.s.archiveTimerRef.current = window.setTimeout(() => {
+          void cur.a.handleSearchArchiveEntries(val);
+        }, 250);
+      },
+      searchArchiveEntries: (q: string) => void latestRef.current.a.handleSearchArchiveEntries(q),
+      toggleEntryExpanded: (id: number | null) => latestRef.current.s.setExpandedEntryId(id),
+      promoteEntryTodos: (id: number) => void latestRef.current.a.handlePromoteEntryTodos(id),
+      promoteEntryToMemory: (id: number) =>
+        void latestRef.current.a.handlePromoteEntryToMemory(id),
+      triggerCrmQuote: (item: AnalysisEntry) => void latestRef.current.handleTriggerCrmQuote(item),
+      deleteEntry: (id: number) => latestRef.current.s.handleDeleteEntry(id),
+      copyDraft: (k: string, txt: string) => void latestRef.current.a.handleCopyDraft(k, txt),
+      clearSearchChannel: () => {
+        latestRef.current.s.setSearchChannelId("");
+        void latestRef.current.a.handleRunHybridSearch(undefined, "");
+      },
+      searchQueryChange: (val: string) => latestRef.current.s.setSearchQuery(val),
+      runHybridSearch: (e?: FormEvent, cid?: string) =>
+        void latestRef.current.a.handleRunHybridSearch(e, cid),
+      toggleShellMode: () => {
+        const cur = latestRef.current.s;
+        cur.updateShellMode(cur.shellMode === "sidecar" ? "studio" : "sidecar");
+      },
+      openSettings: (scroll?: boolean) => latestRef.current.a.openSettingsModal(scroll),
+      navigateTab: (next: typeof s.tab) => {
+        latestRef.current.s.setTab(next);
+        latestRef.current.s.setContextExpanded(false);
+      },
+      paletteSelectChannel: (cid: string) => {
+        latestRef.current.s.setTab("channels");
+        latestRef.current.s.setChannelSubView("stream");
+        void latestRef.current.s.handleSelectChannel(cid);
+      },
+      paletteSelectSession: (sid: string) => {
+        latestRef.current.s.setTab("channels");
+        latestRef.current.s.setChannelSubView("clusters");
+        void latestRef.current.s.handleSelectSession(sid);
+      },
+      paletteSelectMemory: (q: string) => {
+        latestRef.current.s.setTab("memory");
+        latestRef.current.s.setMemorySubView("profiles");
+        latestRef.current.s.setMemoryQuery(q);
+      },
+      copyQuote: (text: string) => void latestRef.current.a.handleCopyDraft("cmd-quote", text),
+      settingsChange: (next: typeof s.settings) => latestRef.current.s.setSettings(next),
+      providerDraftChange: (next: typeof s.providerDraft) =>
+        latestRef.current.s.setProviderDraft(next),
+      applyPreset: (preset: (typeof s.providerPresets)[number]) =>
+        latestRef.current.a.handleApplyProviderPreset(preset),
+      refreshLocalRuntime: () => void latestRef.current.a.handleRefreshLocalRuntime(),
+      controlLocalRuntime: (act: "start" | "stop", mp?: string) =>
+        void latestRef.current.a.handleControlLocalRuntime(act, mp),
+      rehearsePodFromSettings: (sid: string) =>
+        void latestRef.current.a.handleRehearseHardwarePod(sid, undefined, undefined, false),
+      proactiveSettingsChange: (next: typeof s.proactiveSettings) =>
+        latestRef.current.s.setProactiveSettings(next),
+      settingsSessionQueryChange: (val: string) =>
+        latestRef.current.s.setSettingsSessionQuery(val),
+      toggleSessionWhitelist: async (sid: string, whitelisted: boolean) => {
+        const wl = await callBackendRpc<{ sessions: ChatSession[] }>("set_session_whitelist", {
+          session_id: sid,
+          whitelisted,
+        });
+        if (wl.ok) latestRef.current.s.setSessions(wl.data.sessions);
+      },
+      applyDenoiseAll: () => void latestRef.current.a.handleApplyDenoiseAll(),
+      replayOnboarding: () => {
+        const cur = latestRef.current.s;
+        window.localStorage.removeItem("weslack_onboarded_v1");
+        cur.setOnboarded(false);
+        cur.setOnboardingStep(0);
+        cur.setOnboardingSelected(new Set());
+        cur.settingsDialogRef.current?.close();
+      },
+      rebuildVectors: () => void latestRef.current.a.handleRebuildVectors(),
+      themePrefChange: (next: typeof s.themePref) => latestRef.current.s.setThemePref(next),
+      shellModeChange: (next: typeof s.shellMode) => latestRef.current.s.updateShellMode(next),
+      resetTelemetry: () => latestRef.current.s.handleResetTelemetry(),
+      openCloudModal: () => {
+        latestRef.current.s.setCloudOpen(true);
+        latestRef.current.s.cloudDialogRef.current?.showModal();
+      },
+      saveSettings: (e: FormEvent<HTMLFormElement>) =>
+        void latestRef.current.a.handleSaveSettings(e),
+      helpLangChange: (lang: "zh" | "en") => latestRef.current.s.setHelpLang(lang),
+      selectPlanId: (id: string) => latestRef.current.s.setSelectedPlanId(id),
+      waitlistEmailChange: (val: string) => latestRef.current.s.setWaitlistEmail(val),
+      waitlistScenarioChange: (val: string) => latestRef.current.s.setWaitlistScenario(val),
+      waitlistConsentChange: (val: boolean) => latestRef.current.s.setWaitlistConsent(val),
+      clearWaitlistResult: () => latestRef.current.s.setWaitlistResult(null),
+      submitCloudWaitlist: (e: FormEvent<HTMLFormElement>) =>
+        void latestRef.current.a.handleSubmitCloudWaitlist(e),
+      notify: (msg: string) => latestRef.current.s.pushToast(msg),
+    }),
+    [],
+  );
 
   return (
     <div
@@ -163,22 +499,25 @@ export function App(): ReactElement {
             <span className="snap-pill" data-testid="daemon-status-pill">
               <span className="snap-live-dot" aria-hidden="true" />
               <span>
-                {s.daemonStatus?.running
-                  ? `分身在线 · 今日待拍板 ${s.focusItems.length}`
-                  : `待命 · 今日待拍板 ${s.focusItems.length}`}
+                {s.daemonStatus?.running ? "分身在线 · 今日待拍板 " : "待命 · 今日待拍板 "}
+                <LiveMetricNumber
+                  value={s.focusItems.length}
+                  ariaLabel={`今日待拍板 ${s.focusItems.length} 项`}
+                />
               </span>
             </span>
             {s.shellMode === "studio" && (
-              <button
-                type="button"
-                className={`trust-pill ${destination.remote ? "trust-pill-remote" : ""}`}
-                data-testid="data-destination"
-                title={`${destination.text}（点击切换模型槽位）`}
-                onClick={() => a.openSettingsModal(true)}
-              >
-                <IconLock size={16} />
-                <span>{destination.shortText}</span>
-              </button>
+              <ContextualTooltip content={`${destination.text}。点击可切换本机离线或自有密钥模型槽位。`}>
+                <button
+                  type="button"
+                  className={`trust-pill ${destination.remote ? "trust-pill-remote" : ""}`}
+                  data-testid="data-destination"
+                  onClick={() => a.openSettingsModal(true)}
+                >
+                  <IconLock size={16} />
+                  <span>{destination.shortText}</span>
+                </button>
+              </ContextualTooltip>
             )}
           </div>
 
@@ -239,7 +578,9 @@ export function App(): ReactElement {
             }}
           >
             <span>主分身</span>
-            <span className="count-pill">{s.focusItems.length}</span>
+            <span className="count-pill">
+              <LiveMetricNumber value={s.focusItems.length} />
+            </span>
             <span className="tab-kbd" aria-hidden="true">⌘1</span>
           </button>
           <button
@@ -254,7 +595,9 @@ export function App(): ReactElement {
             }}
           >
             <span>脉络账本</span>
-            <span className="count-pill">{channelsBadgeCount}</span>
+            <span className="count-pill">
+              <LiveMetricNumber value={channelsBadgeCount} />
+            </span>
             <span className="tab-kbd" aria-hidden="true">⌘2</span>
           </button>
           <button
@@ -269,7 +612,9 @@ export function App(): ReactElement {
             }}
           >
             <span>记忆账本</span>
-            <span className="count-pill">{s.memoryProfiles.length}</span>
+            <span className="count-pill">
+              <LiveMetricNumber value={s.memoryProfiles.length} />
+            </span>
             <span className="tab-kbd" aria-hidden="true">⌘3</span>
           </button>
         </nav>
@@ -358,16 +703,17 @@ export function App(): ReactElement {
                       agentChoice={s.agentChoice}
                       busyAction={s.busyAction}
                       hasUnsentDraft={s.hasUnsentDraft}
-                      onSelectSession={(sid) => void s.handleSelectSession(sid)}
-                      onSelectChat={(cid) => void a.handleSelectAgentChat(cid)}
-                      onCreateChat={(sid, cid) => void a.handleCreateAgentChat(sid, cid)}
-                      onAgentChoiceChange={s.setAgentChoice}
-                      onAgentDraftChange={s.setAgentDraft}
-                      onSendMessage={(e) => void a.handleSendAgentMessage(e)}
-                      onRespondPermission={(d) => void a.handleRespondPermission(d)}
-                      onClearAlwaysAllowed={() => void a.handleClearAlwaysAllowed()}
-                      onTranscribeSessionVoices={(sid) => void a.handleTranscribeSessionVoices(sid)}
-                      onStageHandoff={(m, t, f, act) => void s.handleStageAgentHandoff(m, t, f, act)}
+                      onSelectSession={cb.selectSession}
+                      onSelectChat={cb.selectAgentChat}
+                      onCreateChat={cb.createAgentChat}
+                      onAgentChoiceChange={cb.agentChoiceChange}
+                      onAgentDraftChange={cb.agentDraftChange}
+                      onSendMessage={cb.sendAgentMessage}
+                      onRespondPermission={cb.respondPermission}
+                      onClearAlwaysAllowed={cb.clearAlwaysAllowed}
+                      onTranscribeSessionVoices={cb.transcribeSessionVoices}
+                      onStageHandoff={cb.stageHandoff}
+                      onNotify={cb.notify}
                     />
                   </>
                 ) : (
@@ -398,61 +744,49 @@ export function App(): ReactElement {
                     subQuery={s.subQuery}
                     subExclude={s.subExclude}
                     busyAction={s.busyAction}
-                    onSelectChat={(cid) => void a.handleSelectAgentChat(cid)}
-                    onOpenDedicatedChats={() => s.setAgentSubView("chat")}
-                    onAgentChoiceChange={s.setAgentChoice}
-                    onAgentDraftChange={s.setAgentDraft}
-                    onSendDirectPrompt={(txt) => void a.handleSendChiefDirectPrompt(txt)}
-                    onRespondPermission={(d) => void a.handleRespondPermission(d)}
-                    onClearAlwaysAllowed={() => void a.handleClearAlwaysAllowed()}
-                    onAgentPersonaChange={s.setAgentPersona}
-                    onSavePersona={(e) => void a.handleSavePersona(e)}
-                    onGenerateBrief={() => void a.handleGenerateBrief()}
-                    onPushBrief={(target) => void s.handlePushPersonalBrief(target)}
-                    onSanitizeWorkspace={() => void a.handleSanitizePersonalAgent()}
-                    onPollFilehelper={() => void a.handlePollFilehelper()}
-                    onSelectFocusedIdx={s.setFocusedDecisionIdx}
-                    onFilterChange={(next) => {
-                      s.setDecisionFilter(next);
-                      s.setFocusedDecisionIdx(0);
-                    }}
-                    onQuickCommandChange={s.setQuickCommand}
-                    onQuickCommandSubmit={(e) => void s.handleQuickCommandOrReminder(e)}
-                    onSubNameChange={s.setSubName}
-                    onSubQueryChange={s.setSubQuery}
-                    onSubExcludeChange={s.setSubExclude}
-                    onAddSubscription={(e) => void a.handleAddSubscription(e)}
-                    onToggleSubscription={(sub) => void a.handleToggleSubscription(sub)}
-                    onDeleteSubscription={(id) => void a.handleDeleteSubscription(id)}
-                    onScanAll={() => void s.handleScanAll()}
-                    onRefreshTasks={() => void s.handleRefreshAgentTasks()}
-                    onPruneTasks={() => void a.handlePruneTasks()}
-                    onApproveTask={(id) => void s.handleApproveAgentTask(id)}
-                    onCompleteTask={(id) => void s.handleCompleteAgentTask(id)}
-                    onDismissTask={(id) => void s.handleDismissAgentTask(id)}
-                    onLoadTaskDeliverables={(id) => void a.handleLoadTaskDeliverables(id)}
-                    onStageHandoff={(m, t, f, act) => void s.handleStageAgentHandoff(m, t, f, act)}
-                    onActProactive={(id, act, preset) => void s.handleActProactiveItem(id, act, preset)}
-                    onMuteSession={(sid) => void a.handleMuteSession(sid)}
-                    onStageMaterial={(asset, mode) => void a.handleStageMaterial(asset, mode)}
-                    onJumpToSession={(sid) => {
-                      void s.handleSelectSession(sid);
-                      s.setTab("channels");
-                      s.setChannelSubView("stream");
-                    }}
-                    onRehearseHardwarePod={(sid, reply, file) =>
-                      void a.handleRehearseHardwarePod(sid, reply, file, false)
-                    }
+                    onSelectChat={cb.selectAgentChat}
+                    onOpenDedicatedChats={cb.openDedicatedChats}
+                    onAgentChoiceChange={cb.agentChoiceChange}
+                    onAgentDraftChange={cb.agentDraftChange}
+                    onSendDirectPrompt={cb.sendChiefDirectPrompt}
+                    onRespondPermission={cb.respondPermission}
+                    onClearAlwaysAllowed={cb.clearAlwaysAllowed}
+                    onAgentPersonaChange={cb.agentPersonaChange}
+                    onSavePersona={cb.savePersona}
+                    onGenerateBrief={cb.generateBrief}
+                    onPushBrief={cb.pushBrief}
+                    onSanitizeWorkspace={cb.sanitizeWorkspace}
+                    onPollFilehelper={cb.pollFilehelper}
+                    onSelectFocusedIdx={cb.selectFocusedIdx}
+                    onFilterChange={cb.decisionFilterChange}
+                    onQuickCommandChange={cb.quickCommandChange}
+                    onQuickCommandSubmit={cb.quickCommandSubmit}
+                    onSubNameChange={cb.subNameChange}
+                    onSubQueryChange={cb.subQueryChange}
+                    onSubExcludeChange={cb.subExcludeChange}
+                    onAddSubscription={cb.addSubscription}
+                    onToggleSubscription={cb.toggleSubscription}
+                    onDeleteSubscription={cb.deleteSubscription}
+                    onScanAll={cb.scanAll}
+                    onRefreshTasks={cb.refreshTasks}
+                    onPruneTasks={cb.pruneTasks}
+                    onApproveTask={cb.approveTask}
+                    onCompleteTask={cb.completeTask}
+                    onDismissTask={cb.dismissTask}
+                    onLoadTaskDeliverables={cb.loadTaskDeliverables}
+                    onStageHandoff={cb.stageHandoff}
+                    onActProactive={cb.actProactive}
+                    onMuteSession={cb.muteSession}
+                    onStageMaterial={cb.stageMaterial}
+                    onJumpToSession={cb.jumpToSession}
+                    onRehearseHardwarePod={cb.rehearseHardwarePod}
                     sessions={s.sessions}
                     awaitingReplyCount={s.unifiedCounters?.awaiting_reply_sessions ?? 0}
                     activeCommitmentsCount={s.unifiedCounters?.active_commitments ?? 0}
                     pausedSessionsCount={pausedSessionsCount}
-                    onToggleSessionPause={(sid, paused) =>
-                      void a.handleToggleSessionPause(sid, paused)
-                    }
-                    onGenerateFollowupDraft={(sid, title) =>
-                      void a.handleGenerateFollowupDraft(sid, title)
-                    }
+                    onToggleSessionPause={cb.toggleSessionPause}
+                    onGenerateFollowupDraft={cb.generateFollowupDraft}
+                    onNotify={cb.notify}
                   />
                 )}
               </>
@@ -462,10 +796,7 @@ export function App(): ReactElement {
               <ChannelsView
                 shellMode={s.shellMode}
                 subView={s.channelSubView}
-                onSubViewChange={(next) => {
-                  s.setChannelSubView(next);
-                  if (next !== "clusters") s.setContextExpanded(false);
-                }}
+                onSubViewChange={cb.channelSubViewChange}
                 channels={s.channels}
                 activeChannelId={s.activeChannelId}
                 channelSpans={s.channelSpans}
@@ -492,76 +823,49 @@ export function App(): ReactElement {
                 scopedMessages={scopedMessages}
                 vaultStatus={s.vaultStatus}
                 busyAction={s.busyAction}
-                onSelectChannel={(cid) => void s.handleSelectChannel(cid)}
-                onToggleCreateChannel={() => s.setShowCreateChannel((p) => !p)}
-                onToggleAddAnchor={() => s.setShowAddAnchor((p) => !p)}
-                onChannelFilterChange={s.setChannelFilter}
-                onNewChannelNameChange={s.setNewChannelName}
-                onNewChannelDomainChange={s.setNewChannelDomain}
-                onCreateChannel={(e) => void s.handleCreateChannel(e)}
-                onNewAnchorTypeChange={s.setNewAnchorType}
-                onNewAnchorValueChange={s.setNewAnchorValue}
-                onAddAnchor={(e) => void s.handleAddAnchor(e)}
-                onDeleteAnchor={(aid) => void s.handleDeleteAnchor(aid)}
-                onConfirmProposedChannel={(sp) => void s.handleConfirmProposedChannel(sp)}
-                onProposalNameChange={(sid, val) =>
-                  s.setProposalNames((prev) => ({ ...prev, [sid]: val }))
-                }
-                onProposalBindPeopleChange={(sid, checked) =>
-                  s.setProposalBindPeople((prev) => ({ ...prev, [sid]: checked }))
-                }
-                onAssignSpanChannel={(sp, cid, learn) => void s.handleAssignSpanChannel(sp, cid, learn)}
-                onSplitSpan={(spid, mid) => void s.handleSplitSpan(spid, mid)}
-                onToggleSpanExpanded={(spid) =>
-                  s.setExpandedSpanIds((prev) => {
-                    const next = new Set(prev);
-                    if (next.has(spid)) next.delete(spid);
-                    else next.add(spid);
-                    return next;
-                  })
-                }
-                onUndoChannelOp={() => void s.handleUndoChannelOp()}
-                onRebuildChannels={() => void s.handleRebuildChannels()}
-                onMuteChannel={(cid) => void a.handleMuteChannel(cid)}
-                onSearchInChannel={(cid) => {
-                  s.setSearchChannelId(cid);
-                  s.setTab("memory");
-                  s.setMemorySubView("search");
-                  if (s.searchQuery.trim()) void a.handleRunHybridSearch(undefined, cid);
-                }}
-                onCreateAgentChat={(sid, cid, spid) => void a.handleCreateAgentChat(sid, cid, spid)}
-                onTranscribeVoiceMessage={(mid) => void a.handleTranscribeVoiceMessage(mid)}
-                onExtractImageText={(mid) => void a.handleExtractImageText(mid)}
-                onSelectSession={(sid) => void s.handleSelectSession(sid)}
-                onSetSessionCircle={(sid, circle) => void a.handleSetSessionCircle(sid, circle)}
-                onSetSessionRouting={(sid, mode) => void s.handleSetSessionRouting(sid, mode)}
-                onSyncVaultSessions={() => void a.handleSyncVaultSessions()}
-                onSyncBeeperSessions={() => void a.handleSyncBeeperSessions()}
-                onSyncBeeperHistory={() => void a.handleSyncBeeperHistory()}
-                onSyncVaultHistory={() => void a.handleSyncVaultHistory()}
-                onRefreshClusters={() => void a.handleRefreshClusters()}
-                onLocateClusterContext={(card) => {
-                  if (s.selectedClusterId === card.cluster_id && s.contextExpanded) {
-                    s.setContextExpanded(false);
-                    return;
-                  }
-                  s.setSelectedClusterId(card.cluster_id);
-                  s.setHighlightedMessageIds(new Set(card.message_ids));
-                  s.setContextExpanded(true);
-                }}
-                onCloseContextDrawer={() => s.setContextExpanded(false)}
-                onSyncInsight={(k, id, prev) => s.handleSyncInsight(k, id, prev)}
-                onToggleTodo={(t) => void a.handleToggleTodo(t)}
-                onStartEditTodo={(t) => {
-                  s.setEditingTodoId(t.todo_id);
-                  s.setEditingTodoTitle(t.title);
-                }}
-                onEditTodoTitleChange={s.setEditingTodoTitle}
-                onSaveTodoTitle={(id) => void a.handleSaveTodoTitle(id)}
-                onCancelEditTodo={() => s.setEditingTodoId(null)}
-                onDeleteTodo={(id) => void a.handleDeleteTodo(id)}
-                onPushTodo={(id, target) => void s.handlePushTodo(id, target)}
-                onExportTodoIcs={(id) => void a.handleExportTodoIcs(id)}
+                onSelectChannel={cb.selectChannel}
+                onToggleCreateChannel={cb.toggleCreateChannel}
+                onToggleAddAnchor={cb.toggleAddAnchor}
+                onChannelFilterChange={cb.channelFilterChange}
+                onNewChannelNameChange={cb.newChannelNameChange}
+                onNewChannelDomainChange={cb.newChannelDomainChange}
+                onCreateChannel={cb.createChannel}
+                onNewAnchorTypeChange={cb.newAnchorTypeChange}
+                onNewAnchorValueChange={cb.newAnchorValueChange}
+                onAddAnchor={cb.addAnchor}
+                onDeleteAnchor={cb.deleteAnchor}
+                onConfirmProposedChannel={cb.confirmProposedChannel}
+                onProposalNameChange={cb.proposalNameChange}
+                onProposalBindPeopleChange={cb.proposalBindPeopleChange}
+                onAssignSpanChannel={cb.assignSpanChannel}
+                onSplitSpan={cb.splitSpan}
+                onToggleSpanExpanded={cb.toggleSpanExpanded}
+                onUndoChannelOp={cb.undoChannelOp}
+                onRebuildChannels={cb.rebuildChannels}
+                onMuteChannel={cb.muteChannel}
+                onSearchInChannel={cb.searchInChannel}
+                onCreateAgentChat={cb.createAgentChat}
+                onTranscribeVoiceMessage={cb.transcribeVoiceMessage}
+                onExtractImageText={cb.extractImageText}
+                onSelectSession={cb.selectSession}
+                onSetSessionCircle={cb.setSessionCircle}
+                onSetSessionRouting={cb.setSessionRouting}
+                onSyncVaultSessions={cb.syncVaultSessions}
+                onSyncBeeperSessions={cb.syncBeeperSessions}
+                onSyncBeeperHistory={cb.syncBeeperHistory}
+                onSyncVaultHistory={cb.syncVaultHistory}
+                onRefreshClusters={cb.refreshClusters}
+                onLocateClusterContext={cb.locateClusterContext}
+                onCloseContextDrawer={cb.closeContextDrawer}
+                onSyncInsight={cb.syncInsight}
+                onToggleTodo={cb.toggleTodo}
+                onStartEditTodo={cb.startEditTodo}
+                onEditTodoTitleChange={cb.editTodoTitleChange}
+                onSaveTodoTitle={cb.saveTodoTitle}
+                onCancelEditTodo={cb.cancelEditTodo}
+                onDeleteTodo={cb.deleteTodo}
+                onPushTodo={cb.pushTodo}
+                onExportTodoIcs={cb.exportTodoIcs}
               />
             )}
 
@@ -569,39 +873,31 @@ export function App(): ReactElement {
               <MemoryHubView
                 shellMode={s.shellMode}
                 subView={s.memorySubView}
-                onSubViewChange={s.setMemorySubView}
+                onSubViewChange={cb.memorySubViewChange}
                 memoryProfiles={s.memoryProfiles}
                 memoryKindFilter={s.memoryKindFilter}
-                onMemoryKindFilterChange={s.setMemoryKindFilter}
+                onMemoryKindFilterChange={cb.memoryKindFilterChange}
                 memoryQuery={s.memoryQuery}
-                onMemoryQueryChange={s.setMemoryQuery}
+                onMemoryQueryChange={cb.memoryQueryChange}
                 memoryNoteDrafts={s.memoryNoteDrafts}
-                onMemoryNoteDraftChange={(id, val) =>
-                  s.setMemoryNoteDrafts((prev) => ({ ...prev, [id]: val }))
-                }
+                onMemoryNoteDraftChange={cb.memoryNoteDraftChange}
                 newMemTitle={s.newMemTitle}
                 newMemKind={s.newMemKind}
                 newMemSubtitle={s.newMemSubtitle}
                 newMemSummary={s.newMemSummary}
                 newMemNotes={s.newMemNotes}
-                onNewMemTitleChange={s.setNewMemTitle}
-                onNewMemKindChange={s.setNewMemKind}
-                onNewMemSubtitleChange={s.setNewMemSubtitle}
-                onNewMemSummaryChange={s.setNewMemSummary}
-                onNewMemNotesChange={s.setNewMemNotes}
-                onSynthesizeMemories={() => void a.handleSynthesizeMemories()}
-                onCreateMemoryProfile={(e) => void a.handleCreateMemoryProfile(e)}
-                onSaveMemoryNote={(prof, pin) => void a.handleSaveMemoryNote(prof, pin)}
-                onDeleteMemoryProfile={(mid) => void a.handleDeleteMemoryProfile(mid)}
-                onStartAgentWithMemory={async (prof) => {
-                  await a.handleCreateAgentChat(
-                    prof.linked_session_ids[0] ?? s.activeSessionId,
-                    prof.linked_channel_id ?? s.activeChannelId,
-                  );
-                  s.setAgentDraft(`结合「${prof.title}」的长期记忆与历史承诺，梳理下一步动作并拟一版人话回复。`);
-                }}
-                onSyncContactMoments={(sid) => void a.handleSyncContactMoments(sid)}
-                onOpenMemorySheet={(prof) => a.handleOpenMemorySheet(prof)}
+                onNewMemTitleChange={cb.newMemTitleChange}
+                onNewMemKindChange={cb.newMemKindChange}
+                onNewMemSubtitleChange={cb.newMemSubtitleChange}
+                onNewMemSummaryChange={cb.newMemSummaryChange}
+                onNewMemNotesChange={cb.newMemNotesChange}
+                onSynthesizeMemories={cb.synthesizeMemories}
+                onCreateMemoryProfile={cb.createMemoryProfile}
+                onSaveMemoryNote={cb.saveMemoryNote}
+                onDeleteMemoryProfile={cb.deleteMemoryProfile}
+                onStartAgentWithMemory={cb.startAgentWithMemory}
+                onSyncContactMoments={cb.syncContactMoments}
+                onOpenMemorySheet={cb.openMemorySheet}
                 materials={s.materials}
                 materialQuery={s.materialQuery}
                 newMatTitle={s.newMatTitle}
@@ -610,18 +906,18 @@ export function App(): ReactElement {
                 newMatContent={s.newMatContent}
                 newMatTags={s.newMatTags}
                 scanDirInput={s.scanDirInput}
-                onSearchMaterials={(q) => void a.handleSearchMaterials(q)}
-                onNewMatTitleChange={s.setNewMatTitle}
-                onNewMatKindChange={s.setNewMatKind}
-                onNewMatFilePathChange={s.setNewMatFilePath}
-                onNewMatContentChange={s.setNewMatContent}
-                onNewMatTagsChange={s.setNewMatTags}
-                onScanDirInputChange={s.setScanDirInput}
-                onAddMaterial={(e) => void a.handleAddMaterial(e)}
-                onScanMaterialDir={(e) => void a.handleScanMaterialDir(e)}
-                onSyncWechatFavorites={() => void a.handleSyncWechatFavorites()}
-                onStageMaterialSend={(asset, mode) => void a.handleStageMaterial(asset, mode)}
-                onDeleteMaterial={(id) => void a.handleDeleteMaterial(id)}
+                onSearchMaterials={cb.searchMaterials}
+                onNewMatTitleChange={cb.newMatTitleChange}
+                onNewMatKindChange={cb.newMatKindChange}
+                onNewMatFilePathChange={cb.newMatFilePathChange}
+                onNewMatContentChange={cb.newMatContentChange}
+                onNewMatTagsChange={cb.newMatTagsChange}
+                onScanDirInputChange={cb.scanDirInputChange}
+                onAddMaterial={cb.addMaterial}
+                onScanMaterialDir={cb.scanMaterialDir}
+                onSyncWechatFavorites={cb.syncWechatFavorites}
+                onStageMaterialSend={cb.stageMaterial}
+                onDeleteMaterial={cb.deleteMaterial}
                 entries={s.entries}
                 pasteChat={s.pasteChat}
                 pasteText={s.pasteText}
@@ -631,41 +927,27 @@ export function App(): ReactElement {
                 copiedDraftKey={s.copiedDraftKey}
                 pasteFormRef={s.pasteFormRef}
                 pasteTextRef={s.pasteTextRef}
-                onPasteChatChange={s.setPasteChat}
-                onPasteTextChange={s.setPasteText}
-                onAnalyzePaste={(e) => void handleAnalyzePaste(e)}
-                onPasteKeyDown={(e: KeyboardEvent<HTMLTextAreaElement>) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    s.pasteFormRef.current?.requestSubmit();
-                  }
-                }}
-                onArchiveQueryChange={(val) => {
-                  s.setArchiveQuery(val);
-                  window.clearTimeout(s.archiveTimerRef.current);
-                  s.archiveTimerRef.current = window.setTimeout(() => {
-                    void a.handleSearchArchiveEntries(val);
-                  }, 250);
-                }}
-                onSearchArchiveEntries={(q) => void a.handleSearchArchiveEntries(q)}
-                onToggleEntryExpanded={s.setExpandedEntryId}
-                onPromoteEntryTodos={(id) => void a.handlePromoteEntryTodos(id)}
-                onPromoteEntryToMemory={(id) => void a.handlePromoteEntryToMemory(id)}
-                onTriggerCrmQuote={(item) => void handleTriggerCrmQuote(item)}
-                onDeleteEntry={s.handleDeleteEntry}
-                onCopyDraft={(k, txt) => void a.handleCopyDraft(k, txt)}
+                onPasteChatChange={cb.pasteChatChange}
+                onPasteTextChange={cb.pasteTextChange}
+                onAnalyzePaste={cb.analyzePaste}
+                onPasteKeyDown={cb.pasteKeyDown}
+                onArchiveQueryChange={cb.archiveQueryChange}
+                onSearchArchiveEntries={cb.searchArchiveEntries}
+                onToggleEntryExpanded={cb.toggleEntryExpanded}
+                onPromoteEntryTodos={cb.promoteEntryTodos}
+                onPromoteEntryToMemory={cb.promoteEntryToMemory}
+                onTriggerCrmQuote={cb.triggerCrmQuote}
+                onDeleteEntry={cb.deleteEntry}
+                onCopyDraft={cb.copyDraft}
                 channels={s.channels}
                 searchChannelId={s.searchChannelId}
                 searchQuery={s.searchQuery}
                 searchResult={s.searchResult}
                 totalIndexed={s.totalIndexed}
                 searchInputRef={s.searchInputRef}
-                onClearSearchChannel={() => {
-                  s.setSearchChannelId("");
-                  void a.handleRunHybridSearch(undefined, "");
-                }}
-                onSearchQueryChange={s.setSearchQuery}
-                onRunHybridSearch={(e, cid) => void a.handleRunHybridSearch(e, cid)}
+                onClearSearchChannel={cb.clearSearchChannel}
+                onSearchQueryChange={cb.searchQueryChange}
+                onRunHybridSearch={cb.runHybridSearch}
                 busyAction={s.busyAction}
               />
             )}
@@ -675,28 +957,30 @@ export function App(): ReactElement {
 
       <CommandPaletteDialog
         dialogRef={s.commandDialogRef}
+        open={s.commandOpen}
         shellMode={s.shellMode}
         channels={s.channels}
+        sessions={s.sessions}
         memoryProfiles={s.memoryProfiles}
-        onToggleShellMode={() => s.updateShellMode(s.shellMode === "sidecar" ? "studio" : "sidecar")}
-        onGenerateBrief={() => void a.handleGenerateBrief()}
-        onPatrol={() => void s.handleScanAll()}
-        onOpenSettings={(scroll) => a.openSettingsModal(scroll)}
-        onNavigateTab={(next) => {
-          s.setTab(next);
-          s.setContextExpanded(false);
+        onToggleShellMode={cb.toggleShellMode}
+        onGenerateBrief={cb.generateBrief}
+        onPatrol={cb.scanAll}
+        onOpenSettings={cb.openSettings}
+        onOpenPairing={s.openPairingDialog}
+        onNavigateTab={cb.navigateTab}
+        onSelectChannel={cb.paletteSelectChannel}
+        onSelectSession={cb.paletteSelectSession}
+        onSelectMemory={cb.paletteSelectMemory}
+        onCopyQuote={cb.copyQuote}
+      />
+
+      <DevicePairingOtpDialog
+        dialogRef={s.pairingDialogRef}
+        open={s.pairingOpen}
+        onVerified={(code) => {
+          window.localStorage.setItem("weslack_last_pairing_ts", String(Date.now()));
+          s.pushToast(`已完成本地设备配对核验（尾号 ${code.slice(-2)}）`);
         }}
-        onSelectChannel={(cid) => {
-          s.setTab("channels");
-          s.setChannelSubView("stream");
-          void s.handleSelectChannel(cid);
-        }}
-        onSelectMemory={(q) => {
-          s.setTab("memory");
-          s.setMemorySubView("profiles");
-          s.setMemoryQuery(q);
-        }}
-        onCopyQuote={(text) => void a.handleCopyDraft("cmd-quote", text)}
       />
 
       <ConfirmActionDialog
@@ -742,77 +1026,69 @@ export function App(): ReactElement {
 
       <SettingsDialog
         dialogRef={s.settingsDialogRef}
+        open={s.settingsOpen}
         providerFieldsetRef={s.providerFieldsetRef}
         settings={s.settings}
-        onSettingsChange={s.setSettings}
+        onSettingsChange={cb.settingsChange}
         providerDraft={s.providerDraft}
-        onProviderDraftChange={s.setProviderDraft}
+        onProviderDraftChange={cb.providerDraftChange}
         providerSettings={s.providerSettings}
         providerPresets={s.providerPresets}
-        onApplyPreset={a.handleApplyProviderPreset}
+        onApplyPreset={cb.applyPreset}
         localRuntime={s.localRuntime}
         hardwarePod={s.hardwarePod}
         activeSessionId={s.activeSessionId}
-        onRefreshLocalRuntime={() => void a.handleRefreshLocalRuntime()}
-        onControlLocalRuntime={(act, mp) => void a.handleControlLocalRuntime(act, mp)}
-        onRehearseHardwarePod={(sid) => void a.handleRehearseHardwarePod(sid, undefined, undefined, false)}
+        onRefreshLocalRuntime={cb.refreshLocalRuntime}
+        onControlLocalRuntime={cb.controlLocalRuntime}
+        onRehearseHardwarePod={cb.rehearsePodFromSettings}
+        onOpenPairingDialog={s.openPairingDialog}
         proactiveSettings={s.proactiveSettings}
-        onProactiveSettingsChange={s.setProactiveSettings}
+        onProactiveSettingsChange={cb.proactiveSettingsChange}
         sessions={s.sessions}
         settingsSessionQuery={s.settingsSessionQuery}
-        onSettingsSessionQueryChange={s.setSettingsSessionQuery}
-        onToggleSessionWhitelist={async (sid, whitelisted) => {
-          const wl = await callBackendRpc<{ sessions: ChatSession[] }>("set_session_whitelist", {
-            session_id: sid,
-            whitelisted,
-          });
-          if (wl.ok) s.setSessions(wl.data.sessions);
-        }}
-        onApplyDenoiseAll={() => void a.handleApplyDenoiseAll()}
-        onReplayOnboarding={() => {
-          window.localStorage.removeItem("weslack_onboarded_v1");
-          s.setOnboarded(false);
-          s.setOnboardingStep(0);
-          s.setOnboardingSelected(new Set());
-          s.settingsDialogRef.current?.close();
-        }}
-        onRebuildVectors={() => void a.handleRebuildVectors()}
+        onSettingsSessionQueryChange={cb.settingsSessionQueryChange}
+        onToggleSessionWhitelist={cb.toggleSessionWhitelist}
+        onApplyDenoiseAll={cb.applyDenoiseAll}
+        onReplayOnboarding={cb.replayOnboarding}
+        onRebuildVectors={cb.rebuildVectors}
         themePref={s.themePref}
-        onThemePrefChange={s.setThemePref}
+        onThemePrefChange={cb.themePrefChange}
         shellMode={s.shellMode}
-        onShellModeChange={s.updateShellMode}
+        onShellModeChange={cb.shellModeChange}
         telemetry={s.telemetry}
-        onResetTelemetry={s.handleResetTelemetry}
+        onResetTelemetry={cb.resetTelemetry}
         cloudCatalog={CLOUD_CATALOG}
-        onOpenCloudModal={() => s.cloudDialogRef.current?.showModal()}
-        onSaveSettings={(e) => void a.handleSaveSettings(e)}
+        onOpenCloudModal={cb.openCloudModal}
+        onSaveSettings={cb.saveSettings}
         busyAction={s.busyAction}
       />
 
       <HelpAndPlansDialogs
         helpDialogRef={s.helpDialogRef}
         cloudDialogRef={s.cloudDialogRef}
+        helpOpen={s.helpOpen}
+        cloudOpen={s.cloudOpen}
         waitlistEmailRef={s.waitlistEmailRef}
         helpLang={s.helpLang}
-        onHelpLangChange={s.setHelpLang}
+        onHelpLangChange={cb.helpLangChange}
         cloudCatalog={CLOUD_CATALOG}
         selectedPlanId={s.selectedPlanId}
-        onSelectPlanId={s.setSelectedPlanId}
+        onSelectPlanId={cb.selectPlanId}
         waitlistEmail={s.waitlistEmail}
-        onWaitlistEmailChange={s.setWaitlistEmail}
+        onWaitlistEmailChange={cb.waitlistEmailChange}
         waitlistScenario={s.waitlistScenario}
-        onWaitlistScenarioChange={s.setWaitlistScenario}
+        onWaitlistScenarioChange={cb.waitlistScenarioChange}
         waitlistConsent={s.waitlistConsent}
-        onWaitlistConsentChange={s.setWaitlistConsent}
+        onWaitlistConsentChange={cb.waitlistConsentChange}
         waitlistResult={s.waitlistResult}
-        onClearWaitlistResult={() => s.setWaitlistResult(null)}
-        onSubmitCloudWaitlist={(e) => void a.handleSubmitCloudWaitlist(e)}
+        onClearWaitlistResult={cb.clearWaitlistResult}
+        onSubmitCloudWaitlist={cb.submitCloudWaitlist}
         busyAction={s.busyAction}
       />
 
       <UndoToastRegion
         toasts={s.toasts}
-        modalOpen={s.isAnyModalOpen()}
+        modalOpen={s.anyModalOpen}
         onDismiss={s.dismissToast}
       />
     </div>

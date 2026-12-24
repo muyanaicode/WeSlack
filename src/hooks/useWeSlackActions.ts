@@ -88,11 +88,18 @@ export function createWeSlackActions(s: StateHandle) {
 
   const openSettingsModal = (scrollToProviders = false) => {
     if (s.providerSettings) s.setProviderDraft(toProviderDraft(s.providerSettings));
+    s.setSettingsOpen(true);
     s.settingsDialogRef.current?.showModal();
     if (scrollToProviders) {
-      window.requestAnimationFrame(() => {
-        s.providerFieldsetRef.current?.scrollIntoView({ block: "start" });
-      });
+      const scrollWhenMounted = (attempt = 0) => {
+        const el = s.providerFieldsetRef.current;
+        if (el) {
+          el.scrollIntoView({ block: "start" });
+        } else if (attempt < 5) {
+          window.requestAnimationFrame(() => scrollWhenMounted(attempt + 1));
+        }
+      };
+      window.requestAnimationFrame(() => scrollWhenMounted(0));
     }
   };
 
@@ -647,13 +654,18 @@ export function createWeSlackActions(s: StateHandle) {
     }
   };
 
-  const handleSearchMaterials = async (q: string) => {
+  const handleSearchMaterials = (q: string) => {
     s.setMaterialQuery(q);
-    const res = await callBackendRpc<{ materials: MaterialAsset[] }>("list_materials", {
-      query: q.trim(),
-      limit: 60,
-    });
-    if (res.ok) s.setMaterials(res.data.materials);
+    window.clearTimeout(s.materialTimerRef.current);
+    s.materialTimerRef.current = window.setTimeout(() => {
+      void (async () => {
+        const res = await callBackendRpc<{ materials: MaterialAsset[] }>("list_materials", {
+          query: q.trim(),
+          limit: 60,
+        });
+        if (res.ok) s.setMaterials(res.data.materials);
+      })();
+    }, 180);
   };
 
   const handleAddMaterial = async (e: FormEvent<HTMLFormElement>) => {

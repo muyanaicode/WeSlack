@@ -1,10 +1,10 @@
-import { useId, type FormEvent, type KeyboardEvent, type ReactElement, type RefObject } from "react";
+import { memo, useDeferredValue, useId, type FormEvent, type KeyboardEvent, type ReactElement, type RefObject } from "react";
 import { IconCopy, IconSearch } from "../components/Icons";
 import { degradationLabel, entryKindLabel, type MemorySubView } from "../lib/formatters";
 import { ActionOverflowMenu } from "../ui/Primitives";
 import type { AnalysisEntry, HybridSearchResponse, VirtualChannel } from "../types";
 
-export function MemoryDeepAndSearch({
+export const MemoryDeepAndSearch = memo(function MemoryDeepAndSearch({
   subView,
   entries,
   pasteChat,
@@ -73,6 +73,7 @@ export function MemoryDeepAndSearch({
   const pasteChatId = useId();
   const pasteTextId = useId();
   const archiveQueryId = useId();
+  const deferredArchiveQuery = useDeferredValue(archiveQuery);
 
   if (subView === "search") {
     return (
@@ -94,6 +95,7 @@ export function MemoryDeepAndSearch({
               id="hybrid-search-input"
               ref={searchInputRef}
               type="search"
+              aria-label="跨群原话搜索词"
               className="text-input"
               value={searchQuery}
               onChange={(e) => onSearchQueryChange(e.target.value)}
@@ -244,6 +246,7 @@ export function MemoryDeepAndSearch({
               className="text-input"
               placeholder="按客户、报价版本、金额或责任人检索…"
               value={archiveQuery}
+              aria-busy={archiveQuery !== deferredArchiveQuery || undefined}
               onChange={(e) => onArchiveQueryChange(e.target.value)}
             />
           </div>
@@ -371,4 +374,4 @@ export function MemoryDeepAndSearch({
       })}
     </>
   );
-}
+});

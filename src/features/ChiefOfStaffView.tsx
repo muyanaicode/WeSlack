@@ -1,4 +1,4 @@
-import type { FormEvent, KeyboardEvent, ReactElement } from "react";
+import { memo, useCallback, useMemo, useState, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
 import {
   IconBell,
   IconChevronDown,
@@ -13,6 +13,11 @@ import {
 } from "../lib/decisionStream";
 import { extractSuggestedReply, formatClock, type ShellMode } from "../lib/formatters";
 import { ActionOverflowMenu, StructuredBriefCard } from "../ui/Primitives";
+import {
+  ContextDropzone,
+  ContextualTooltip,
+  type DroppedContextFile,
+} from "../ui/primitives/index";
 import { AgentInboxView } from "./AgentInboxView";
 import { WeChatRemindersStrip } from "./WeChatRemindersStrip";
 import type {
@@ -36,7 +41,7 @@ const CHIEF_QUICK_PROMPTS: ReadonlyArray<string> = [
   "检查待履约的时间承诺与日程冲突",
 ];
 
-export function ChiefOfStaffView({
+export const ChiefOfStaffView = memo(function ChiefOfStaffView({
   shellMode,
   chiefChatId,
   activeChatId,
@@ -105,6 +110,7 @@ export function ChiefOfStaffView({
   pausedSessionsCount = 0,
   onToggleSessionPause,
   onGenerateFollowupDraft,
+  onNotify,
 }: {
   shellMode: ShellMode;
   chiefChatId: string;
@@ -179,7 +185,9 @@ export function ChiefOfStaffView({
   pausedSessionsCount?: number;
   onToggleSessionPause?: (sessionId: string, currentlyPaused: boolean) => void;
   onGenerateFollowupDraft?: (sessionId: string, sessionTitle?: string) => void;
+  onNotify?: (message: string) => void;
 }): ReactElement {
+  const [contextFiles, setContextFiles] = useState<DroppedContextFile[]>([]);
   const isRunning = agentTurns.some((t) => t.role === "agent" && t.status === "running");
   const trimmedDraft = agentDraft.trim();
   const looksLikeQuestion = /[？?]|(?:谁|什么|哪|怎么|为何|为什么|多少|几条|有没有)/.test(
@@ -203,22 +211,35 @@ export function ChiefOfStaffView({
   const handleChiefSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!agentDraft.trim() || isRunning) return;
-    onSendDirectPrompt(agentDraft);
+    const attachmentNote =
+      contextFiles.length > 0
+        ? `\n\n参考文件：${contextFiles.map((f) => f.name).join("、")}`
+        : "";
+    onSendDirectPrompt(`${agentDraft}${attachmentNote}`);
+    if (contextFiles.length > 0) setContextFiles([]);
   };
 
-  const handleBringToChief = (item: UnifiedDecisionItem) => {
+  const handleBringToChief = useCallback((item: UnifiedDecisionItem) => {
     const prompt = `帮我深入处理「${item.sessionTitle}」这件事：${item.title}。结合历史脉络给出结论，并按我的日常微信口吻拟一版简短回复。`;
     onSelectChat(chiefChatId);
     onAgentDraftChange(prompt);
-  };
+  }, [onSelectChat, chiefChatId, onAgentDraftChange]);
 
-  const focusSummary = buildDailyFocusSummary({
-    focusItems,
-    awaitingReplyCount,
-    activeCommitmentsCount,
-    pausedSessionsCount,
-    ownerName,
-  });
+  const handleFilterAllReminders = useCallback(() => {
+    onFilterChange("reminders");
+  }, [onFilterChange]);
+
+  const focusSummary = useMemo(
+    () =>
+      buildDailyFocusSummary({
+        focusItems,
+        awaitingReplyCount,
+        activeCommitmentsCount,
+        pausedSessionsCount,
+        ownerName,
+      }),
+    [focusItems, awaitingReplyCount, activeCommitmentsCount, pausedSessionsCount, ownerName],
+  );
 
   return (
     <section
@@ -285,9 +306,15 @@ export function ChiefOfStaffView({
           </div>
 
           <div className="chief-status-strip" data-testid="chief-identity-strip">
-            <span className="tag-badge">{voiceBadge}</span>
-            <span className="tag-badge">语音与识图静默监听中</span>
-            <span className="tag-badge">文件传输助手随身遥控就绪</span>
+            <ContextualTooltip content="已从你的历史微信消息学习短句习惯，拟复时保持真人表达。">
+              <span className="tag-badge" tabIndex={0}>{voiceBadge}</span>
+            </ContextualTooltip>
+            <ContextualTooltip content="后台静默识别已授权会话的新语音与截图文字，仅在本地处理。">
+              <span className="tag-badge" tabIndex={0}>语音与识图静默监听中</span>
+            </ContextualTooltip>
+            <ContextualTooltip content="可在手机微信给「文件传输助手」发指令，本机会自动接收并回报。">
+              <span className="tag-badge" tabIndex={0}>文件传输助手随身遥控就绪</span>
+            </ContextualTooltip>
           </div>
 
           {agentAlwaysAllowed.length > 0 && (
@@ -419,6 +446,12 @@ export function ChiefOfStaffView({
           </div>
 
           <form className="form-stack" onSubmit={handleChiefSubmit} data-testid="chief-composer-form">
+            <ContextDropzone
+              files={contextFiles}
+              onFilesChange={setContextFiles}
+              onNotify={onNotify}
+              compact
+            />
             <div className="field-group">
               <label htmlFor="chief-agent-input" className="visually-hidden">
                 向微信主分身吩咐任务或设定提醒
@@ -596,7 +629,7 @@ export function ChiefOfStaffView({
           items={liveWeChatReminders}
           highlightedItemId={highlightedReminderId}
           busyAction={busyAction}
-          onFilterAllReminders={() => onFilterChange("reminders")}
+          onFilterAllReminders={handleFilterAllReminders}
           onStageHandoff={onStageHandoff}
           onActProactive={onActProactive}
           onJumpToSession={onJumpToSession}
@@ -657,4 +690,4 @@ export function ChiefOfStaffView({
       </div>
     </section>
   );
-}
+});

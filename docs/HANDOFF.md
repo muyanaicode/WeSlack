@@ -2,6 +2,13 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-25 · WeSlack 百倍性能大提速（实库热态 `bootstrap` 77.8x / 检索 35–39x）与 `/Applications/WeSlack.app` 重装
+
+- **后端与宿主**：`src-tauri/src/lib.rs` 将 `weslack_rpc`/`sync_sidecar_bounds` 异步化（`spawn_blocking`）且 `tray_patrol` 移出主线程；`storage.rs`/`rpc.rs` 上线 PRAGMA 调优、inode 校验单次建表与有界 `HybridStore` 连接池、12 个复合索引、`sessions.message_count` 缓存触发器、`hybrid_search` 进程级向量矩阵缓存与批量 `IN` 水合、批量化 `list_virtual_channels`/`get_messages_by_ids`/`enrich_memory_profiles_batch`/`compute_unified_counters`、外部慢探测纯 Rust 化 + 30–60s TTL 缓存；`daemon.rs` 复用 `local_sessions` 且仅状态变化时推送；固化 D-043 门禁 `crates/weslack-core/tests/perf_100x_budget.rs`。
+- **前端**：`useWeSlackState.ts`/`bridge.ts` 增加 in-flight 去重合并、标量轮询依赖、`document.hidden` 静默、按需刷新频道与单次 `keydown` 监听；`App.tsx`/`features/*.tsx`/`Primitives.tsx` 全量 `React.memo`、关闭态 `<dialog>` 懒挂载、`useDeferredValue`、`content-visibility: auto`、大列表默认 60 项上限（含 `SortableChannelList` 522→≤60）及移除全屏 `backdrop-filter`。
+- **实测与门禁**：`rpc-stdio` 实库（29,638 消息/54.98 MB）`bootstrap` `1559.22→20.05ms`（**77.8x**）、`hybrid_search` `39.76–51.66→1.12–1.33ms`（**35.2–38.8x**）、`unified_counters` `14.84→0.74ms`（**20.1x**）、`list_proactive_feed` `12.33→2.18ms`（**5.7x**）、`list_channels` `21.25→7.07ms`（**3.0x**）；`cargo test --workspace --offline` 129/129、`cargo check` EXIT 0、`npm test` 16/16 + `verify:d041` 36/36、`npm run build`、`design doctor --strict`、`verify-modern-web`、Retina CDP/UI 实测（0 错误、0 溢出、Tab 33–41ms）全绿。
+- **部署与下一步**：`WeSlack.app`（v0.3.1, arm64, `WeSlack Local Signer`）已重签安装并重启常驻（PID `37592`）；改动暂未提交，待主理人审阅；后续可选懒挂载脉络账本关闭态 `<details class="overflow-menu">` 与收窄 `云端待拍板` 徽标换行。
+
 ## 2026-12-24 · ZapFlow 100x Maxing Pick 全量合入（安全加固 / 运营智能 / 360° 交互，独立复核 `VERDICT: PASS`）
 
 - **安全与韧性**：新增 `net_guard.rs` 统一封堵 SSRF/重绑定/302 跨域泄露并收口全仓 `ureq::AgentBuilder`；`provider_config.rs` 换源强丢或拒收旧密钥；`untrusted_context.rs` 封闭全角 `＜＜＜` 逃逸并接入 `leaks_internal_prompt`；`memory.rs` 联系人同名与 1:1/群聊单调隔离；媒体魔数/25 MiB/防软链/`ffmpeg -protocol_whitelist file` 与 `wechat_xml.rs` 线性解析/DTD/防双解；竞态安全的 `write_secure_file_atomic` 与 `VACUUM INTO` 原子快照（并修 `china_ecosystem_2026` PNG 魔数夹具与 `memory.rs`/`intel_reasoner.rs` 测试独立临时目录）。

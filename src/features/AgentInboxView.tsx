@@ -1,22 +1,10 @@
-import type { FormEvent, ReactElement } from "react";
-import {
-  IconBell,
-  IconChevronDown,
-  IconCopy,
-  IconRefresh,
-  IconSendExternal,
-} from "../components/Icons";
-import {
-  isVirtualSessionId,
-  type DecisionFilter,
-  type UnifiedDecisionItem,
-} from "../lib/decisionStream";
-import { formatDateTimeShort, type ShellMode } from "../lib/formatters";
-import {
-  ActionOverflowMenu,
-  StructuredBriefCard,
-  type OverflowMenuItem,
-} from "../ui/Primitives";
+import { memo, useMemo, useState, type FormEvent, type ReactElement } from "react";
+import { IconBell, IconChevronDown, IconCopy, IconRefresh, IconSendExternal } from "../components/Icons";
+import { isVirtualSessionId, type DecisionFilter, type UnifiedDecisionItem } from "../lib/decisionStream";
+import { formatDateTimeShort, humanizeProactiveDisplay, type ShellMode } from "../lib/formatters";
+import { ActionOverflowMenu, StructuredBriefCard, type OverflowMenuItem } from "../ui/Primitives";
+import { isTimestampOnDate, LiveMetricNumber, TimelineDateFilter } from "../ui/primitives/index";
+import { DecisionLedgerTable } from "./DecisionLedgerTable";
 import type {
   AgentDeliverables,
   AgentExecutor,
@@ -40,7 +28,7 @@ const FILTER_TABS: ReadonlyArray<readonly [DecisionFilter, string]> = [
   ["reminders", "定时提醒"],
 ];
 
-export function AgentInboxView({
+export const AgentInboxView = memo(function AgentInboxView({
   embeddedInChief = false,
   shellMode,
   decisionItems,
@@ -150,6 +138,12 @@ export function AgentInboxView({
   onToggleSessionPause?: (sessionId: string, currentlyPaused: boolean) => void;
   onGenerateFollowupDraft?: (sessionId: string, sessionTitle?: string) => void;
 }): ReactElement {
+  const [viewMode, setViewMode] = useState<"cards" | "table">("cards");
+  const [selectedDate, setSelectedDate] = useState<Date | undefined>(undefined);
+  const visibleItems = useMemo(
+    () => (selectedDate ? decisionItems.filter((item) => isTimestampOnDate(item.timestamp, selectedDate)) : decisionItems),
+    [decisionItems, selectedDate],
+  );
   const nowSec = Math.floor(Date.now() / 1000);
   const pausedSessionMap = new Map(
     sessions.map((sess) => [sess.session_id, (sess.agent_paused_until ?? 0) > nowSec]),
@@ -378,11 +372,11 @@ export function AgentInboxView({
           <span className="mono muted-copy">{formatDateTimeShort(item.timestamp)}</span>
         </div>
 
-        <h3 className="card-title">{item.title}</h3>
+        <h3 className="card-title">{humanizeProactiveDisplay(item.title)}</h3>
 
         {/* Beat 2: Grounded evidence, agent result & matched materials */}
-        {item.contextLine && <p className="muted-copy">{item.contextLine}</p>}
-        {item.agentSummary && <p className="body-copy msg-prewrap">{item.agentSummary}</p>}
+        {item.contextLine && <p className="muted-copy">{humanizeProactiveDisplay(item.contextLine)}</p>}
+        {item.agentSummary && <p className="body-copy msg-prewrap">{humanizeProactiveDisplay(item.agentSummary)}</p>}
 
         {item.matchedMaterials.length > 0 && (
           <div className="material-chip-list">
@@ -594,9 +588,16 @@ export function AgentInboxView({
         <div className="card-header">
           <div className="topbar-row">
             <h2 className="card-title">{embeddedInChief ? "今日仅需你拍板" : "待你拍板"}</h2>
-            <span className="count-pill">{decisionItems.length}</span>
+            <span className="count-pill">
+              <LiveMetricNumber value={visibleItems.length} />
+            </span>
           </div>
           <div className="topbar-row">
+            <TimelineDateFilter selectedDate={selectedDate} onSelectDate={setSelectedDate} />
+            <div className="ws-view-toggle" role="group" aria-label="切换拍板展示">
+              <button type="button" className="pill-filter-btn" aria-pressed={viewMode === "cards"} onClick={() => setViewMode("cards")}>卡片</button>
+              <button type="button" className="pill-filter-btn" aria-pressed={viewMode === "table"} data-testid="decision-view-table-btn" onClick={() => setViewMode("table")}>表格</button>
+            </div>
             {!embeddedInChief && (
               <div className="select-wrap">
                 <label htmlFor="agent-executor-choice" className="visually-hidden">
@@ -666,15 +667,15 @@ export function AgentInboxView({
           ))}
         </div>
 
-        {decisionItems.length === 0 ? (
-          filter !== "all" ? (
+        {viewMode === "table" ? (
+          <DecisionLedgerTable items={visibleItems} onSelectItem={onSelectFocusedIdx} onRefresh={onScanAll} />
+        ) : visibleItems.length === 0 ? (
+          selectedDate || filter !== "all" ? (
             <div className="empty-state" data-testid="decision-filtered-empty">
-              <p className="body-copy">当前筛选条件下暂无待处理事项。</p>
-              <button
-                type="button"
-                className="btn btn-compact"
-                onClick={() => onFilterChange("all")}
-              >
+              <p className="body-copy">
+                {selectedDate ? "所选日期暂无待处理事项。" : "当前筛选条件下暂无待处理事项。"}
+              </p>
+              <button type="button" className="btn btn-compact" onClick={() => { setSelectedDate(undefined); onFilterChange("all"); }}>
                 清除筛选条件
               </button>
             </div>
@@ -695,7 +696,7 @@ export function AgentInboxView({
           )
         ) : (
           <div className="decision-stream-list">
-            {decisionItems.map((item, idx) => renderDecisionCard(item, idx))}
+            {visibleItems.map((item, idx) => renderDecisionCard(item, idx))}
           </div>
         )}
 
@@ -809,4 +810,4 @@ export function AgentInboxView({
       </section>
     </>
   );
-}
+});

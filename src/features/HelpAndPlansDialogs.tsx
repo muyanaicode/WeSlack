@@ -1,11 +1,13 @@
-import { useId, type FormEvent, type ReactElement, type RefObject } from "react";
+import { memo, useId, type FormEvent, type ReactElement, type RefObject } from "react";
 import { IconAlert, IconChevronDown, IconClose, IconSendExternal } from "../components/Icons";
 import { HELP_BUNDLES } from "../i18n/helpContent";
 import type { CloudCatalog } from "../types";
 
-export function HelpAndPlansDialogs({
+export const HelpAndPlansDialogs = memo(function HelpAndPlansDialogs({
   helpDialogRef,
   cloudDialogRef,
+  helpOpen = false,
+  cloudOpen = false,
   waitlistEmailRef,
   helpLang,
   onHelpLangChange,
@@ -25,6 +27,8 @@ export function HelpAndPlansDialogs({
 }: {
   helpDialogRef: RefObject<HTMLDialogElement | null>;
   cloudDialogRef: RefObject<HTMLDialogElement | null>;
+  helpOpen?: boolean;
+  cloudOpen?: boolean;
   waitlistEmailRef: RefObject<HTMLInputElement | null>;
   helpLang: "zh" | "en";
   onHelpLangChange: (lang: "zh" | "en") => void;
@@ -56,7 +60,9 @@ export function HelpAndPlansDialogs({
         closedby="any"
         aria-labelledby={helpTitleId}
       >
-        <div className="modal-header">
+        {helpOpen && (
+          <>
+            <div className="modal-header">
           <h2 id={helpTitleId} className="modal-title">
             {helpBundle.heading}
           </h2>
@@ -111,26 +117,28 @@ export function HelpAndPlansDialogs({
           </div>
         </div>
 
-        <div className="modal-footer">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              helpDialogRef.current?.close();
-              cloudDialogRef.current?.showModal();
-            }}
-          >
-            {helpLang === "zh" ? "开源与云托管方案" : "OSS & Cloud Plans"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            {...({ autofocus: "" } as Record<string, string>)}
-            onClick={() => helpDialogRef.current?.close()}
-          >
-            {helpLang === "zh" ? "我知道了" : "Close Guide"}
-          </button>
-        </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  helpDialogRef.current?.close();
+                  cloudDialogRef.current?.showModal();
+                }}
+              >
+                {helpLang === "zh" ? "开源与云托管方案" : "OSS & Cloud Plans"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                {...({ autofocus: "" } as Record<string, string>)}
+                onClick={() => helpDialogRef.current?.close()}
+              >
+                {helpLang === "zh" ? "我知道了" : "Close Guide"}
+              </button>
+            </div>
+          </>
+        )}
       </dialog>
 
       <dialog
@@ -140,7 +148,9 @@ export function HelpAndPlansDialogs({
         aria-labelledby={cloudTitleId}
         data-testid="dialog-cloud-plans"
       >
-        <div className="modal-header">
+        {cloudOpen && (
+          <>
+            <div className="modal-header">
           <h2 id={cloudTitleId} className="modal-title">
             WeSlack 开源自托管与 Cloud 托管方案
           </h2>
@@ -312,7 +322,9 @@ export function HelpAndPlansDialogs({
             </div>
           </form>
         </div>
+          </>
+        )}
       </dialog>
     </>
   );
-}
+});
