@@ -189,7 +189,7 @@ fn pure_ack_regex() -> &'static Regex {
     })
 }
 
-fn is_pure_courtesy_ack(text: &str) -> bool {
+pub fn is_pure_courtesy_ack(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return true;
@@ -879,6 +879,7 @@ pub fn scan_actionable_events_at(store: &HybridStore, now_ts: i64) -> Result<Vec
             notified_at_ts: None,
             created_at_ts: now_ts,
             updated_at_ts: now_ts,
+            waiting_on: "owner".to_string(),
         };
         let _ = store.upsert_proactive_item(&item, &[]);
 
@@ -989,6 +990,15 @@ fn build_prompt(
     )
     .map(|m| crate::memory::format_memories_for_prompt(&m))
     .unwrap_or_default();
+    let commitments_section = crate::ops_engine::format_commitments_for_prompt(
+        store.raw_conn(),
+        Some(&task.source_session_id),
+        false,
+    )
+    .ok()
+    .filter(|s| !s.trim().is_empty())
+    .map(|s| format!("\n## 当前生效约定与承诺（仅非私密圈层）\n{s}\n"))
+    .unwrap_or_default();
     let skill_section = crate::skills_registry::format_skills_for_prompt(
         &crate::skills_registry::match_skills_for_text(&query_hint, 3),
     );
@@ -1021,7 +1031,7 @@ fn build_prompt(
         ),
     };
     format!(
-        "# 你要执行的任务（严格只处理下方这批刚触发的新消息，严禁串台回答工作区或历史中已结案的旧话题）\n{text}\n{persona}{voice}{ws}{mem}{skills}\n\
+        "# 你要执行的任务（严格只处理下方这批刚触发的新消息，严禁串台回答工作区或历史中已结案的旧话题）\n{text}\n{persona}{voice}{ws}{cmt}{mem}{skills}\n\
          # 来源\n这条任务来自用户微信会话「{session}」。如果上方新消息本质是群发广告、推销福利或无需回复的收尾寒暄，直接说明「无需回复」即可，不要生造回复或去答上周的旧事。\n\n\
          # 执行要求\n\
          1. 先盘点本机可用技能（~/.claude/skills 与 ~/.agents/skills），有匹配的优先复用，不要另造轮子。\n\
@@ -1034,6 +1044,7 @@ fn build_prompt(
         persona = persona_section,
         voice = voice_section,
         ws = workspace_section,
+        cmt = commitments_section,
         mem = memory_section,
         skills = skill_section
     )
@@ -1313,6 +1324,7 @@ pub fn refresh_agent_tasks(db_path: &Path) -> Result<()> {
                     notified_at_ts: None,
                     created_at_ts: now_ts,
                     updated_at_ts: now_ts,
+                    waiting_on: "owner".to_string(),
                 };
                 let _ = store.upsert_proactive_item(&fail_item, &[]);
             }
@@ -1373,6 +1385,7 @@ pub fn refresh_agent_tasks(db_path: &Path) -> Result<()> {
                 notified_at_ts: None,
                 created_at_ts: now_ts,
                 updated_at_ts: now_ts,
+                waiting_on: "owner".to_string(),
             };
             let _ = store.upsert_proactive_item(&fail_item, &[]);
         } else if matches!(status, STATUS_NEEDS_CONFIRMATION | STATUS_DONE) {
@@ -1396,6 +1409,7 @@ pub fn refresh_agent_tasks(db_path: &Path) -> Result<()> {
                 notified_at_ts: None,
                 created_at_ts: now_ts,
                 updated_at_ts: now_ts,
+                waiting_on: "owner".to_string(),
             };
             let _ = store.upsert_proactive_item(&item, &[]);
         }
@@ -1426,6 +1440,7 @@ pub fn refresh_agent_tasks(db_path: &Path) -> Result<()> {
                     notified_at_ts: None,
                     created_at_ts: now_ts,
                     updated_at_ts: now_ts,
+                    waiting_on: "owner".to_string(),
                 };
                 let _ = alert_store.upsert_proactive_item(&fail_item, &[]);
             }
@@ -1470,6 +1485,8 @@ pub fn auto_dispatch_bound_delivery_tasks(db_path: &Path) -> Result<Vec<AgentTas
     };
 
     let tasks = store.list_agent_tasks(50)?;
+    let settings = store.load_settings().unwrap_or_default();
+    let owner_identity = store.dominant_sender_identity(2).ok().flatten();
     drop(store);
 
     let mut dispatched = Vec::new();
@@ -1483,6 +1500,7 @@ pub fn auto_dispatch_bound_delivery_tasks(db_path: &Path) -> Result<Vec<AgentTas
         if !session.whitelisted
             || session.blacklisted
             || session.circle == CircleTier::FamilyInner
+            || session.agent_paused_until > now_secs()
         {
             continue;
         }
@@ -1495,6 +1513,50 @@ pub fn auto_dispatch_bound_delivery_tasks(db_path: &Path) -> Result<Vec<AgentTas
             continue;
         }
         if occupied_workspaces.contains(&binding.workspace_path) {
+            continue;
+        }
+        // 派单前原子复核：若刚被人工暂停、状态已变，或主理人已在微信发出实质性回复，立即中止拉起子进程
+        let pre_spawn_ok = HybridStore::open(db_path)
+            .ok()
+            .and_then(|fresh| {
+                let latest_task = fresh.get_agent_task(&task.task_id).ok().flatten()?;
+                if latest_task.status != STATUS_PROPOSED {
+                    return Some(false);
+                }
+                let latest_sess = fresh.get_session(&task.source_session_id).ok().flatten()?;
+                if latest_sess.agent_paused_until > now_secs() {
+                    return Some(false);
+                }
+                let owner_speakers = build_owner_identity_set(
+                    &settings.current_user_aliases,
+                    Some(&binding),
+                    owner_identity.as_ref(),
+                );
+                let max_src_rowid: i64 = latest_task
+                    .source_message_ids
+                    .iter()
+                    .filter_map(|mid| {
+                        fresh
+                            .raw_conn()
+                            .query_row(
+                                "SELECT rowid FROM messages WHERE message_id = ?1 LIMIT 1",
+                                rusqlite::params![mid],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .ok()
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if max_src_rowid > 0
+                    && replied_after(&fresh, &task.source_session_id, max_src_rowid, &owner_speakers)
+                        .unwrap_or(false)
+                {
+                    return Some(false);
+                }
+                Some(true)
+            })
+            .unwrap_or(false);
+        if !pre_spawn_ok {
             continue;
         }
         if let Ok(started) = approve_agent_task(db_path, &task.task_id, Some(agent_id)) {

@@ -269,6 +269,7 @@ pub fn evaluate_session_proactive_events(
                         notified_at_ts: None,
                         created_at_ts: msg.timestamp,
                         updated_at_ts: now_ts,
+                        waiting_on: "owner".to_string(),
                     };
                     if store.upsert_proactive_item(&item, &[])? {
                         created += 1;
@@ -335,6 +336,7 @@ pub fn evaluate_session_proactive_events(
                 notified_at_ts: None,
                 created_at_ts: msg.timestamp,
                 updated_at_ts: now_ts,
+                waiting_on: "owner".to_string(),
             };
             if store.upsert_proactive_item(&item, &mat_ids)? {
                 let _ = store.increment_subscription_hit(&sub.sub_id);
@@ -391,6 +393,7 @@ pub fn evaluate_session_proactive_events(
                     notified_at_ts: None,
                     created_at_ts: msg.timestamp,
                     updated_at_ts: now_ts,
+                    waiting_on: "owner".to_string(),
                 };
                 if store.upsert_proactive_item(&item, &[])? {
                     created += 1;
@@ -509,6 +512,7 @@ pub fn evaluate_session_proactive_events(
                 notified_at_ts: None,
                 created_at_ts: msg.timestamp,
                 updated_at_ts: now_ts,
+                waiting_on: "owner".to_string(),
             };
             if store.upsert_proactive_item(&item, &mat_ids)? {
                 created += 1;
@@ -536,7 +540,33 @@ pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<us
             || session.blacklisted
             || session.session_id == "filehelper"
             || session.circle == CircleTier::CommunityRadar
+            || session.agent_paused_until > now_ts
         {
+            continue;
+        }
+        // 若该会话当前有等待对方/外部的生效约定或开放事项，跳过 SLA 催办
+        let waiting_external = crate::ops_engine::list_commitments(
+            store.raw_conn(),
+            None,
+            Some(&session.session_id),
+            Some("active"),
+            true,
+        )
+        .map(|list| {
+            list.iter()
+                .any(|c| matches!(c.waiting_on.as_str(), "counterparty" | "external"))
+        })
+        .unwrap_or(false)
+            || store
+                .list_proactive_items(None, false, 200)
+                .map(|items| {
+                    items.iter().any(|i| {
+                        i.session_id == session.session_id
+                            && matches!(i.waiting_on.as_str(), "counterparty" | "external")
+                    })
+                })
+                .unwrap_or(false);
+        if waiting_external {
             continue;
         }
         let msgs = store.get_session_messages(&session.session_id, 50)?;
@@ -614,6 +644,7 @@ pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<us
                     notified_at_ts: None,
                     created_at_ts: last_msg.timestamp,
                     updated_at_ts: now_ts,
+                    waiting_on: "owner".to_string(),
                 };
                 if store.upsert_proactive_item(&item, &mat_ids)? {
                     created += 1;
@@ -663,6 +694,7 @@ pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<us
                     notified_at_ts: None,
                     created_at_ts: now_ts,
                     updated_at_ts: now_ts,
+                    waiting_on: "owner".to_string(),
                 };
                 if store.upsert_proactive_item(&item, &mat_ids)? {
                     created += 1;
@@ -720,6 +752,7 @@ pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<us
                     notified_at_ts: None,
                     created_at_ts: now_ts,
                     updated_at_ts: now_ts,
+                    waiting_on: "owner".to_string(),
                 };
                 if store.upsert_proactive_item(&item, &mat_ids)? {
                     created += 1;
@@ -802,6 +835,7 @@ pub fn create_manual_reminder(
         notified_at_ts: None,
         created_at_ts: now_ts,
         updated_at_ts: now_ts,
+        waiting_on: "owner".to_string(),
     };
     let _ = store.upsert_proactive_item(&item, &mat_ids)?;
     store
@@ -809,6 +843,19 @@ pub fn create_manual_reminder(
         .into_iter()
         .find(|i| i.dedup_key == dedup_key)
         .ok_or_else(|| WeSlackError::StorageIo("创建定时提醒失败".into()))
+}
+
+/// 校验过去 1 小时内离席手机 Webhook 推送是否未达全局上限（仅限制外发推送，绝不影响应用内本地提醒卡片）。
+pub fn can_send_mobile_alert(store: &HybridStore, now_ts: i64) -> Result<bool> {
+    let cfg = store.load_proactive_settings()?;
+    if cfg.max_mobile_alerts_per_hour == 0 {
+        return Ok(false);
+    }
+    let recent = crate::ops_engine::count_recent_mobile_alerts(
+        store.raw_conn(),
+        now_ts.saturating_sub(3600),
+    )?;
+    Ok(recent < cfg.max_mobile_alerts_per_hour as usize)
 }
 
 /// 评估晨报/晚报（含休眠补发窗口）、反打扰免打扰时段、单会话冷却与合盖唤醒风暴折叠。
@@ -851,12 +898,22 @@ pub fn dispatch_due_notifications(
     let mut silent_mark_ids: Vec<String> = Vec::new();
 
     for item in due {
-        let session_muted = store
-            .get_session(&item.session_id)?
-            .map(|s| s.proactive_muted)
-            .unwrap_or(false);
+        let sess_opt = store.get_session(&item.session_id)?;
+        let session_muted = sess_opt.as_ref().map(|s| s.proactive_muted).unwrap_or(false);
         if session_muted {
             silent_mark_ids.push(item.item_id.clone());
+            continue;
+        }
+        let is_sla_item = matches!(
+            item.kind,
+            ProactiveKind::OrderOrService | ProactiveKind::FollowupNudge
+        ) && item.session_id != "filehelper";
+        let session_paused = sess_opt
+            .as_ref()
+            .map(|s| s.agent_paused_until > now_ts)
+            .unwrap_or(false);
+        let waiting_external = matches!(item.waiting_on.as_str(), "counterparty" | "external");
+        if is_sla_item && (session_paused || waiting_external) {
             continue;
         }
 
@@ -1003,6 +1060,7 @@ fn maybe_generate_daily_brief(
         notified_at_ts: None,
         created_at_ts: now_ts,
         updated_at_ts: now_ts,
+        waiting_on: "owner".to_string(),
     };
     let _ = store.upsert_proactive_item(&item, &[])?;
     store.engine_set(meta_key, today)?;

@@ -71,6 +71,55 @@ pub fn mcp_tools_manifest() -> Value {
                         "limit": { "type": "integer", "default": 20 }
                     }
                 }
+            },
+            {
+                "name": "investigate_brief",
+                "description": "只读执行有界多轮证据推理简报（强制启用家人隐私硬锁，绝不读取家人会话）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "max_rounds": { "type": "integer", "default": 3 }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "get_graph_neighbors",
+                "description": "只读查询本地知识图谱 1-2 跳邻域节点与边（强制启用家人与私聊隐私硬锁）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "node_id": { "type": "string" },
+                        "query": { "type": "string" },
+                        "kinds": { "type": "array", "items": { "type": "string" } },
+                        "hops": { "type": "integer", "default": 1 },
+                        "limit": { "type": "integer", "default": 40 }
+                    }
+                }
+            },
+            {
+                "name": "get_entity_journey",
+                "description": "只读获取指定人物或事项的统一时间线与停滞信号（强制启用家人隐私硬锁）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "memory_id": { "type": "string" },
+                        "session_id": { "type": "string" },
+                        "query": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "compare_activity_periods",
+                "description": "只读按本地日历对比两个周期的微信与分身活动指标（零基线诚实返回 null，强制启用家人隐私硬锁）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" }
+                    },
+                    "required": ["query"]
+                }
             }
         ]
     })
@@ -213,6 +262,97 @@ fn dispatch_mcp_tool(store: &HybridStore, tool_name: &str, args: &Value) -> Resu
             // 外部 MCP 强制启用家人硬隐私锁（include_family = false）
             Ok(serde_json::to_value(store.list_memory_profiles(kind, query, false, limit)?)
                 .unwrap_or_default())
+        }
+        "investigate_brief" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if query.is_empty() {
+                return Err(crate::error::WeSlackError::InvalidInput("query 不能为空".to_string()));
+            }
+            let max_rounds = args
+                .get("max_rounds")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(1, 3) as u8);
+            // 外部 MCP 硬锁 include_family = false
+            let report = crate::intel_reasoner::investigate_query(
+                store,
+                store.raw_conn(),
+                query,
+                None,
+                max_rounds,
+                false,
+            )?;
+            Ok(serde_json::to_value(report).unwrap_or_default())
+        }
+        "get_graph_neighbors" => {
+            let node_id = args.get("node_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let query = args.get("query").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let kinds: Vec<String> = args
+                .get("kinds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let hops = args.get("hops").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 2) as u8;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40).clamp(1, 200) as usize;
+            let has_nodes: i64 = store
+                .raw_conn()
+                .query_row("SELECT COUNT(*) FROM kg_nodes", [], |r| r.get(0))
+                .unwrap_or(0);
+            if has_nodes == 0 {
+                let _ = crate::intel_graph::sync_knowledge_graph(
+                    store.raw_conn(),
+                    chrono::Utc::now().timestamp(),
+                );
+            }
+            // 外部 MCP 硬锁 include_family = false, allow_one_to_one = false
+            let res = crate::intel_graph::graph_neighbors(
+                store.raw_conn(),
+                node_id,
+                query,
+                &kinds,
+                hops,
+                false,
+                false,
+                limit,
+            )?;
+            Ok(serde_json::to_value(res).unwrap_or_default())
+        }
+        "get_entity_journey" => {
+            let memory_id = args.get("memory_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let session_id = args.get("session_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let query = args.get("query").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            if let Some(sid) = session_id {
+                if family_sids.contains(sid) {
+                    return Err(crate::error::WeSlackError::InvalidInput(
+                        "家人与至亲会话启用本机硬隐私锁，禁止外部 MCP 读取时间线".to_string(),
+                    ));
+                }
+            }
+            // 外部 MCP 硬锁 include_family = false
+            let report = crate::intel_reasoner::build_entity_journey(
+                store.raw_conn(),
+                memory_id,
+                session_id,
+                query,
+                false,
+            )?;
+            Ok(serde_json::to_value(report).unwrap_or_default())
+        }
+        "compare_activity_periods" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if query.is_empty() {
+                return Err(crate::error::WeSlackError::InvalidInput("query 不能为空".to_string()));
+            }
+            // 外部 MCP 硬锁 include_family = false
+            crate::intel_reasoner::compare_activity_periods_sql(
+                store.raw_conn(),
+                query,
+                chrono::Utc::now().timestamp(),
+                false,
+            )
         }
         other => Err(crate::error::WeSlackError::InvalidInput(format!(
             "未知只读 MCP 工具: {}",

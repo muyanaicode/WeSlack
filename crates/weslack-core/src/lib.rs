@@ -1,3 +1,4 @@
+pub mod ai_metering;
 pub mod beeper_adapter;
 pub mod agent_tasks;
 pub mod agent_chat;
@@ -13,15 +14,20 @@ pub mod demo_seed;
 pub mod error;
 pub mod handoff;
 pub mod hardware_pod;
+pub mod intel_graph;
+pub mod intel_reasoner;
 pub mod local_runtime;
 pub mod mcp_bridge;
 pub mod memory;
 pub mod models;
+pub mod net_guard;
+pub mod ops_engine;
 pub mod personal_brain;
 pub mod proactive;
 pub mod provider_config;
 pub mod rpc;
 pub mod security;
+pub mod session_focus;
 pub mod skills_registry;
 pub mod storage;
 pub mod temporal;
@@ -195,7 +201,11 @@ mod tests {
                 "search_messages",
                 "get_contacts",
                 "get_new_messages",
-                "get_memory_profiles"
+                "get_memory_profiles",
+                "investigate_brief",
+                "get_graph_neighbors",
+                "get_entity_journey",
+                "compare_activity_periods"
             ]
         );
 

@@ -196,6 +196,10 @@ pub struct ChatSession {
     pub routing_mode: SessionRoutingMode,
     #[serde(default)]
     pub bound_channel_id: Option<String>,
+    #[serde(default)]
+    pub agent_paused_until: i64,
+    #[serde(default)]
+    pub pause_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -739,12 +743,18 @@ pub struct ProactiveItem {
     pub subscription_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_at_ts: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub remind_at_ts: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub notified_at_ts: Option<i64>,
     pub created_at_ts: i64,
     pub updated_at_ts: i64,
+    #[serde(default = "default_waiting_on_owner")]
+    pub waiting_on: String,
+}
+
+fn default_waiting_on_owner() -> String {
+    "owner".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -777,6 +787,17 @@ pub struct ProactiveSettings {
     pub evening_brief_time: String,
     #[serde(default)]
     pub mobile_alert_webhook_url: String,
+    #[serde(default = "default_owner_takeover_pause_hours")]
+    pub owner_takeover_pause_hours: u32,
+    #[serde(default = "default_max_mobile_alerts_per_hour")]
+    pub max_mobile_alerts_per_hour: u32,
+}
+
+fn default_owner_takeover_pause_hours() -> u32 {
+    6
+}
+fn default_max_mobile_alerts_per_hour() -> u32 {
+    8
 }
 
 fn default_true() -> bool {
@@ -824,6 +845,8 @@ impl Default for ProactiveSettings {
             morning_brief_time: default_morning_brief(),
             evening_brief_time: default_evening_brief(),
             mobile_alert_webhook_url: String::new(),
+            owner_takeover_pause_hours: default_owner_takeover_pause_hours(),
+            max_mobile_alerts_per_hour: default_max_mobile_alerts_per_hour(),
         }
     }
 }

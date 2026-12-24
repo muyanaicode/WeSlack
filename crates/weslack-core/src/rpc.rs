@@ -21,7 +21,7 @@ use crate::daemon::{
     install_macos_app_launch_agent, install_macos_launch_agent, read_daemon_status, run_daemon_tick,
     uninstall_macos_app_launch_agent, uninstall_macos_launch_agent,
 };
-use crate::deep_analysis::analyze_pasted_text;
+use crate::deep_analysis::analyze_text_with_usage;
 use crate::degrade::VisualOcrDeduplicator;
 use crate::demo_seed::seed_demo_workspace;
 use crate::error::{Result, WeSlackError};
@@ -44,7 +44,6 @@ use crate::vault_adapter::WechatVaultAdapter;
 use crate::window_tracker::probe_desktop_wechat_snap;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::time::Duration;
 
 /// 桌面 Tauri IPC 与本地验证预览服务共用的确定性 RPC 分发器。
 pub fn dispatch_rpc(db_path: &Path, method: &str, params: &Value) -> Value {
@@ -153,6 +152,12 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let agent_skills = crate::skills_registry::discover_local_skills();
             let provider_presets = list_provider_presets();
             let agent_persona = store.load_agent_persona().unwrap_or_default();
+            let unified_counters = crate::ops_engine::compute_unified_counters(
+                store.raw_conn(),
+                now_ts_boot,
+                true,
+            )
+            .ok();
             Ok(json!({
                 "sessions": sessions,
                 "contacts": contacts,
@@ -175,6 +180,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "proactive_settings": proactive_settings,
                 "daemon_status": daemon_status,
                 "proactive_rev": proactive_rev,
+                "unified_counters": unified_counters,
                 "agent_tasks": store.list_agent_tasks(30).unwrap_or_default(),
                 "agent_chats": store.list_agent_chats(40).unwrap_or_default(),
                 "chief_chat_id": chief_chat_id,
@@ -853,18 +859,19 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             if body.len() > 16 * 1024 {
                 return Err(WeSlackError::InvalidInput("云同步载荷超过 16KB".into()));
             }
-            let agent = ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(4))
-                .timeout_read(Duration::from_secs(8))
-                .build();
-            let response = agent
-                .post(url.trim())
-                .set("Content-Type", "application/json")
-                .set("Authorization", &format!("Bearer {}", secret))
-                .send_string(&body)
-                .map_err(|e| WeSlackError::WebhookDeliveryFailed(e.to_string()))?;
-            if !(200..300).contains(&response.status()) {
-                return Err(WeSlackError::WebhookDeliveryFailed(format!("HTTP {}", response.status())));
+            let allow_loopback = crate::security::is_loopback_url(url.trim(), true);
+            let auth_hdr = format!("Bearer {}", secret);
+            let response = crate::net_guard::safe_post_json(
+                url.trim(),
+                &[("Authorization", auth_hdr.as_str())],
+                &body,
+                8,
+                1024 * 1024,
+                allow_loopback,
+            )
+            .map_err(|e| WeSlackError::WebhookDeliveryFailed(e.to_string()))?;
+            if !(200..300).contains(&response.status) {
+                return Err(WeSlackError::WebhookDeliveryFailed(format!("HTTP {}", response.status)));
             }
             store.engine_set(
                 &format!("cloud_sync:{}", insight.event_id),
@@ -892,7 +899,26 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 settings.llm_api_key_env = updated.providers.byok.api_key_env.clone();
             }
             let _ = store.save_settings(&settings);
-            Ok(serde_json::to_value(to_public_settings(&updated)).unwrap_or_default())
+            let pub_view = to_public_settings(&updated);
+            let _ = crate::ops_engine::append_audit_event(
+                store.raw_conn(),
+                chrono::Utc::now().timestamp(),
+                "owner",
+                "save_provider_settings",
+                "provider_config",
+                "active",
+                "{}",
+                &json!({
+                    "active": pub_view.active,
+                    "leaves_computer": pub_view.leaves_computer,
+                    "destination_host": pub_view.destination_host,
+                    "active_model": pub_view.active_model
+                })
+                .to_string(),
+                "{}",
+                false,
+            );
+            Ok(serde_json::to_value(pub_view).unwrap_or_default())
         }
         "analyze_text" => {
             let text = params
@@ -904,8 +930,35 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let settings = store.load_settings()?;
-            let draft = analyze_pasted_text(chat, text, &settings)?;
+            let (draft, usage_opt) = analyze_text_with_usage(chat, text, &settings)?;
             let entry = store.save_analysis_entry(&draft)?;
+            if let Some(usage) = usage_opt {
+                let p_cfg = load_provider_config(Some(&settings));
+                let provider_label = format!("{:?}", p_cfg.active).to_lowercase();
+                let model_label = to_public_settings(&p_cfg).active_model;
+                let _ = crate::ai_metering::record_ai_usage(
+                    store.raw_conn(),
+                    &crate::ai_metering::AiUsageInput {
+                        execution_id: format!("analyze-entry-{}", entry.id),
+                        provider: provider_label,
+                        model: model_label,
+                        billing_mode: "api_key".to_string(),
+                        currency: "USD".to_string(),
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        cache_read_tokens: usage.cache_read_tokens,
+                        cache_write_tokens: usage.cache_write_tokens,
+                        reasoning_tokens: usage.reasoning_tokens,
+                        explicit_cost_micro: usage.provider_cost_micro,
+                        rounds_count: 1,
+                        context_breakdown: json!({
+                            "paste_chars": text.chars().count() as i64
+                        }),
+                        session_scope_hash: format!("entry:{}", entry.id),
+                        created_at_ts: chrono::Utc::now().timestamp(),
+                    },
+                );
+            }
             let mut entries = store.list_analysis_entries("", 50)?;
             hydrate_entry_quotes(&store, &mut entries);
             Ok(json!({
@@ -1163,6 +1216,18 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     .to_string();
                 let approve = action == "done";
                 let note = crate::personal_brain::decide_company_run(&run_id, approve)?;
+                let _ = crate::ops_engine::append_audit_event(
+                    store.raw_conn(),
+                    now_ts,
+                    "owner",
+                    "decide_company_run",
+                    "company_run",
+                    &run_id,
+                    "{}",
+                    &json!({ "approve": approve, "note": note }).to_string(),
+                    "{}",
+                    false,
+                );
                 company_decision = Some(json!({
                     "ok": true,
                     "run_id": run_id,
@@ -1175,6 +1240,18 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 if key.starts_with("cloud-approval:") && matches!(action.as_str(), "done" | "dismiss") {
                     let approve = action == "done";
                     let note = crate::personal_brain::decide_cloud_approval(key, approve)?;
+                    let _ = crate::ops_engine::append_audit_event(
+                        store.raw_conn(),
+                        now_ts,
+                        "owner",
+                        "decide_cloud_approval",
+                        "cloud_approval",
+                        key,
+                        "{}",
+                        &json!({ "approve": approve, "note": note }).to_string(),
+                        "{}",
+                        false,
+                    );
                     cloud_decision = Some(json!({
                         "ok": true,
                         "dedup_key": key,
@@ -1189,6 +1266,18 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     let decision_id = key.strip_prefix("decision-ledger:").unwrap_or("");
                     let approve = action == "done";
                     let note = crate::personal_brain::decide_ledger_decision(decision_id, approve)?;
+                    let _ = crate::ops_engine::append_audit_event(
+                        store.raw_conn(),
+                        now_ts,
+                        "owner",
+                        "decide_ledger_decision",
+                        "decision_ledger",
+                        decision_id,
+                        "{}",
+                        &json!({ "approve": approve, "note": note }).to_string(),
+                        "{}",
+                        false,
+                    );
                     ledger_decision = Some(json!({
                         "ok": true,
                         "decision_id": decision_id,
@@ -2404,6 +2493,456 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "chief_turns": store.list_agent_turns(chief_id, 60).unwrap_or_default(),
                 "proactive_items": store.list_proactive_items(None, false, 60)?
             }))
+        }
+        "commitments_list" => {
+            let scope_kind = params
+                .get("scope_kind")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let scope_id = params
+                .get("scope_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let status = params
+                .get("status")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let include_family = params
+                .get("include_family")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let commitments = crate::ops_engine::list_commitments(
+                store.raw_conn(),
+                scope_kind,
+                scope_id,
+                status,
+                include_family,
+            )?;
+            Ok(json!({ "commitments": commitments }))
+        }
+        "commitment_upsert" => {
+            let input: crate::ops_engine::CommitmentUpsertInput =
+                serde_json::from_value(params.clone())
+                    .map_err(|e| WeSlackError::InvalidInput(format!("约定参数无效: {e}")))?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let res = crate::ops_engine::upsert_commitment(store.raw_conn(), &input, now_ts)?;
+            let _ = store.bump_proactive_rev();
+            Ok(serde_json::to_value(res).unwrap_or_default())
+        }
+        "commitment_close" => {
+            let commitment_id = req_str(params, "commitment_id")?;
+            let status = params
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("fulfilled");
+            let close_reason = params
+                .get("close_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let now_ts = chrono::Utc::now().timestamp();
+            let commitment = crate::ops_engine::close_commitment(
+                store.raw_conn(),
+                &commitment_id,
+                status,
+                close_reason,
+                now_ts,
+            )?;
+            let _ = store.bump_proactive_rev();
+            Ok(json!({ "commitment": commitment }))
+        }
+        "session_agent_pause" => {
+            let sid = req_str(params, "session_id")?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let paused_until_ts = params
+                .get("paused_until_ts")
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| {
+                    let hours = params
+                        .get("hours")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(6)
+                        .clamp(1, 24 * 30);
+                    now_ts.saturating_add(hours.saturating_mul(3600))
+                });
+            let reason = params
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("manual_pause");
+            store.set_session_agent_pause(&sid, paused_until_ts, reason)?;
+            let is_family = store
+                .get_session(&sid)?
+                .map(|s| s.circle == CircleTier::FamilyInner)
+                .unwrap_or(false);
+            let _ = crate::ops_engine::append_audit_event(
+                store.raw_conn(),
+                now_ts,
+                "owner",
+                "session_agent_pause",
+                "session",
+                &sid,
+                "{}",
+                &json!({ "paused_until_ts": paused_until_ts, "reason": reason }).to_string(),
+                "{}",
+                is_family,
+            );
+            Ok(json!({
+                "session": store.get_session(&sid)?,
+                "paused_until_ts": paused_until_ts,
+                "reason": reason
+            }))
+        }
+        "session_agent_resume" => {
+            let sid = req_str(params, "session_id")?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let latest_owner_ts = store.latest_non_ack_owner_reply_ts(&sid).unwrap_or(0);
+            if latest_owner_ts > 0 {
+                let _ = store.engine_set(
+                    &format!("owner_takeover_seen_ts:{sid}"),
+                    &latest_owner_ts.to_string(),
+                );
+            }
+            store.set_session_agent_pause(&sid, 0, "")?;
+            let is_family = store
+                .get_session(&sid)?
+                .map(|s| s.circle == CircleTier::FamilyInner)
+                .unwrap_or(false);
+            let _ = crate::ops_engine::append_audit_event(
+                store.raw_conn(),
+                now_ts,
+                "owner",
+                "session_agent_resume",
+                "session",
+                &sid,
+                "{}",
+                &json!({ "paused_until_ts": 0 }).to_string(),
+                "{}",
+                is_family,
+            );
+            Ok(json!({
+                "session": store.get_session(&sid)?
+            }))
+        }
+        "followup_draft_generate" => {
+            let sid = req_str(params, "session_id")?;
+            let save = params.get("save").and_then(|v| v.as_bool()).unwrap_or(false);
+            let now_ts = chrono::Utc::now().timestamp();
+            let voice = crate::personal_brain::learn_owner_voice_profile(&store);
+            // 严格只读（红线 #1）：绝不写入 messages 或外发微信
+            let (draft, sources, source_kind) = crate::ops_engine::generate_followup_draft(
+                store.raw_conn(),
+                &sid,
+                voice.uses_space_clauses,
+                save,
+                now_ts,
+            )?;
+            Ok(json!({
+                "session_id": sid,
+                "draft": draft,
+                "sources": sources,
+                "source_kind": source_kind
+            }))
+        }
+        "session_draft_get" => {
+            let sid = req_str(params, "session_id")?;
+            let draft = crate::ops_engine::get_session_draft(store.raw_conn(), &sid)?;
+            Ok(json!({ "draft": draft }))
+        }
+        "session_draft_save" => {
+            let sid = req_str(params, "session_id")?;
+            let draft_text = params
+                .get("draft_text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let source_kind = params
+                .get("source_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("manual");
+            let now_ts = chrono::Utc::now().timestamp();
+            let draft = crate::ops_engine::save_session_draft(
+                store.raw_conn(),
+                &sid,
+                draft_text,
+                source_kind,
+                now_ts,
+            )?;
+            Ok(json!({ "draft": draft }))
+        }
+        "session_draft_clear" => {
+            let sid = req_str(params, "session_id")?;
+            crate::ops_engine::clear_session_draft(store.raw_conn(), &sid)?;
+            Ok(json!({ "cleared": true, "session_id": sid }))
+        }
+        "agenda_availability" => {
+            let date_str = req_str(params, "date")?;
+            let duration_minutes = params
+                .get("duration_minutes")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(30)
+                .clamp(5, 480);
+            let work_start = params
+                .get("work_start")
+                .and_then(|v| v.as_str())
+                .unwrap_or("09:00");
+            let work_end = params
+                .get("work_end")
+                .and_then(|v| v.as_str())
+                .unwrap_or("18:00");
+            let tz_offset_secs = params
+                .get("tz_offset_secs")
+                .and_then(|v| v.as_i64())
+                .map(|n| n as i32);
+            let slots = crate::ops_engine::query_agenda_availability(
+                store.raw_conn(),
+                &date_str,
+                duration_minutes,
+                work_start,
+                work_end,
+                tz_offset_secs,
+            )?;
+            Ok(json!({ "date": date_str, "slots": slots }))
+        }
+        "agenda_conflicts_check" => {
+            let start_ts = params
+                .get("start_ts")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| WeSlackError::InvalidInput("缺少必填参数 `start_ts`".into()))?;
+            let duration_minutes = params
+                .get("duration_minutes")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(30)
+                .clamp(5, 480);
+            let conflicts = crate::ops_engine::query_agenda_conflicts(
+                store.raw_conn(),
+                start_ts,
+                duration_minutes,
+            )?;
+            Ok(json!({
+                "start_ts": start_ts,
+                "duration_minutes": duration_minutes,
+                "conflicts": conflicts
+            }))
+        }
+        "unified_counters" => {
+            let include_family = params
+                .get("include_family")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let now_ts = chrono::Utc::now().timestamp();
+            let counters = crate::ops_engine::compute_unified_counters(
+                store.raw_conn(),
+                now_ts,
+                include_family,
+            )?;
+            Ok(serde_json::to_value(counters).unwrap_or_default())
+        }
+        "audit_events_list" => {
+            let entity_type = params
+                .get("entity_type")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let entity_id = params
+                .get("entity_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .clamp(1, 500) as usize;
+            let events = crate::ops_engine::list_audit_events(
+                store.raw_conn(),
+                entity_type,
+                entity_id,
+                limit,
+            )?;
+            Ok(json!({ "events": events }))
+        }
+        "audit_verify" => {
+            let report = crate::ops_engine::verify_audit_chain(store.raw_conn())?;
+            Ok(serde_json::to_value(report).unwrap_or_default())
+        }
+        "entity_lineage" => {
+            let entity_type = req_str(params, "entity_type")?;
+            let entity_id = req_str(params, "entity_id")?;
+            let links = crate::ops_engine::get_entity_lineage(
+                store.raw_conn(),
+                &entity_type,
+                &entity_id,
+            )?;
+            Ok(json!({ "links": links }))
+        }
+        "snapshot_create" => {
+            let kind = params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("manual");
+            let info =
+                crate::ops_engine::create_atomic_snapshot(store.raw_conn(), db_path, kind)?;
+            let _ = crate::ops_engine::append_audit_event(
+                store.raw_conn(),
+                chrono::Utc::now().timestamp(),
+                "owner",
+                "snapshot_create",
+                "snapshot",
+                &info.filename,
+                "{}",
+                &serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string()),
+                "{}",
+                false,
+            );
+            Ok(serde_json::to_value(info).unwrap_or_default())
+        }
+        "get_entity_journey" => {
+            let memory_id = params
+                .get("memory_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let session_id = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let query = params
+                .get("query")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let include_family = params
+                .get("include_family")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let report = crate::intel_reasoner::build_entity_journey(
+                store.raw_conn(),
+                memory_id,
+                session_id,
+                query,
+                include_family,
+            )?;
+            Ok(serde_json::to_value(report).unwrap_or_default())
+        }
+        "get_graph_neighbors" => {
+            let node_id = params
+                .get("node_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let query = params
+                .get("query")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let kinds: Vec<String> = params
+                .get("kinds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let hops = params
+                .get("hops")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .clamp(1, 2) as u8;
+            let include_family = params
+                .get("include_family")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let allow_one_to_one = params
+                .get("allow_one_to_one")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(40)
+                .clamp(1, 200) as usize;
+            let resync = params
+                .get("resync")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let node_count: i64 = store
+                .raw_conn()
+                .query_row("SELECT COUNT(*) FROM kg_nodes", [], |r| r.get(0))
+                .unwrap_or(0);
+            if resync || node_count == 0 {
+                let _ = crate::intel_graph::sync_knowledge_graph(
+                    store.raw_conn(),
+                    chrono::Utc::now().timestamp(),
+                );
+            }
+            let res = crate::intel_graph::graph_neighbors(
+                store.raw_conn(),
+                node_id,
+                query,
+                &kinds,
+                hops,
+                include_family,
+                allow_one_to_one,
+                limit,
+            )?;
+            Ok(serde_json::to_value(res).unwrap_or_default())
+        }
+        "chief_investigate" => {
+            let query = req_str(params, "query")?;
+            let max_rounds = params
+                .get("max_rounds")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(1, 3) as u8);
+            let include_family = params
+                .get("include_family")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let focus: Option<crate::session_focus::ConversationFocus> = params
+                .get("focus")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let report = crate::intel_reasoner::investigate_query(
+                &store,
+                store.raw_conn(),
+                &query,
+                focus.as_ref(),
+                max_rounds,
+                include_family,
+            )?;
+            Ok(serde_json::to_value(report).unwrap_or_default())
+        }
+        "get_ai_usage_summary" => {
+            let days = params
+                .get("days")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(30)
+                .clamp(1, 365);
+            let now_ts = chrono::Utc::now().timestamp();
+            crate::ai_metering::get_ai_usage_summary(store.raw_conn(), days, now_ts)
+        }
+        "save_ai_budget" => {
+            let scope_type = req_str(params, "scope_type")?;
+            let limit_micro = params
+                .get("limit_micro")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| WeSlackError::InvalidInput("缺少必填参数 `limit_micro`".into()))?;
+            let currency = params
+                .get("currency")
+                .and_then(|v| v.as_str())
+                .unwrap_or("USD");
+            let period = params
+                .get("period")
+                .and_then(|v| v.as_str())
+                .unwrap_or("monthly");
+            let enforce_block = params
+                .get("enforce_block")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let now_ts = chrono::Utc::now().timestamp();
+            crate::ai_metering::save_ai_budget(
+                store.raw_conn(),
+                &scope_type,
+                limit_micro,
+                currency,
+                period,
+                enforce_block,
+                now_ts,
+            )?;
+            let summary =
+                crate::ai_metering::get_ai_usage_summary(store.raw_conn(), 30, now_ts)?;
+            Ok(json!({ "saved": true, "summary": summary }))
         }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),
     }

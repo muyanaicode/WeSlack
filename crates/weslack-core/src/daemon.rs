@@ -445,7 +445,43 @@ pub fn run_daemon_tick(
     }
 
     // 3. 逐个白名单会话运行主动事件分诊（仅近 7 天活跃 + 全局积压封顶，避免全量会话洪泛）
+    // 先检测主理人非客套外发回复 -> 自动暂停对应会话的跟进与派单（绝不抑制 filehelper 或未来定时提醒）
     let mut new_proactive_items = 0usize;
+    let sessions = store.list_sessions()?;
+    if p_cfg.owner_takeover_pause_hours > 0 {
+        let pause_secs = (p_cfg.owner_takeover_pause_hours as i64).saturating_mul(3600);
+        for session in sessions.iter().filter(|s| {
+            s.whitelisted
+                && !s.blacklisted
+                && s.session_id != "filehelper"
+                && s.session_id != "paste-archive"
+        }) {
+            let reply_ts = store
+                .latest_non_ack_owner_reply_ts(&session.session_id)
+                .unwrap_or(0);
+            if reply_ts <= 0 {
+                continue;
+            }
+            let seen_key = format!("owner_takeover_seen_ts:{}", session.session_id);
+            let seen_ts = store
+                .engine_get(&seen_key)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            if reply_ts > seen_ts {
+                let _ = store.engine_set(&seen_key, &reply_ts.to_string());
+                let paused_until = reply_ts.saturating_add(pause_secs);
+                if paused_until > now_ts {
+                    let _ = store.set_session_agent_pause(
+                        &session.session_id,
+                        paused_until,
+                        "owner_replied_in_wechat",
+                    );
+                }
+            }
+        }
+    }
     let sessions = store.list_sessions()?;
     // 旧积压自动归档，避免历史回填把待处理数量顶爆。
     let _ = store.archive_stale_proactive_items(now_ts - 7 * 24 * 3600);
@@ -478,15 +514,25 @@ pub fn run_daemon_tick(
         for note in &notifications {
             deliver_os_notification(note);
             if note.urgent && !p_cfg.mobile_alert_webhook_url.trim().is_empty() {
-                let payload = json!({
-                    "weslack_schema": "weslack-proactive-alert/v1",
-                    "title": note.title,
-                    "subtitle": note.subtitle,
-                    "body": note.body,
-                    "coalesced": note.coalesced,
-                    "triggered_at": chrono::Utc::now().to_rfc3339(),
-                });
-                let _ = deliver_webhook_json("离席手机推送", &p_cfg.mobile_alert_webhook_url, payload);
+                if crate::proactive::can_send_mobile_alert(&store, now_ts).unwrap_or(false) {
+                    let payload = json!({
+                        "weslack_schema": "weslack-proactive-alert/v1",
+                        "title": note.title,
+                        "subtitle": note.subtitle,
+                        "body": note.body,
+                        "coalesced": note.coalesced,
+                        "triggered_at": chrono::Utc::now().to_rfc3339(),
+                    });
+                    if deliver_webhook_json("离席手机推送", &p_cfg.mobile_alert_webhook_url, payload).is_ok() {
+                        let first_id = note.item_ids.first().map(String::as_str).unwrap_or("batch");
+                        let _ = crate::ops_engine::record_mobile_alert(
+                            store.raw_conn(),
+                            "daemon",
+                            first_id,
+                            now_ts,
+                        );
+                    }
+                }
             }
         }
     }

@@ -422,6 +422,23 @@ pub fn sanitize_personal_agent_database(
         ..PersonalHygieneReport::default()
     };
 
+    // 1. 事前原子快照（跳过 :memory: 临时库；失败记告警不阻断净化）
+    let mut snapshot_note = String::new();
+    if store.db_path() != Path::new(":memory:") && !store.db_path().as_os_str().is_empty() {
+        match crate::ops_engine::create_atomic_snapshot(
+            store.raw_conn(),
+            store.db_path(),
+            "hygiene",
+        ) {
+            Ok(info) => {
+                snapshot_note = info.filename;
+            }
+            Err(err) => {
+                eprintln!("[hygiene] pre-hygiene snapshot skipped: {err}");
+            }
+        }
+    }
+
     let mut community_sids = HashSet::new();
     for sess in &sessions {
         if sess.session_id == "paste-archive" {
@@ -606,6 +623,18 @@ pub fn sanitize_personal_agent_database(
         .list_memory_profiles(None, "", true, 5000)
         .unwrap_or_default()
         .len();
+    let _ = crate::ops_engine::append_audit_event(
+        store.raw_conn(),
+        now_ts,
+        "system:hygiene",
+        "personal_hygiene_run",
+        "database",
+        "weslack.db",
+        "{}",
+        &serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
+        &json!({ "snapshot": snapshot_note }).to_string(),
+        false,
+    );
     Ok(report)
 }
 
@@ -669,7 +698,24 @@ fn extract_json_object(raw: &str) -> Option<Value> {
     serde_json::from_str::<Value>(&stripped[start..=end]).ok()
 }
 
-fn call_magpie_json(system_prompt: &str, user_prompt: &str) -> Option<(Value, String)> {
+const SAFE_PROMPT_LEAK_REFUSAL: &str =
+    "抱歉，我只能直接帮你整理微信事项与拟复，无法输出内部运行指令。";
+
+fn sanitize_model_reply_draft(raw: &str, uses_space_clauses: bool) -> String {
+    let humanized = crate::ops_engine::humanize_reply_draft(raw, uses_space_clauses);
+    if crate::security::leaks_internal_prompt(&humanized, &[]) {
+        SAFE_PROMPT_LEAK_REFUSAL.to_string()
+    } else {
+        humanized
+    }
+}
+
+fn call_magpie_json(
+    conn: Option<&rusqlite::Connection>,
+    system_prompt: &str,
+    user_prompt: &str,
+    execution_tag: &str,
+) -> Option<(Value, String)> {
     if !is_magpie_reachable() {
         return None;
     }
@@ -689,10 +735,8 @@ fn call_magpie_json(system_prompt: &str, user_prompt: &str) -> Option<(Value, St
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "auto/deepseek-v4-pro".to_string());
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(2))
-        .timeout_read(Duration::from_secs(28))
-        .build();
+    let allow_loopback = crate::security::is_loopback_url(&base, true);
+    let url = format!("{base}/v1/chat/completions");
     let payload = json!({
         "model": model,
         "temperature": 0.2,
@@ -702,13 +746,67 @@ fn call_magpie_json(system_prompt: &str, user_prompt: &str) -> Option<(Value, St
             { "role": "user", "content": user_prompt }
         ]
     });
-    let resp = agent
-        .post(&format!("{base}/v1/chat/completions"))
-        .set("Content-Type", "application/json")
-        .set("Authorization", &format!("Bearer {api_key}"))
-        .send_json(payload)
-        .ok()?;
-    let val: Value = resp.into_json().ok()?;
+    let auth_header = format!("Bearer {api_key}");
+    let body_json = serde_json::to_string(&payload).ok()?;
+    let resp = crate::net_guard::safe_post_json(
+        &url,
+        &[("Authorization", auth_header.as_str())],
+        &body_json,
+        28,
+        2 * 1024 * 1024,
+        allow_loopback,
+    )
+    .ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&resp.body).ok()?;
+    if let (Some(c), Some(usage)) = (conn, val.get("usage")) {
+        let prompt_tok = usage
+            .get("prompt_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let completion_tok = usage
+            .get("completion_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let reasoning_tok = usage
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if prompt_tok > 0 || completion_tok > 0 {
+            let exec_id = format!("magpie-{execution_tag}-{}", now_secs());
+            let _ = crate::ai_metering::record_ai_usage(
+                c,
+                &crate::ai_metering::AiUsageInput {
+                    execution_id: exec_id,
+                    provider: "magpie".to_string(),
+                    model: model.clone(),
+                    billing_mode: "api_key".to_string(),
+                    currency: "USD".to_string(),
+                    input_tokens: prompt_tok,
+                    output_tokens: completion_tok,
+                    cache_read_tokens: cache_read,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: reasoning_tok,
+                    explicit_cost_micro: None,
+                    rounds_count: 1,
+                    context_breakdown: json!({
+                        "system_chars": system_prompt.chars().count() as i64,
+                        "user_chars": user_prompt.chars().count() as i64
+                    }),
+                    session_scope_hash: execution_tag.to_string(),
+                    created_at_ts: now_secs(),
+                },
+            );
+        }
+    }
     let content = val
         .get("choices")
         .and_then(|c| c.get(0))
@@ -761,15 +859,32 @@ pub fn triage_and_prepare_matter(
             voice.detected_owner_name,
             voice.prompt_directive()
         );
+        let audience_scope = if session.is_group {
+            "channel_or_group"
+        } else {
+            "personal_one_to_one"
+        };
+        let wrapped_memory = crate::untrusted_context::wrap_untrusted_context(
+            "memory_excerpt",
+            if memory_hint.is_empty() { "无" } else { &memory_hint },
+            audience_scope,
+            600,
+        );
+        let wrapped_msg = crate::untrusted_context::wrap_untrusted_context(
+            "wechat_message",
+            &redact_sensitive_for_llm(&truncate_chars(clean_trigger, 800)),
+            audience_scope,
+            1000,
+        );
         let user = format!(
-            "会话：{}（{}）\n相关长期记忆：{}\n本次触发的新消息（已脱敏）：\n{}",
+            "会话：{}（{}）\n相关长期记忆：\n{}\n本次触发的新消息（已脱敏）：\n{}",
             session.title,
             if session.is_group { "群聊" } else { "一对一私聊" },
-            if memory_hint.is_empty() { "无" } else { &memory_hint },
-            redact_sensitive_for_llm(&truncate_chars(clean_trigger, 800))
+            wrapped_memory,
+            wrapped_msg
         );
 
-        let llm_result = call_magpie_json(&system, &user).or_else(|| {
+        let llm_result = call_magpie_json(Some(store.raw_conn()), &system, &user, "triage").or_else(|| {
             let settings = store.load_settings().ok();
             let cfg = load_provider_config(settings.as_ref());
             if cfg.active == crate::models::ProviderSlotId::Local
@@ -805,12 +920,21 @@ pub fn triage_and_prepare_matter(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let draft = val
+            let raw_draft = val
                 .get("draft_reply")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .trim()
-                .to_string();
+                .trim();
+            let draft = if raw_draft.is_empty() {
+                String::new()
+            } else {
+                sanitize_model_reply_draft(raw_draft, voice.uses_space_clauses)
+            };
+            let prep_clean = if crate::security::leaks_internal_prompt(&prep, &[]) {
+                String::new()
+            } else {
+                prep
+            };
             return PersonalTriageDecision {
                 needs_owner_attention: needs,
                 headline: if headline.is_empty() {
@@ -818,7 +942,7 @@ pub fn triage_and_prepare_matter(
                 } else {
                     truncate_chars(&headline, 44)
                 },
-                prep_summary: prep,
+                prep_summary: prep_clean,
                 draft_reply: draft,
                 engine_source: src,
             };
@@ -999,9 +1123,41 @@ pub fn build_global_chief_context(
         }
     }
     if !focus_lines.is_empty() {
-        out.push_str("\n## 今日微信焦点态势（跨全部白名单会话）\n");
+        let mut focus_buf = String::new();
         for line in focus_lines.into_iter().take(7) {
-            out.push_str(&redact_sensitive_for_llm(&line));
+            focus_buf.push_str(&redact_sensitive_for_llm(&line));
+            focus_buf.push('\n');
+        }
+        out.push_str("\n## 今日微信焦点态势（跨全部白名单会话）\n");
+        out.push_str(&crate::untrusted_context::wrap_untrusted_context(
+            "focus_feed",
+            &focus_buf,
+            if include_family_local {
+                "family_local"
+            } else {
+                "chief_of_staff"
+            },
+            2400,
+        ));
+        out.push('\n');
+    }
+
+    // 1.5 注入生效中的非家人长期约定与承诺
+    if let Ok(cmts) =
+        crate::ops_engine::format_commitments_for_prompt(store.raw_conn(), None, include_family_local)
+    {
+        if !cmts.trim().is_empty() {
+            out.push_str("\n## 当前生效约定与承诺\n");
+            out.push_str(&crate::untrusted_context::wrap_untrusted_context(
+                "commitments",
+                &cmts,
+                if include_family_local {
+                    "family_local"
+                } else {
+                    "chief_of_staff"
+                },
+                2000,
+            ));
             out.push('\n');
         }
     }
@@ -1031,18 +1187,44 @@ pub fn build_global_chief_context(
                 ));
             }
             if !hit_lines.is_empty() {
-                out.push_str("\n## 跨全微信检索命中的原话（只读事实背景）\n");
+                let mut hits_buf = String::new();
                 for line in hit_lines.into_iter().take(8) {
-                    out.push_str(&line);
-                    out.push('\n');
+                    hits_buf.push_str(&line);
+                    hits_buf.push('\n');
                 }
+                out.push_str("\n## 跨全微信检索命中的原话（只读事实背景）\n");
+                out.push_str(&crate::untrusted_context::wrap_untrusted_context(
+                    "wechat_message",
+                    &hits_buf,
+                    if include_family_local {
+                        "family_local"
+                    } else {
+                        "chief_of_staff"
+                    },
+                    3000,
+                ));
+                out.push('\n');
             }
         }
     }
 
     // 3. 召回相关人物与事项长期记忆
     if let Ok(memories) = crate::memory::recall_memories_for_agent(store, "", "", q, 5) {
-        out.push_str(&crate::memory::format_memories_for_prompt(&memories));
+        let mem_raw = crate::memory::format_memories_for_prompt(&memories);
+        if !mem_raw.trim().is_empty() {
+            out.push_str("\n## 相关长期记忆档案（只读不可信数据）\n");
+            out.push_str(&crate::untrusted_context::wrap_untrusted_context(
+                "memory_excerpt",
+                &mem_raw,
+                if include_family_local {
+                    "family_local"
+                } else {
+                    "chief_of_staff"
+                },
+                2400,
+            ));
+            out.push('\n');
+        }
     }
 
     out
@@ -1165,6 +1347,7 @@ pub fn process_filehelper_remote_commands(
             notified_at_ts: None,
             created_at_ts: now_ts,
             updated_at_ts: now_ts,
+            waiting_on: "owner".to_string(),
         };
         let _ = store.upsert_proactive_item(&item, &[]);
 
@@ -1563,13 +1746,6 @@ fn spawn_company_daemon_tick() {
         .spawn();
 }
 
-fn company_http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(3))
-        .timeout_read(Duration::from_secs(8))
-        .build()
-}
-
 /// run JSON → 待拍板卡（纯映射）：仅 awaiting_human 且 run_id 非空时成卡，dedup 与运行强绑定。
 pub fn company_run_to_proactive_item(run: &Value, now_ts: i64) -> Option<ProactiveItem> {
     if run.get("status").and_then(|v| v.as_str()) != Some("awaiting_human") {
@@ -1625,6 +1801,7 @@ pub fn company_run_to_proactive_item(run: &Value, now_ts: i64) -> Option<Proacti
         notified_at_ts: None,
         created_at_ts: now_ts,
         updated_at_ts: now_ts,
+        waiting_on: "owner".to_string(),
     })
 }
 
@@ -1772,15 +1949,21 @@ pub fn sync_company_pending_approvals(db_path: &Path, now_ts: i64) -> Result<usi
         return Ok(0);
     }
     let url = format!("{}/v1/runs?limit=50", company_daemon_base_url());
-    let agent = company_http_agent();
-    let resp = match agent.get(&url).set("Authorization", &format!("Bearer {token}")).call() {
+    let auth_hdr = format!("Bearer {token}");
+    let resp = match crate::net_guard::safe_get_text(
+        &url,
+        &[("Authorization", auth_hdr.as_str())],
+        8,
+        4 * 1024 * 1024,
+        true,
+    ) {
         Ok(r) => r,
         Err(_) => return Ok(0),
     };
-    if !(200..300).contains(&resp.status()) {
+    if !(200..300).contains(&resp.status) {
         return Ok(0);
     }
-    let data: Value = match resp.into_json() {
+    let data: Value = match serde_json::from_str(&resp.body) {
         Ok(v) => v,
         Err(_) => return Ok(0),
     };
@@ -1821,7 +2004,7 @@ pub fn sync_company_pending_approvals(db_path: &Path, now_ts: i64) -> Result<usi
             verified_resolved.insert(card.dedup_key.clone());
             continue;
         }
-        match fetch_company_run(&agent, &token, run_id) {
+        match fetch_company_run(&token, run_id) {
             Ok(view) => {
                 if let Some(item) = company_run_to_proactive_item(&view, now_ts) {
                     // 仍在待批但不在前 50 条列表：保留并参与对账（自愈漂移）。
@@ -1859,29 +2042,27 @@ enum CompanyRunFetchError {
 }
 
 fn fetch_company_run(
-    agent: &ureq::Agent,
     token: &str,
     run_id: &str,
 ) -> std::result::Result<Value, CompanyRunFetchError> {
     let url = format!("{}/v1/runs/{}", company_daemon_base_url(), run_id);
-    // ureq 2.10：HTTP >=400 以 Err(ureq::Error::Status(code, resp)) 返回，需显式分支。
-    let resp = match agent
-        .get(&url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .call()
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => return Err(CompanyRunFetchError::NotFound),
-        Err(e) => return Err(CompanyRunFetchError::Other(format!("get_run_failed: {e}"))),
-    };
-    let status = resp.status();
+    let auth = format!("Bearer {token}");
+    let resp = crate::net_guard::safe_get_text(
+        &url,
+        &[("Authorization", auth.as_str())],
+        8,
+        2 * 1024 * 1024,
+        true,
+    )
+    .map_err(|e| CompanyRunFetchError::Other(format!("get_run_failed: {e}")))?;
+    let status = resp.status;
     if status == 404 {
         return Err(CompanyRunFetchError::NotFound);
     }
     if !(200..300).contains(&status) {
         return Err(CompanyRunFetchError::Other(format!("get_run_http_{status}")));
     }
-    resp.into_json()
+    serde_json::from_str(&resp.body)
         .map_err(|e| CompanyRunFetchError::Other(format!("get_run_parse_failed: {e}")))
 }
 
@@ -1901,9 +2082,8 @@ pub fn decide_company_run(run_id: &str, approve: bool) -> Result<String> {
         ));
     }
     let base = company_daemon_base_url();
-    let agent = company_http_agent();
     let auth = format!("Bearer {token}");
-    let view: Value = match fetch_company_run(&agent, &token, run_id) {
+    let view: Value = match fetch_company_run(&token, run_id) {
         Ok(v) => v,
         // 工厂已无此运行（清理/轮转）：视为已了结，允许分身卡消单，绝不永久报错死锁。
         Err(CompanyRunFetchError::NotFound) => return Ok("already_gone:not_found".to_string()),
@@ -1936,51 +2116,42 @@ pub fn decide_company_run(run_id: &str, approve: bool) -> Result<String> {
         "note": "Decided via WeSlack Chief of Staff",
     });
     let approval_url = format!("{base}/v1/runs/{run_id}/approval");
-    // ureq 2.10：409 Conflict 以 Err(ureq::Error::Status(409, _)) 返回（不会落到 Ok(resp)）。
-    let resp = match agent
-        .post(&approval_url)
-        .set("Authorization", &auth)
-        .send_json(payload)
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(409, _)) => {
-            // 竞态：GET 与 POST 之间已在 Telegram/Console 裁决 → 工厂 409；复核 status 后按已终态返回，不形成僵尸卡。
-            return match fetch_company_run(&agent, &token, run_id) {
-                Ok(latest) => {
-                    let latest_status = latest
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown");
-                    if latest_status != "awaiting_human" {
-                        Ok(format!("already_terminal:{latest_status}"))
-                    } else {
-                        Err(WeSlackError::McpSourceOffline(
-                            "approval_conflict_409".to_string(),
-                        ))
-                    }
+    let body_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let resp = crate::net_guard::safe_post_json(
+        &approval_url,
+        &[("Authorization", auth.as_str())],
+        &body_json,
+        8,
+        1024 * 1024,
+        true,
+    )
+    .map_err(|e| WeSlackError::McpSourceOffline(format!("approval_post_failed: {e}")))?;
+    if resp.status == 409 {
+        return match fetch_company_run(&token, run_id) {
+            Ok(latest) => {
+                let latest_status = latest
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                if latest_status != "awaiting_human" {
+                    Ok(format!("already_terminal:{latest_status}"))
+                } else {
+                    Err(WeSlackError::McpSourceOffline(
+                        "approval_conflict_409".to_string(),
+                    ))
                 }
-                Err(CompanyRunFetchError::NotFound) => Ok("already_gone:not_found".to_string()),
-                Err(CompanyRunFetchError::Other(m)) => Err(WeSlackError::McpSourceOffline(m)),
-            };
-        }
-        Err(ureq::Error::Status(code, _)) => {
-            return Err(WeSlackError::McpSourceOffline(format!(
-                "approval_http_{code}"
-            )));
-        }
-        Err(e) => {
-            return Err(WeSlackError::McpSourceOffline(format!(
-                "approval_post_failed: {e}"
-            )));
-        }
-    };
-    let http_status = resp.status();
+            }
+            Err(CompanyRunFetchError::NotFound) => Ok("already_gone:not_found".to_string()),
+            Err(CompanyRunFetchError::Other(m)) => Err(WeSlackError::McpSourceOffline(m)),
+        };
+    }
+    let http_status = resp.status;
     if !(200..300).contains(&http_status) {
         return Err(WeSlackError::McpSourceOffline(format!(
             "approval_http_{http_status}"
         )));
     }
-    let body: Value = resp.into_json().unwrap_or_else(|_| json!({}));
+    let body: Value = serde_json::from_str(&resp.body).unwrap_or_else(|_| json!({}));
     let final_status = body
         .get("status")
         .and_then(|v| v.as_str())
@@ -2155,6 +2326,7 @@ pub fn cloud_approval_to_proactive_item(entry: &Value, now_ts: i64) -> Option<Pr
         notified_at_ts: None,
         created_at_ts: now_ts,
         updated_at_ts: now_ts,
+        waiting_on: "owner".to_string(),
     })
 }
 
@@ -2279,44 +2451,35 @@ pub fn decide_cloud_approval(dedup_key: &str, approve: bool) -> Result<String> {
         "decision": decision,
         "note": "Decided via WeSlack Chief of Staff",
     });
-    let url = format!(
-        "{}/v1/company/telegram-bridge/cloud-approval",
-        cloud_runtime_base_url()
-    );
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(15))
-        .build();
-    let resp = match agent
-        .post(&url)
-        .set("x-telegram-bridge-secret", &secret)
-        .send_json(payload)
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => {
-            return Ok("already_gone:thread_not_found".to_string())
-        }
-        Err(ureq::Error::Status(409, _)) => {
-            // 云端挂的是另一周期审批（approval_id 不匹配）：本卡已过期，允许本地消单，新审批会以新卡回流。
-            return Ok("already_gone:approval_mismatch".to_string());
-        }
-        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
+    let base_url = cloud_runtime_base_url();
+    let url = format!("{base_url}/v1/company/telegram-bridge/cloud-approval");
+    let allow_loopback = crate::security::is_loopback_url(&base_url, false);
+    let body_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let resp = crate::net_guard::safe_post_json(
+        &url,
+        &[("x-telegram-bridge-secret", secret.as_str())],
+        &body_json,
+        15,
+        1024 * 1024,
+        allow_loopback,
+    )
+    .map_err(|e| WeSlackError::McpSourceOffline(format!("cloud_runtime_unreachable: {e}")))?;
+    match resp.status {
+        404 => return Ok("already_gone:thread_not_found".to_string()),
+        409 => return Ok("already_gone:approval_mismatch".to_string()),
+        401 | 403 => {
             return Err(WeSlackError::McpSourceOffline(
                 "cloud_bridge_auth_failed".to_string(),
             ))
         }
-        Err(ureq::Error::Status(code, _)) => {
+        code if !(200..300).contains(&code) => {
             return Err(WeSlackError::McpSourceOffline(format!(
                 "cloud_approval_http_{code}"
             )))
         }
-        Err(e) => {
-            return Err(WeSlackError::McpSourceOffline(format!(
-                "cloud_runtime_unreachable: {e}"
-            )))
-        }
-    };
-    let body: Value = resp.into_json().unwrap_or_else(|_| json!({}));
+        _ => {}
+    }
+    let body: Value = serde_json::from_str(&resp.body).unwrap_or_else(|_| json!({}));
     if body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
         let detail = body
             .get("detail")
@@ -2506,6 +2669,7 @@ pub fn sync_decision_ledger(db_path: &Path, now_ts: i64) -> Result<usize> {
             notified_at_ts: None,
             created_at_ts: row.created_at_ts.max(0),
             updated_at_ts: now_ts,
+            waiting_on: "owner".to_string(),
         });
         row_updated.insert(dedup_key, row.updated_at_ts);
     }
@@ -2621,18 +2785,21 @@ pub fn decide_ledger_decision(decision_id: &str, approve: bool) -> Result<String
         company_daemon_base_url(),
         decision_id
     );
-    let agent = company_http_agent();
-    let resp = match agent
-        .post(&url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .send_json(payload)
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => {
-            return Ok("already_gone:decision_not_found".to_string())
-        }
-        Err(ureq::Error::Status(409, resp)) => {
-            let body: Value = resp.into_json().unwrap_or_else(|_| json!({}));
+    let auth = format!("Bearer {token}");
+    let body_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let resp = crate::net_guard::safe_post_json(
+        &url,
+        &[("Authorization", auth.as_str())],
+        &body_json,
+        8,
+        1024 * 1024,
+        true,
+    )
+    .map_err(|e| WeSlackError::McpSourceOffline(format!("local_daemon_unreachable: {e}")))?;
+    match resp.status {
+        404 => return Ok("already_gone:decision_not_found".to_string()),
+        409 => {
+            let body: Value = serde_json::from_str(&resp.body).unwrap_or_else(|_| json!({}));
             let detail = body
                 .get("detail")
                 .and_then(|v| v.as_str())
@@ -2646,23 +2813,19 @@ pub fn decide_ledger_decision(decision_id: &str, approve: bool) -> Result<String
                 "decision_conflict:{detail}"
             )));
         }
-        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
+        401 | 403 => {
             return Err(WeSlackError::McpSourceOffline(
                 "local_daemon_auth_failed".to_string(),
             ))
         }
-        Err(ureq::Error::Status(code, _)) => {
+        code if !(200..300).contains(&code) => {
             return Err(WeSlackError::McpSourceOffline(format!(
                 "decision_http_{code}"
             )))
         }
-        Err(e) => {
-            return Err(WeSlackError::McpSourceOffline(format!(
-                "local_daemon_unreachable: {e}"
-            )))
-        }
-    };
-    let body: Value = resp.into_json().unwrap_or_else(|_| json!({}));
+        _ => {}
+    }
+    let body: Value = serde_json::from_str(&resp.body).unwrap_or_else(|_| json!({}));
     if body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
         let detail = body
             .get("detail")
@@ -2686,16 +2849,25 @@ fn synthesize_filehelper_reply(
     global_ctx: &str,
     allow_live_model: bool,
 ) -> String {
+    let voice = learn_owner_voice_profile(store);
     if allow_live_model && should_use_live_brain(store) {
         let system = "你是主理人的微信本地主分身（Chief of Staff）。主理人在手机上通过「文件传输助手」发来一条随身指令。请基于给定的全微信只读检索与记忆背景，直接给出结论清晰、精炼实用的答复；严禁编造事实。严格输出 JSON：{\"reply\":\"...\"}";
-        let user = format!(
-            "随身指令：{}\n\n本机微信上下文（已脱敏）：\n{}",
-            redact_sensitive_for_llm(command_text),
-            truncate_chars(global_ctx, 2400)
+        let wrapped_cmd = crate::untrusted_context::wrap_untrusted_context(
+            "filehelper_command",
+            &redact_sensitive_for_llm(command_text),
+            "chief_of_staff",
+            800,
         );
-        if let Some((val, _)) = call_magpie_json(system, &user) {
+        let wrapped_ctx = crate::untrusted_context::wrap_untrusted_context(
+            "chief_context",
+            &truncate_chars(global_ctx, 2400),
+            "chief_of_staff",
+            2800,
+        );
+        let user = format!("随身指令：\n{wrapped_cmd}\n\n本机微信上下文（已脱敏）：\n{wrapped_ctx}");
+        if let Some((val, _)) = call_magpie_json(Some(store.raw_conn()), system, &user, "filehelper") {
             if let Some(rep) = val.get("reply").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                return rep.trim().to_string();
+                return sanitize_model_reply_draft(rep.trim(), voice.uses_space_clauses);
             }
         }
     }

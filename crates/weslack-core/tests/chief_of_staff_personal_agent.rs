@@ -314,6 +314,7 @@ fn sanitize_purges_community_spam_and_garbage_memories_while_preserving_user_edi
         notified_at_ts: None,
         created_at_ts: now - 300,
         updated_at_ts: now - 300,
+        waiting_on: "owner".to_string(),
     };
     store
         .upsert_proactive_item(&fake_self_item, &[])
@@ -339,6 +340,7 @@ fn sanitize_purges_community_spam_and_garbage_memories_while_preserving_user_edi
         notified_at_ts: None,
         created_at_ts: now - 200,
         updated_at_ts: now - 200,
+        waiting_on: "owner".to_string(),
     };
     store
         .upsert_proactive_item(&fake_community_item, &[])
@@ -492,6 +494,7 @@ fn daemon_tick_silently_transcribes_recent_voice_and_refreshes_open_card() {
             notified_at_ts: None,
             created_at_ts: now - 100,
             updated_at_ts: now - 100,
+            waiting_on: "owner".to_string(),
         };
         store
             .upsert_proactive_item(&open_item, &[])
@@ -1278,6 +1281,7 @@ fn company_cards_are_exempt_from_stale_archiving() {
         notified_at_ts: None,
         created_at_ts: old,
         updated_at_ts: old,
+        waiting_on: "owner".to_string(),
     };
     store.upsert_proactive_item(&human, &[]).expect("seed human");
 
@@ -1386,6 +1390,7 @@ fn v031_native_notifications_broadcast_group_filtering_and_proactive_feed_sync()
             notified_at_ts: None,
             created_at_ts: now - 7200,
             updated_at_ts: now - 7200,
+            waiting_on: "owner".to_string(),
         };
         let just_notified = ProactiveItem {
             item_id: "pi-just-fired".to_string(),
@@ -1407,6 +1412,7 @@ fn v031_native_notifications_broadcast_group_filtering_and_proactive_feed_sync()
             notified_at_ts: Some(now - 10),
             created_at_ts: now - 10_000,
             updated_at_ts: now - 10,
+            waiting_on: "owner".to_string(),
         };
         store.upsert_proactive_item(&older, &[]).expect("upsert older");
         store

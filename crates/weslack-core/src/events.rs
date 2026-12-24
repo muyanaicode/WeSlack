@@ -131,6 +131,7 @@ pub fn scan_business_events(store: &HybridStore, now_ts: i64) -> Result<Vec<Even
                 notified_at_ts: None,
                 created_at_ts: now_ts,
                 updated_at_ts: now_ts,
+                waiting_on: "owner".to_string(),
             };
 
             let event = EventRecord::new(

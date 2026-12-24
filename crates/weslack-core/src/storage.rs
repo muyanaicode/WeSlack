@@ -12,7 +12,7 @@ use crate::models::{
     TodoCategory, VirtualChannel, VisibilityLane, VoiceTranscriptRecord, WatchSubscription,
     TRIAGE_INBOX_CHANNEL_ID,
 };
-use crate::security::{ensure_secure_data_dir, write_secure_file};
+use crate::security::{ensure_secure_data_dir, write_secure_file_atomic};
 use jieba_rs::Jieba;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -151,6 +151,10 @@ impl HybridStore {
         &self.db_path
     }
 
+    pub fn raw_conn(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn engine_set(&self, key: &str, val: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO engine_meta(key,val) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET val=excluded.val",
@@ -186,7 +190,9 @@ impl HybridStore {
                 whitelisted INTEGER NOT NULL DEFAULT 0,
                 blacklisted INTEGER NOT NULL DEFAULT 0,
                 last_message_preview TEXT NOT NULL DEFAULT '',
-                last_active_ts INTEGER NOT NULL DEFAULT 0
+                last_active_ts INTEGER NOT NULL DEFAULT 0,
+                agent_paused_until INTEGER NOT NULL DEFAULT 0,
+                pause_reason TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS contacts (
@@ -318,7 +324,8 @@ impl HybridStore {
                 remind_at_ts INTEGER,
                 notified_at_ts INTEGER,
                 created_at_ts INTEGER NOT NULL,
-                updated_at_ts INTEGER NOT NULL
+                updated_at_ts INTEGER NOT NULL,
+                waiting_on TEXT NOT NULL DEFAULT 'owner'
             );
 
             CREATE INDEX IF NOT EXISTS idx_proactive_status_remind
@@ -440,7 +447,8 @@ impl HybridStore {
                 last_preview TEXT NOT NULL DEFAULT '',
                 turn_count INTEGER NOT NULL DEFAULT 0,
                 created_ts INTEGER NOT NULL,
-                updated_ts INTEGER NOT NULL
+                updated_ts INTEGER NOT NULL,
+                focus_json TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS idx_agent_chats_updated
                 ON agent_chats(updated_ts DESC);
@@ -525,8 +533,13 @@ impl HybridStore {
 
         self.ensure_session_columns()?;
         self.ensure_agent_task_columns()?;
+        self.ensure_agent_chat_columns()?;
+        self.ensure_proactive_item_columns()?;
         self.ensure_memory_profile_columns()?;
         self.ensure_builtin_triage_channel()?;
+        crate::ops_engine::init_ops_schema(&self.conn)?;
+        crate::intel_graph::init_graph_schema(&self.conn)?;
+        crate::ai_metering::init_metering_schema(&self.conn)?;
 
         let existing_dim: Option<String> = self
             .conn
@@ -603,7 +616,7 @@ impl HybridStore {
         if let Some(parent) = self.db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 let cfg_path = parent.join("settings.json");
-                write_secure_file(&cfg_path, json_str.as_bytes())?;
+                write_secure_file_atomic(&cfg_path, json_str.as_bytes())?;
             }
         }
         Ok(())
@@ -718,7 +731,124 @@ impl HybridStore {
                 [],
             )?;
         }
+        if !cols.contains("agent_paused_until") {
+            self.conn.execute(
+                "ALTER TABLE sessions ADD COLUMN agent_paused_until INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !cols.contains("pause_reason") {
+            self.conn.execute(
+                "ALTER TABLE sessions ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(())
+    }
+
+    fn ensure_agent_chat_columns(&self) -> Result<()> {
+        let mut cols = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(agent_chats)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                cols.insert(name);
+            }
+        }
+        if !cols.contains("focus_json") {
+            self.conn.execute(
+                "ALTER TABLE agent_chats ADD COLUMN focus_json TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_proactive_item_columns(&self) -> Result<()> {
+        let mut cols = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(proactive_items)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                cols.insert(name);
+            }
+        }
+        if !cols.contains("waiting_on") {
+            self.conn.execute(
+                "ALTER TABLE proactive_items ADD COLUMN waiting_on TEXT NOT NULL DEFAULT 'owner'",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_session_agent_pause(
+        &self,
+        session_id: &str,
+        paused_until_ts: i64,
+        reason: &str,
+    ) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE sessions SET agent_paused_until = ?1, pause_reason = ?2 WHERE session_id = ?3",
+            params![paused_until_ts.max(0), reason.trim(), session_id.trim()],
+        )?;
+        if changed == 0 {
+            return Err(WeSlackError::InvalidInput(format!("未找到会话 {}", session_id)));
+        }
+        let _ = self.bump_proactive_rev();
+        Ok(())
+    }
+
+    pub fn get_chat_focus(&self, chat_id: &str) -> Result<String> {
+        let focus = self
+            .conn
+            .query_row(
+                "SELECT focus_json FROM agent_chats WHERE chat_id = ?1 LIMIT 1",
+                params![chat_id.trim()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(focus
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "{}".to_string()))
+    }
+
+    pub fn save_chat_focus(&self, chat_id: &str, focus_json: &str) -> Result<()> {
+        let clean = if focus_json.trim().is_empty() {
+            "{}"
+        } else {
+            focus_json.trim()
+        };
+        self.conn.execute(
+            "UPDATE agent_chats SET focus_json = ?1 WHERE chat_id = ?2",
+            params![clean, chat_id.trim()],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_non_ack_owner_reply_ts(&self, session_id: &str) -> Result<i64> {
+        let owners = crate::personal_brain::resolve_owner_identities(self);
+        let mut stmt = self.conn.prepare(
+            "SELECT sender_id, sender_name, timestamp, display_text FROM messages
+             WHERE session_id = ?1 ORDER BY timestamp DESC, rowid DESC LIMIT 60",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (sid, sname, ts, text) = row;
+            if crate::personal_brain::is_owner_speaker(&sid, &sname, &owners)
+                && !crate::agent_tasks::is_pure_courtesy_ack(&text)
+            {
+                return Ok(ts);
+            }
+        }
+        Ok(0)
     }
 
     fn ensure_builtin_triage_channel(&self) -> Result<()> {
@@ -817,7 +947,8 @@ impl HybridStore {
                 "SELECT s.session_id, s.title, s.is_group, s.participant_count,
                         s.whitelisted, s.blacklisted, s.last_message_preview, s.last_active_ts,
                         (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS msg_cnt,
-                        s.circle, s.proactive_muted, s.routing_mode, s.bound_channel_id
+                        s.circle, s.proactive_muted, s.routing_mode, s.bound_channel_id,
+                        s.agent_paused_until, s.pause_reason
                  FROM sessions s
                  WHERE s.session_id = ?1",
                 params![session_id],
@@ -1008,7 +1139,7 @@ impl HybridStore {
             "SELECT s.session_id, s.title, s.is_group, s.participant_count,
                     s.whitelisted, s.blacklisted, s.last_message_preview, s.last_active_ts,
                     COUNT(m.rowid) AS msg_cnt, s.circle, s.proactive_muted,
-                    s.routing_mode, s.bound_channel_id
+                    s.routing_mode, s.bound_channel_id, s.agent_paused_until, s.pause_reason
              FROM sessions s
              LEFT JOIN messages m ON m.session_id = s.session_id
              GROUP BY s.session_id
@@ -1953,8 +2084,8 @@ impl HybridStore {
                 item_id, dedup_key, kind, circle, priority, status,
                 session_id, session_title, title, summary, evidence_excerpt,
                 suggested_reply, matched_asset_ids_json, subscription_id,
-                due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts, waiting_on
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 item.item_id,
                 item.dedup_key,
@@ -1975,6 +2106,7 @@ impl HybridStore {
                 item.notified_at_ts,
                 item.created_at_ts,
                 item.updated_at_ts,
+                if item.waiting_on.trim().is_empty() { "owner" } else { item.waiting_on.trim() },
             ],
         )?;
         let _ = self.bump_proactive_rev();
@@ -1991,7 +2123,7 @@ impl HybridStore {
             "SELECT item_id, dedup_key, kind, circle, priority, status,
                     session_id, session_title, title, summary, evidence_excerpt,
                     suggested_reply, matched_asset_ids_json, subscription_id,
-                    due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts
+                    due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts, waiting_on
              FROM proactive_items WHERE 1=1",
         );
         let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
@@ -2066,7 +2198,7 @@ impl HybridStore {
                 "SELECT item_id, dedup_key, kind, circle, priority, status,
                         session_id, session_title, title, summary, evidence_excerpt,
                         suggested_reply, matched_asset_ids_json, subscription_id,
-                        due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts
+                        due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts, waiting_on
                  FROM proactive_items WHERE item_id = ?1 LIMIT 1",
                 params![item_id],
                 map_proactive_row,
@@ -2109,7 +2241,7 @@ impl HybridStore {
             "SELECT item_id, dedup_key, kind, circle, priority, status,
                     session_id, session_title, title, summary, evidence_excerpt,
                     suggested_reply, matched_asset_ids_json, subscription_id,
-                    due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts
+                    due_at_ts, remind_at_ts, notified_at_ts, created_at_ts, updated_at_ts, waiting_on
              FROM proactive_items
              WHERE status IN ('pending', 'snoozed')
                AND (
@@ -3015,6 +3147,8 @@ fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSession> {
         proactive_muted: r.get::<_, i32>(10)? != 0,
         routing_mode: SessionRoutingMode::from_str_lossy(&routing_raw),
         bound_channel_id: r.get(12)?,
+        agent_paused_until: r.get(13)?,
+        pause_reason: r.get(14)?,
     })
 }
 
@@ -3060,6 +3194,7 @@ fn map_proactive_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(ProactiveItem, 
         notified_at_ts: r.get(16)?,
         created_at_ts: r.get(17)?,
         updated_at_ts: r.get(18)?,
+        waiting_on: r.get(19)?,
     };
     Ok((item, asset_ids))
 }

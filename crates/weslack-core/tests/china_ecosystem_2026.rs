@@ -154,7 +154,11 @@ fn offline_image_ocr_enforces_whitelist_and_updates_hybrid_index() {
     let db_path = dir.join("weslack.db");
     let img_path = dir.join("quote-sheet.png");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(&img_path, b"fake-png-bytes").unwrap();
+    fs::write(
+        &img_path,
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde",
+    )
+    .unwrap();
 
     let ocr_script = dir.join("mock-ocr.sh");
     fs::write(
