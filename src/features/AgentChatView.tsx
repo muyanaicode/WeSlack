@@ -35,6 +35,7 @@ export function AgentChatView({
   agentExecutors,
   agentChoice,
   busyAction,
+  hasUnsentDraft,
   onSelectSession,
   onSelectChat,
   onCreateChat,
@@ -59,6 +60,7 @@ export function AgentChatView({
   agentExecutors: AgentExecutor[];
   agentChoice: string;
   busyAction: string | null;
+  hasUnsentDraft?: (chatId: string) => boolean;
   onSelectSession: (sessionId: string) => void;
   onSelectChat: (chatId: string) => void;
   onCreateChat: (sessionId: string, channelId: string) => void;
@@ -172,6 +174,9 @@ export function AgentChatView({
                     <span className={`agent-status agent-status-${chat.status}`}>
                       {chat.status === "running" ? "执行中" : `${chat.turn_count} 轮`}
                     </span>
+                    {chat.chat_id !== activeChatId && hasUnsentDraft?.(chat.chat_id) && (
+                      <span className="draft-dot-badge">有未发输入</span>
+                    )}
                     <span className="mono muted-copy">
                       {formatDateTimeShort(chat.updated_ts)}
                     </span>

@@ -426,3 +426,101 @@ export function selectLiveWeChatReminders(
 
   return candidates.slice(0, limit);
 }
+
+const VIRTUAL_SESSION_IDS = new Set([
+  "company-daemon",
+  "cloud-runtime",
+  "decision-ledger",
+  "filehelper",
+  "chat-chief-of-staff",
+]);
+
+export function isVirtualSessionId(sessionId?: string | null): boolean {
+  const clean = sessionId?.trim() ?? "";
+  return clean.length === 0 || VIRTUAL_SESSION_IDS.has(clean);
+}
+
+export interface DailyFocusJumpItem {
+  id: string;
+  sessionId: string;
+  sessionTitle: string;
+  title: string;
+  badgeText: string;
+  ageLabel: string;
+  stalled: boolean;
+  focusIdx: number;
+}
+
+export interface DailyFocusSummary {
+  greeting: string;
+  summaryLine: string;
+  items: DailyFocusJumpItem[];
+}
+
+export function formatRelativeAgeLabel(timestampSec: number, nowSec: number): string {
+  if (!timestampSec || timestampSec <= 0) return "时间待补";
+  const diff = Math.max(0, nowSec - timestampSec);
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  return `${Math.floor(diff / 86400)} 天前`;
+}
+
+export function buildDailyFocusSummary(input: {
+  focusItems: UnifiedDecisionItem[];
+  awaitingReplyCount?: number;
+  activeCommitmentsCount?: number;
+  pausedSessionsCount?: number;
+  ownerName?: string;
+  nowSec?: number;
+  limit?: number;
+}): DailyFocusSummary {
+  const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
+  const hour = new Date(nowSec * 1000).getHours();
+  const baseGreeting =
+    hour >= 5 && hour < 12
+      ? "早上好"
+      : hour >= 12 && hour < 14
+        ? "中午好"
+        : hour >= 14 && hour < 18
+          ? "下午好"
+          : hour >= 18 && hour < 23
+            ? "晚上好"
+            : "夜深了";
+  const owner = input.ownerName?.trim();
+  const greeting =
+    owner && owner !== "我" && owner !== "主理人"
+      ? `${baseGreeting}，${owner}`
+      : baseGreeting;
+
+  const parts: string[] = [];
+  if (input.focusItems.length > 0) parts.push(`待拍板 ${input.focusItems.length} 项`);
+  if ((input.awaitingReplyCount ?? 0) > 0) parts.push(`待回会话 ${input.awaitingReplyCount} 个`);
+  if ((input.activeCommitmentsCount ?? 0) > 0) {
+    parts.push(`生效约定 ${input.activeCommitmentsCount} 条`);
+  }
+  if ((input.pausedSessionsCount ?? 0) > 0) {
+    parts.push(`已暂停自动跟进 ${input.pausedSessionsCount} 个`);
+  }
+  const summaryLine =
+    parts.length > 0 ? parts.join(" · ") : "眼下暂无急办事项，分身持续静默巡检";
+
+  const cap = Math.max(1, Math.min(4, input.limit ?? 4));
+  const items: DailyFocusJumpItem[] = input.focusItems.slice(0, cap).map((item, idx) => {
+    const ageSec = item.timestamp > 0 ? Math.max(0, nowSec - item.timestamp) : 0;
+    const isUrgentTier = item.tier === "urgent" || item.tier === "ready" || item.tier === "family";
+    const stalled = ageSec >= (isUrgentTier ? 4 * 3600 : 24 * 3600);
+    return {
+      id: item.id,
+      sessionId: item.sessionId,
+      sessionTitle: item.sessionTitle,
+      title: item.title,
+      badgeText: item.badgeText,
+      ageLabel: formatRelativeAgeLabel(item.timestamp, nowSec),
+      stalled,
+      focusIdx: idx,
+    };
+  });
+
+  return { greeting, summaryLine, items };
+}

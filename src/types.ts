@@ -62,6 +62,8 @@ export interface ChatSession {
   proactive_muted: boolean;
   routing_mode?: SessionRoutingMode;
   bound_channel_id?: string | null;
+  agent_paused_until?: number;
+  pause_reason?: string;
 }
 
 export type ChannelKind =
@@ -439,6 +441,7 @@ export interface ProactiveItem {
   due_at_ts?: number | null;
   remind_at_ts?: number | null;
   notified_at_ts?: number | null;
+  waiting_on?: string;
   created_at_ts: number;
   updated_at_ts: number;
 }
@@ -458,6 +461,8 @@ export interface ProactiveSettings {
   morning_brief_time: string;
   evening_brief_time: string;
   mobile_alert_webhook_url: string;
+  owner_takeover_pause_hours?: number;
+  max_mobile_alerts_per_hour?: number;
 }
 
 export interface DaemonRuntimeStatus {
@@ -510,6 +515,7 @@ export interface BootstrapPayload {
   agent_skills?: AgentSkillSummary[];
   local_runtime?: LocalRuntimeStatus;
   hardware_pod?: HardwarePodStatus;
+  unified_counters?: UnifiedCounters;
   proactive_rev?: number;
   snap: SidecarSnapPlan;
   vault_status: VaultStatusReport;
@@ -807,6 +813,192 @@ export interface FilehelperCommandReceipt {
   reply_preview: string;
   mobile_notified: boolean;
   processed_at: number;
+}
+
+export interface UnifiedCounters {
+  as_of_ts: number;
+  today_start_ts: number;
+  today_end_ts: number;
+  proactive_p0: number;
+  proactive_actionable: number;
+  proactive_family_local: number;
+  proactive_company: number;
+  proactive_cloud: number;
+  proactive_ledger: number;
+  tasks_proposed: number;
+  tasks_running: number;
+  tasks_needs_confirmation: number;
+  awaiting_reply_sessions: number;
+  paused_sessions: number;
+  active_commitments: number;
+  triage_inbox_spans: number;
+  messages_today: number;
+  memory_profiles: number;
+}
+
+export interface StandingCommitment {
+  commitment_id: string;
+  scope_kind: string;
+  scope_id: string;
+  circle: string;
+  kind: string;
+  text: string;
+  status: string;
+  waiting_on: string;
+  source_msg_id: string;
+  evidence_excerpt: string;
+  close_reason: string;
+  due_at_ts?: number | null;
+  author: string;
+  pinned: boolean;
+  created_at_ts: number;
+  updated_at_ts: number;
+}
+
+export interface AuditEventRecord {
+  seq: number;
+  ts: number;
+  actor: string;
+  action: string;
+  entity_type: string;
+  entity_id: string;
+  before_json: string;
+  after_json: string;
+  detail_json: string;
+  prev_hash: string;
+  hash: string;
+}
+
+export interface JourneyEventItem {
+  kind: string;
+  timestamp: number;
+  row_order: number;
+  source_id: string;
+  session_id: string;
+  title: string;
+  detail: string;
+  actor: string;
+  is_owner: boolean;
+}
+
+export interface JourneyStallItem {
+  kind: string;
+  severity: string;
+  since_ts: number;
+  message_id: string;
+  summary: string;
+}
+
+export interface SampledResponseStat {
+  sample_size: number;
+  avg_minutes: number;
+  reliable: boolean;
+  caveat?: string | null;
+}
+
+export interface EntityJourneyReport {
+  resolved_entity: Record<string, unknown>;
+  events: JourneyEventItem[];
+  stalls: JourneyStallItem[];
+  response_stats?: SampledResponseStat | null;
+  intent_hits: Array<Record<string, unknown>>;
+  missing: string[];
+}
+
+export interface GraphNodeDto {
+  id: string;
+  kind: string;
+  label: string;
+  summary: string;
+  circle: string;
+  audience_scope: string;
+  ref_table: string;
+  ref_id: string;
+  degree: number;
+  meta_json: string;
+  updated_ts: number;
+}
+
+export interface GraphEdgeDto {
+  id: string;
+  src: string;
+  dst: string;
+  rel: string;
+  rel_label: string;
+  weight: number;
+  circle: string;
+  audience_scope: string;
+  evidence_ref: string;
+  evidence_text: string;
+  updated_ts: number;
+}
+
+export interface GraphNeighborhood {
+  nodes: GraphNodeDto[];
+  edges: GraphEdgeDto[];
+  seed_node_ids: string[];
+  hops: number;
+  truncated: boolean;
+}
+
+export interface EvidenceLayers {
+  found: string[];
+  calculated: string[];
+  inferred: string[];
+  hypotheses: string[];
+  missing: string[];
+}
+
+export interface MsgCitation {
+  session_id: string;
+  session_title: string;
+  message_id: string;
+  sender_name: string;
+  timestamp: number;
+  excerpt: string;
+}
+
+export interface EvidenceReport {
+  query: string;
+  effective_query: string;
+  answer: string;
+  layers: EvidenceLayers;
+  citations: MsgCitation[];
+  tools_used: string[];
+  rounds: number;
+  elapsed_ms: number;
+  stopped_reason: string;
+}
+
+export interface AiUsageSummary {
+  days?: number;
+  totals_by_currency?: Record<string, { cost_micro: number; input_tokens: number; output_tokens: number; events: number }>;
+  by_provider_model?: Array<Record<string, unknown>>;
+  context_breakdown_avg?: Record<string, number>;
+  budget_status?: Array<Record<string, unknown>>;
+  waste_alerts?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface AgendaSlot {
+  start_ts: number;
+  end_ts: number;
+  label: string;
+}
+
+export interface SessionDraftRecord {
+  session_id: string;
+  draft_text: string;
+  source_kind: string;
+  updated_at_ts: number;
+  copied_at_ts?: number | null;
+}
+
+export interface SnapshotInfo {
+  filename: string;
+  path: string;
+  bytes: number;
+  integrity_ok: boolean;
 }
 
 export interface CloudCatalog {

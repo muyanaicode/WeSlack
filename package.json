@@ -13,7 +13,7 @@
     "bundle:macos": "npm run build && node scripts/bundle-macos-app.mjs",
     "factory:issue": "node scripts/issue-factory.mjs",
     "verify:d041": "node evals/run-evals.mjs",
-    "test": "node scripts/lint-invariants.mjs && node scripts/lint-invariants.mjs --selftest && tsc --noEmit && node --test tests/frontend-rpc.test.mjs tests/proactive-agent.test.mjs tests/virtual-channels.test.mjs tests/personal-agent.test.mjs tests/china-ecosystem-2026.test.mjs tests/ux-commercial-grade.test.mjs tests/macos-local-and-pod.test.mjs tests/landing-page-gate.test.mjs tests/chief-of-staff-agent.test.mjs && npm run verify:d041"
+    "test": "node scripts/lint-invariants.mjs && node scripts/lint-invariants.mjs --selftest && tsc --noEmit && node --test tests/frontend-rpc.test.mjs tests/proactive-agent.test.mjs tests/virtual-channels.test.mjs tests/personal-agent.test.mjs tests/china-ecosystem-2026.test.mjs tests/ux-commercial-grade.test.mjs tests/macos-local-and-pod.test.mjs tests/landing-page-gate.test.mjs tests/chief-of-staff-agent.test.mjs tests/zapflow-100x-pick.test.mjs && npm run verify:d041"
   },
   "dependencies": {
     "react": "^19.0.0",

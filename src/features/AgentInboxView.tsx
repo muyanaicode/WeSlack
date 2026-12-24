@@ -6,7 +6,11 @@ import {
   IconRefresh,
   IconSendExternal,
 } from "../components/Icons";
-import type { DecisionFilter, UnifiedDecisionItem } from "../lib/decisionStream";
+import {
+  isVirtualSessionId,
+  type DecisionFilter,
+  type UnifiedDecisionItem,
+} from "../lib/decisionStream";
 import { formatDateTimeShort, type ShellMode } from "../lib/formatters";
 import {
   ActionOverflowMenu,
@@ -18,6 +22,7 @@ import type {
   AgentExecutor,
   AgentSkillSummary,
   AgentTask,
+  ChatSession,
   MaterialAsset,
   PersonalAgentPersona,
   PersonalBriefReport,
@@ -84,6 +89,9 @@ export function AgentInboxView({
   onRehearseHardwarePod,
   onBringToChief,
   onSanitizeWorkspace,
+  sessions = [],
+  onToggleSessionPause,
+  onGenerateFollowupDraft,
 }: {
   embeddedInChief?: boolean;
   shellMode: ShellMode;
@@ -138,7 +146,14 @@ export function AgentInboxView({
   onRehearseHardwarePod: (sessionId: string, replyText?: string, filePath?: string) => void;
   onBringToChief?: (item: UnifiedDecisionItem) => void;
   onSanitizeWorkspace?: () => void;
+  sessions?: ChatSession[];
+  onToggleSessionPause?: (sessionId: string, currentlyPaused: boolean) => void;
+  onGenerateFollowupDraft?: (sessionId: string, sessionTitle?: string) => void;
 }): ReactElement {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const pausedSessionMap = new Map(
+    sessions.map((sess) => [sess.session_id, (sess.agent_paused_until ?? 0) > nowSec]),
+  );
   const executorLabel =
     agentExecutors.find((e) => e.id === agentChoice)?.label ?? agentChoice;
 
@@ -165,6 +180,22 @@ export function AgentInboxView({
         id: `${item.id}-copy-only`,
         label: "仅复制回复文本",
         onSelect: () => onStageHandoff("copy_reply", item.suggestedReply ?? "", undefined, false),
+      });
+    }
+    const isRealSession = !isVirtualSessionId(item.sessionId);
+    const isSessionPaused = isRealSession && Boolean(pausedSessionMap.get(item.sessionId));
+    if (isRealSession && onGenerateFollowupDraft) {
+      overflowItems.push({
+        id: `${item.id}-followup-draft`,
+        label: "拟复跟进",
+        onSelect: () => onGenerateFollowupDraft(item.sessionId, item.sessionTitle),
+      });
+    }
+    if (isRealSession && onToggleSessionPause) {
+      overflowItems.push({
+        id: `${item.id}-pause-toggle`,
+        label: isSessionPaused ? "恢复自动跟进" : "暂停自动跟进",
+        onSelect: () => onToggleSessionPause(item.sessionId, isSessionPaused),
       });
     }
     if (task) {
@@ -341,6 +372,7 @@ export function AgentInboxView({
               {item.badgeText}
             </span>
             <span className="field-label">{item.sessionTitle}</span>
+            {isSessionPaused && <span className="tag-badge">已暂停跟进</span>}
             {shellMode === "studio" && <span className="tag-badge">{item.circleBadge}</span>}
           </div>
           <span className="mono muted-copy">{formatDateTimeShort(item.timestamp)}</span>

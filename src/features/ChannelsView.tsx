@@ -21,6 +21,7 @@ import {
   type ShellMode,
 } from "../lib/formatters";
 import { ActionOverflowMenu, type OverflowMenuItem } from "../ui/Primitives";
+import { VoiceClipPlayer } from "../ui/VoiceClipPlayer";
 import { ChannelTodosAndClusters } from "./ChannelTodosAndClusters";
 import type {
   ActionTodo,
@@ -735,18 +736,22 @@ export function ChannelsView(props: {
                                     <span className="tag-badge tag-accent">{richBadge}</span>
                                   </>
                                 )}
-                                <p className="body-copy msg-prewrap">{msg.display_text}</p>
+                                {msg.msg_type === "voice" || msg.degradation === "voice_untranscribed" ? (
+                                  <VoiceClipPlayer
+                                    messageId={msg.message_id}
+                                    durationMs={0}
+                                    transcript={msg.degradation === "voice_untranscribed" ? "" : msg.display_text}
+                                    transcribing={busyAction === `voice-${msg.message_id}`}
+                                    onRequestTranscribe={
+                                      msg.degradation === "voice_untranscribed"
+                                        ? () => props.onTranscribeVoiceMessage(msg.message_id)
+                                        : undefined
+                                    }
+                                  />
+                                ) : (
+                                  <p className="body-copy msg-prewrap">{msg.display_text}</p>
+                                )}
                               </div>
-                              {msg.degradation === "voice_untranscribed" && (
-                                <button
-                                  type="button"
-                                  className="btn btn-compact"
-                                  disabled={busyAction === `voice-${msg.message_id}`}
-                                  onClick={() => props.onTranscribeVoiceMessage(msg.message_id)}
-                                >
-                                  {busyAction === `voice-${msg.message_id}` ? "转写中" : "离线转写"}
-                                </button>
-                              )}
                               {(msg.msg_type === "image" ||
                                 msg.degradation === "image_encrypted") && (
                                 <button

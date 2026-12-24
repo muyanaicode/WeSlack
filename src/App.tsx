@@ -14,11 +14,13 @@ import { ChiefOfStaffView } from "./features/ChiefOfStaffView";
 import { CommandPaletteDialog } from "./features/CommandPaletteDialog";
 import { HelpAndPlansDialogs } from "./features/HelpAndPlansDialogs";
 import { MemoryHubView } from "./features/MemoryHubView";
+import { MemorySheet360Dialog } from "./features/MemorySheet360Dialog";
 import { OnboardingOverlay } from "./features/OnboardingOverlay";
 import { SettingsDialog } from "./features/SettingsDialog";
 import { createWeSlackActions } from "./hooks/useWeSlackActions";
 import { CLOUD_CATALOG, useWeSlackState } from "./hooks/useWeSlackState";
 import { callBackendRpc } from "./lib/bridge";
+import { copyTextWithFallback } from "./lib/clipboard";
 import { describeDataDestination, TRIAGE_INBOX_CHANNEL_ID } from "./lib/formatters";
 import { ConfirmActionDialog, UndoToastRegion } from "./ui/Primitives";
 import type {
@@ -100,6 +102,12 @@ export function App(): ReactElement {
     s.highlightedMessageIds.size > 0
       ? s.messages.filter((m) => s.highlightedMessageIds.has(m.message_id))
       : s.messages;
+  const sheetProfile = s.sheetProfileId
+    ? (s.memoryProfiles.find((m) => m.memory_id === s.sheetProfileId) ?? null)
+    : null;
+  const pausedSessionsCount =
+    s.unifiedCounters?.paused_sessions ??
+    s.sessions.filter((sess) => (sess.agent_paused_until ?? 0) > Date.now() / 1000).length;
 
   return (
     <div
@@ -349,6 +357,7 @@ export function App(): ReactElement {
                       agentExecutors={s.agentExecutors}
                       agentChoice={s.agentChoice}
                       busyAction={s.busyAction}
+                      hasUnsentDraft={s.hasUnsentDraft}
                       onSelectSession={(sid) => void s.handleSelectSession(sid)}
                       onSelectChat={(cid) => void a.handleSelectAgentChat(cid)}
                       onCreateChat={(sid, cid) => void a.handleCreateAgentChat(sid, cid)}
@@ -433,6 +442,16 @@ export function App(): ReactElement {
                     }}
                     onRehearseHardwarePod={(sid, reply, file) =>
                       void a.handleRehearseHardwarePod(sid, reply, file, false)
+                    }
+                    sessions={s.sessions}
+                    awaitingReplyCount={s.unifiedCounters?.awaiting_reply_sessions ?? 0}
+                    activeCommitmentsCount={s.unifiedCounters?.active_commitments ?? 0}
+                    pausedSessionsCount={pausedSessionsCount}
+                    onToggleSessionPause={(sid, paused) =>
+                      void a.handleToggleSessionPause(sid, paused)
+                    }
+                    onGenerateFollowupDraft={(sid, title) =>
+                      void a.handleGenerateFollowupDraft(sid, title)
                     }
                   />
                 )}
@@ -582,6 +601,7 @@ export function App(): ReactElement {
                   s.setAgentDraft(`结合「${prof.title}」的长期记忆与历史承诺，梳理下一步动作并拟一版人话回复。`);
                 }}
                 onSyncContactMoments={(sid) => void a.handleSyncContactMoments(sid)}
+                onOpenMemorySheet={(prof) => a.handleOpenMemorySheet(prof)}
                 materials={s.materials}
                 materialQuery={s.materialQuery}
                 newMatTitle={s.newMatTitle}
@@ -683,6 +703,41 @@ export function App(): ReactElement {
         dialogRef={s.confirmDialogRef}
         state={s.confirmState}
         onClear={() => s.setConfirmState(null)}
+      />
+
+      <MemorySheet360Dialog
+        dialogRef={s.sheetDialogRef}
+        profile={sheetProfile}
+        commitments={s.sheetCommitments}
+        journey={s.sheetJourney}
+        neighbors={s.sheetNeighbors}
+        noteDraft={sheetProfile ? s.memoryNoteDrafts[sheetProfile.memory_id] : undefined}
+        busyAction={s.busyAction}
+        onClose={a.handleCloseMemorySheet}
+        onNoteDraftChange={(id, val) =>
+          s.setMemoryNoteDrafts((prev) => ({ ...prev, [id]: val }))
+        }
+        onSaveNote={(prof, pin) => a.handleSaveMemoryNote(prof, pin)}
+        onAddCommitment={(input) => a.handleAddSheetCommitment(input)}
+        onRetireCommitment={(cid, mid) => a.handleRetireSheetCommitment(cid, mid)}
+        onCopyFollowup={async (_prof, text) => {
+          const ok = await copyTextWithFallback(text);
+          if (!ok) console.warn("[MemorySheet360] copyTextWithFallback returned false");
+        }}
+        onAskChief={async (prof) => {
+          s.sheetDialogRef.current?.close();
+          await a.handleCreateAgentChat(
+            prof.linked_session_ids[0] ?? s.activeSessionId,
+            prof.linked_channel_id ?? s.activeChannelId,
+          );
+          s.setAgentDraft(`结合「${prof.title}」的 360 档案与生效约定，梳理下一步动作并拟一版人话回复。`);
+        }}
+        onTogglePin={(prof) => void a.handleSaveMemoryNote(prof, !prof.pinned)}
+        onDeleteProfile={(mid) => {
+          s.sheetDialogRef.current?.close();
+          void a.handleDeleteMemoryProfile(mid);
+        }}
+        onNotify={s.pushToast}
       />
 
       <SettingsDialog

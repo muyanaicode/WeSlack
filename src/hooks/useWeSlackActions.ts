@@ -1,6 +1,14 @@
 import type { FormEvent } from "react";
 import { callBackendRpc } from "../lib/bridge";
+import { copyTextWithFallback } from "../lib/clipboard";
 import { CIRCLE_META, toProviderDraft, TRIAGE_INBOX_CHANNEL_ID } from "../lib/formatters";
+import { emitLiveSync } from "../lib/liveSync";
+import type {
+  SheetCommitmentItem,
+  SheetCommitmentKind,
+  SheetGraphNeighbor,
+  SheetJourneyView,
+} from "../features/MemorySheet360Dialog";
 import { CLOUD_CATALOG, type useWeSlackState } from "./useWeSlackState";
 import type {
   ActionTodo,
@@ -15,7 +23,9 @@ import type {
   CircleTier,
   ContactMomentItem,
   DaemonRuntimeStatus,
+  EntityJourneyReport,
   FilehelperCommandReceipt,
+  GraphNeighborhood,
   HardwarePodStatus,
   HybridSearchResponse,
   ImageOcrRecord,
@@ -34,6 +44,7 @@ import type {
   ProactiveSettings,
   ProviderPresetItem,
   PublicProviderSettings,
+  StandingCommitment,
   ThreadClusterCard,
   VaultStatusReport,
   VirtualChannel,
@@ -45,15 +56,15 @@ type StateHandle = ReturnType<typeof useWeSlackState>;
 
 export function createWeSlackActions(s: StateHandle) {
   const handleCopyDraft = async (draftKey: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextWithFallback(text);
+    if (ok) {
       s.setCopiedDraftKey(draftKey);
       s.pushToast("已复制到剪贴板");
       window.setTimeout(() => {
         s.setCopiedDraftKey((cur) => (cur === draftKey ? null : cur));
       }, 1600);
-    } catch (err) {
-      console.error("[WeSlack] copy draft failed:", err);
+    } else {
+      console.warn("[WeSlack] copyTextWithFallback returned false for key:", draftKey);
       s.pushToast("剪贴板复制失败，请手动选中复制");
     }
   };
@@ -172,7 +183,7 @@ export function createWeSlackActions(s: StateHandle) {
       return;
     }
     s.setAgentChats(res.data.chats);
-    s.setActiveChatId(res.data.chat.chat_id);
+    s.switchComposerChat(res.data.chat.chat_id);
     s.setAgentContext(res.data.context);
     s.setAgentTurns([]);
     s.setTab("agent");
@@ -181,7 +192,8 @@ export function createWeSlackActions(s: StateHandle) {
 
   const handleSendAgentMessage = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const text = s.agentDraft.trim();
+    const rawText = s.agentDraft;
+    const text = rawText.trim();
     if (!text) return;
     let chatId = s.activeChatId;
     if (!chatId) {
@@ -195,21 +207,28 @@ export function createWeSlackActions(s: StateHandle) {
       }
       chatId = created.data.chat.chat_id;
       s.setAgentChats(created.data.chats);
-      s.setActiveChatId(chatId);
+      s.switchComposerChat(chatId);
     }
+    const lockKey = `chat:${chatId}`;
+    if (!s.sendLockRef.current.tryAcquire(lockKey)) return;
     s.setBusyAction("agent-send");
-    const res = await callBackendRpc<{ turns: AgentChatTurn[]; chats: AgentChat[] }>(
-      "agent_chat_send",
-      { chat_id: chatId, text, agent: s.agentChoice },
-    );
-    s.setBusyAction(null);
-    if (!res.ok) {
-      s.setErrorState(res.error);
-      return;
+    try {
+      const res = await callBackendRpc<{ turns: AgentChatTurn[]; chats: AgentChat[] }>(
+        "agent_chat_send",
+        { chat_id: chatId, text, agent: s.agentChoice },
+      );
+      if (!res.ok) {
+        s.setErrorState(res.error);
+        return;
+      }
+      s.afterComposerSend(chatId, rawText);
+      s.setAgentTurns(res.data.turns);
+      s.setAgentChats(res.data.chats);
+      emitLiveSync(["turns"]);
+    } finally {
+      s.sendLockRef.current.release(lockKey);
+      s.setBusyAction(null);
     }
-    s.setAgentDraft("");
-    s.setAgentTurns(res.data.turns);
-    s.setAgentChats(res.data.chats);
   };
 
   const handleSavePersona = async (e: FormEvent<HTMLFormElement>) => {
@@ -331,14 +350,15 @@ export function createWeSlackActions(s: StateHandle) {
     if (res.ok) {
       s.setMaterials(res.data.materials);
       if (mode === "copy_text" && res.data.staged.staged_text) {
-        void navigator.clipboard.writeText(res.data.staged.staged_text);
+        void copyTextWithFallback(res.data.staged.staged_text);
       }
+      emitLiveSync(["materials"]);
       s.pushToast(res.data.staged.hint);
     }
   };
 
   const handleSelectAgentChat = async (cid: string) => {
-    s.setActiveChatId(cid);
+    s.switchComposerChat(cid);
     await s.loadAgentTurns(cid);
     const target = s.agentChats.find((c) => c.chat_id === cid);
     const prev = await callBackendRpc<{ context: AgentContextRef[] }>("agent_context_preview", {
@@ -553,6 +573,7 @@ export function createWeSlackActions(s: StateHandle) {
     s.setBusyAction(null);
     if (res.ok) {
       s.setMemoryProfiles(res.data.memories);
+      emitLiveSync(["memory"]);
       s.pushToast(`已刷新 ${res.data.synthesized} 份长期记忆（人工备注完整保留）`);
     }
   };
@@ -577,6 +598,7 @@ export function createWeSlackActions(s: StateHandle) {
       s.setNewMemSubtitle("");
       s.setNewMemSummary("");
       s.setNewMemNotes("");
+      emitLiveSync(["memory"]);
       s.pushToast(`已存入长期记忆「${res.data.memory.title}」`);
     }
   };
@@ -595,6 +617,7 @@ export function createWeSlackActions(s: StateHandle) {
     });
     if (res.ok) {
       s.setMemoryProfiles(res.data.memories);
+      emitLiveSync(["memory"]);
       s.pushToast(`已更新「${prof.title}」长期记忆`);
     }
   };
@@ -605,6 +628,7 @@ export function createWeSlackActions(s: StateHandle) {
     });
     if (res.ok) {
       s.setMemoryProfiles(res.data.memories);
+      emitLiveSync(["memory"]);
       s.pushToast("已删除该条长期记忆");
     }
   };
@@ -929,47 +953,281 @@ export function createWeSlackActions(s: StateHandle) {
         trimmed,
       );
     if (isReminder) {
+      const remLockKey = "chief-reminder";
+      if (!s.sendLockRef.current.tryAcquire(remLockKey)) return;
       s.setBusyAction("create-reminder");
-      const rem = await callBackendRpc<{
-        item: ProactiveItem;
-        items: ProactiveItem[];
-        daemon_status: DaemonRuntimeStatus;
-      }>("create_manual_reminder", {
-        title: trimmed,
-        session_id: s.activeSessionId || undefined,
-      });
-      s.setBusyAction(null);
-      if (!rem.ok) {
-        s.setErrorState(rem.error);
-        return;
+      try {
+        const rem = await callBackendRpc<{
+          item: ProactiveItem;
+          items: ProactiveItem[];
+          daemon_status: DaemonRuntimeStatus;
+        }>("create_manual_reminder", {
+          title: trimmed,
+          session_id: s.activeSessionId || undefined,
+        });
+        if (!rem.ok) {
+          s.setErrorState(rem.error);
+          return;
+        }
+        s.afterComposerSend(s.activeChatId || s.chiefChatId, promptText);
+        s.setProactiveItems(rem.data.items);
+        s.setDaemonStatus(rem.data.daemon_status);
+        emitLiveSync(["proactive"]);
+        s.pushToast(`已设定提醒：${rem.data.item.title}`);
+      } finally {
+        s.sendLockRef.current.release(remLockKey);
+        s.setBusyAction(null);
       }
-      s.setAgentDraft("");
-      s.setProactiveItems(rem.data.items);
-      s.setDaemonStatus(rem.data.daemon_status);
-      s.pushToast(`已设定提醒：${rem.data.item.title}`);
       return;
     }
     const targetChatId = s.activeChatId || s.chiefChatId || "chat-chief-of-staff";
-    s.setActiveChatId(targetChatId);
+    const lockKey = `chat:${targetChatId}`;
+    if (!s.sendLockRef.current.tryAcquire(lockKey)) return;
+    s.switchComposerChat(targetChatId);
     s.setBusyAction("agent-send");
-    const res = await callBackendRpc<{ turns: AgentChatTurn[]; chats: AgentChat[] }>(
-      "agent_chat_send",
-      { chat_id: targetChatId, text: trimmed, agent: s.agentChoice },
+    try {
+      const res = await callBackendRpc<{ turns: AgentChatTurn[]; chats: AgentChat[] }>(
+        "agent_chat_send",
+        { chat_id: targetChatId, text: trimmed, agent: s.agentChoice },
+      );
+      if (!res.ok) {
+        s.setErrorState(res.error);
+        return;
+      }
+      s.afterComposerSend(targetChatId, promptText);
+      s.setAgentTurns(res.data.turns);
+      s.setAgentChats(res.data.chats);
+      emitLiveSync(["turns"]);
+    } finally {
+      s.sendLockRef.current.release(lockKey);
+      s.setBusyAction(null);
+    }
+  };
+
+  const mapStandingCommitments = (list: StandingCommitment[]): SheetCommitmentItem[] =>
+    list.map((item) => ({
+      id: item.commitment_id,
+      kind: item.kind,
+      content: item.text,
+      due_hint: item.due_at_ts ? new Date(item.due_at_ts * 1000).toLocaleDateString("zh-CN") : null,
+      status: item.status === "active" ? "active" : "retired",
+      source_excerpt: item.evidence_excerpt || null,
+      created_ts: item.created_at_ts,
+      updated_ts: item.updated_at_ts,
+    }));
+
+  const loadSheetData = async (prof: MemoryProfile) => {
+    const scopeId = prof.linked_session_ids[0] || prof.memory_id;
+    const includeFamily = prof.circle === "family_inner";
+    const [commitRes, journeyRes, graphRes] = await Promise.allSettled([
+      callBackendRpc<{ commitments: StandingCommitment[] } | StandingCommitment[]>(
+        "commitments_list",
+        { scope_id: scopeId, include_family: includeFamily },
+      ),
+      callBackendRpc<EntityJourneyReport>("get_entity_journey", {
+        memory_id: prof.memory_id,
+        session_id: prof.linked_session_ids[0] || undefined,
+        include_family: includeFamily,
+      }),
+      callBackendRpc<GraphNeighborhood>("get_graph_neighbors", {
+        query: prof.title,
+        hops: 1,
+        include_family: includeFamily,
+        limit: 16,
+      }),
+    ]);
+
+    if (commitRes.status === "fulfilled" && commitRes.value.ok) {
+      const raw = commitRes.value.data;
+      const list = Array.isArray(raw) ? raw : raw.commitments ?? [];
+      s.setSheetCommitments(mapStandingCommitments(list));
+    } else if (commitRes.status === "fulfilled" && !commitRes.value.ok) {
+      console.warn("[MemorySheet360] commitments_list failed:", commitRes.value.error.error_code);
+    }
+
+    if (journeyRes.status === "fulfilled" && journeyRes.value.ok) {
+      const rep = journeyRes.value.data;
+      const view: SheetJourneyView = {
+        stall_alert: rep.stalls?.[0]?.summary ?? null,
+        events: (rep.events ?? []).map((ev, idx) => ({
+          id: ev.source_id || `ev-${idx}`,
+          timestamp: ev.timestamp,
+          author: ev.actor,
+          label: ev.title,
+          detail: ev.detail,
+          kind: ev.kind,
+        })),
+      };
+      s.setSheetJourney(view);
+    } else if (journeyRes.status === "fulfilled" && !journeyRes.value.ok) {
+      console.warn("[MemorySheet360] get_entity_journey failed:", journeyRes.value.error.error_code);
+    }
+
+    if (graphRes.status === "fulfilled" && graphRes.value.ok) {
+      const g = graphRes.value.data;
+      const edgeByPeer = new Map<string, { rel: string; evidence: string }>();
+      for (const edge of g.edges ?? []) {
+        edgeByPeer.set(edge.dst, { rel: edge.rel_label || edge.rel, evidence: edge.evidence_text });
+        edgeByPeer.set(edge.src, { rel: edge.rel_label || edge.rel, evidence: edge.evidence_text });
+      }
+      const neighbors: SheetGraphNeighbor[] = (g.nodes ?? [])
+        .filter((node) => node.ref_id !== prof.memory_id)
+        .slice(0, 12)
+        .map((node) => {
+          const edge = edgeByPeer.get(node.id);
+          return {
+            id: node.id,
+            title: node.label,
+            relation: edge?.rel || "关联",
+            evidence_text: edge?.evidence || node.summary,
+            kind: node.kind,
+          };
+        });
+      s.setSheetNeighbors(neighbors);
+    } else if (graphRes.status === "fulfilled" && !graphRes.value.ok) {
+      console.warn("[MemorySheet360] get_graph_neighbors failed:", graphRes.value.error.error_code);
+    }
+  };
+
+  const handleOpenMemorySheet = (prof: MemoryProfile) => {
+    s.setSheetProfileId(prof.memory_id);
+    s.setSheetCommitments([]);
+    s.setSheetJourney(null);
+    s.setSheetNeighbors([]);
+    if (s.sheetDialogRef.current && !s.sheetDialogRef.current.open) {
+      s.sheetDialogRef.current.showModal();
+    }
+    void loadSheetData(prof);
+  };
+
+  const handleCloseMemorySheet = () => {
+    s.setSheetProfileId(null);
+  };
+
+  const handleAddSheetCommitment = async (input: {
+    memoryId: string;
+    kind: SheetCommitmentKind;
+    content: string;
+    dueHint: string;
+  }) => {
+    const prof = s.memoryProfiles.find((m) => m.memory_id === input.memoryId);
+    const scopeId = prof?.linked_session_ids[0] || input.memoryId;
+    const scopeKind = prof?.linked_session_ids[0] ? "session" : "contact";
+    s.setBusyAction("sheet-commitment-add");
+    const res = await callBackendRpc<{ commitment: StandingCommitment }>(
+      "commitment_upsert",
+      {
+        scope_kind: scopeKind,
+        scope_id: scopeId,
+        circle: prof?.circle ?? "customer_delivery",
+        kind: input.kind,
+        text: input.dueHint ? `${input.content}（${input.dueHint}）` : input.content,
+        pinned: true,
+      },
     );
     s.setBusyAction(null);
     if (!res.ok) {
-      s.setErrorState(res.error);
+      s.pushToast(res.error.message);
       return;
     }
-    s.setAgentDraft("");
-    s.setAgentTurns(res.data.turns);
-    s.setAgentChats(res.data.chats);
+    emitLiveSync(["commitments", "memory"]);
+    if (prof) await loadSheetData(prof);
+    s.pushToast("已记录生效约定");
+  };
+
+  const handleRetireSheetCommitment = async (commitmentId: string, memoryId: string) => {
+    s.setBusyAction(`sheet-retire-${commitmentId}`);
+    const res = await callBackendRpc<StandingCommitment>("commitment_close", {
+      commitment_id: commitmentId,
+      status: "closed",
+      close_reason: "owner_retired_in_sheet",
+    });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message);
+      return;
+    }
+    emitLiveSync(["commitments", "memory"]);
+    const prof = s.memoryProfiles.find((m) => m.memory_id === memoryId);
+    if (prof) await loadSheetData(prof);
+    s.pushToast("已收起该条约定");
+  };
+
+  const handleGenerateFollowupDraft = async (sessionId: string, sessionTitle?: string) => {
+    if (!sessionId) return;
+    s.setBusyAction(`followup-${sessionId}`);
+    const res = await callBackendRpc<{ draft_text?: string; draft?: string }>(
+      "followup_draft_generate",
+      { session_id: sessionId, save: false },
+    );
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message);
+      return;
+    }
+    const text = (res.data.draft_text ?? res.data.draft ?? "").trim();
+    if (!text) {
+      s.pushToast("暂无可拟复内容");
+      return;
+    }
+    const copied = await copyTextWithFallback(text);
+    s.pushToast(
+      copied
+        ? `已拟复「${sessionTitle || "该会话"}」跟进话术并复制（绝不自动发出）`
+        : "已生成拟复话术，请手动复制",
+    );
+  };
+
+  const handleToggleSessionPause = async (sessionId: string, currentlyPaused: boolean) => {
+    if (!sessionId) return;
+    s.setBusyAction(`pause-${sessionId}`);
+    const hours = s.proactiveSettings?.owner_takeover_pause_hours ?? 6;
+    const method = currentlyPaused ? "session_agent_resume" : "session_agent_pause";
+    const res = await callBackendRpc<{
+      session_id?: string;
+      agent_paused_until?: number;
+      pause_reason?: string;
+    }>(
+      method,
+      currentlyPaused
+        ? { session_id: sessionId }
+        : { session_id: sessionId, hours, reason: "owner_manual_pause" },
+    );
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message);
+      return;
+    }
+    const nextPausedUntil = currentlyPaused
+      ? 0
+      : (res.data.agent_paused_until ?? Math.floor(Date.now() / 1000) + hours * 3600);
+    s.setSessions((prev) =>
+      prev.map((sess) =>
+        sess.session_id === sessionId
+          ? {
+              ...sess,
+              agent_paused_until: nextPausedUntil,
+              pause_reason: currentlyPaused ? "" : (res.data.pause_reason ?? "owner_manual_pause"),
+            }
+          : sess,
+      ),
+    );
+    emitLiveSync(["proactive", "channels"]);
+    s.pushToast(
+      currentlyPaused ? "已恢复该会话自动跟进" : `已暂停该会话自动跟进 ${hours} 小时`,
+    );
   };
 
   return {
     handleSanitizePersonalAgent,
     handlePollFilehelper,
     handleSendChiefDirectPrompt,
+    handleOpenMemorySheet,
+    handleCloseMemorySheet,
+    handleAddSheetCommitment,
+    handleRetireSheetCommitment,
+    handleGenerateFollowupDraft,
+    handleToggleSessionPause,
     handleCopyDraft,
     handleControlLocalRuntime,
     handleRefreshLocalRuntime,

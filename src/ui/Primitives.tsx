@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import { IconCheck, IconClose, IconCopy, IconMore, IconUndo } from "../components/Icons";
+import { printDossier } from "../lib/dossierExport";
 import { recordUxSignal } from "../lib/frictionTelemetry";
 import { attachDialogEnhancements } from "../lib/modernWebEnhancements";
 import type { PersonalBriefReport } from "../types";
@@ -284,16 +285,45 @@ export function StructuredBriefCard({
   busyAction,
   onCopy,
   onPush,
+  onNotify,
 }: {
   brief: PersonalBriefReport;
   busyAction: string | null;
   onCopy: (text: string) => void;
   onPush: (target: "feishu" | "wecom" | "dingtalk") => void;
+  onNotify?: (message: string) => void;
 }): ReactElement {
   const parsedLines = brief.markdown_digest
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith("# "));
+
+  const handleExportBrief = () => {
+    const mode = printDossier({
+      title: brief.headline || "今日分身简报",
+      subtitle: "WeSlack 本机离线简档",
+      generatedAt: brief.generated_at || new Date().toLocaleString("zh-CN", { hour12: false }),
+      sections: [
+        ...(brief.urgent_commitments.length > 0
+          ? [{ heading: "优先承诺", bullets: brief.urgent_commitments }]
+          : []),
+        ...(brief.pending_confirmations.length > 0
+          ? [{ heading: "待拍板任务", bullets: brief.pending_confirmations }]
+          : []),
+        ...(brief.conflict_warnings.length > 0
+          ? [{ heading: "口径冲突", bullets: brief.conflict_warnings }]
+          : []),
+        ...(brief.relationship_signals.length > 0
+          ? [{ heading: "关系动态", bullets: brief.relationship_signals }]
+          : []),
+      ],
+    });
+    if (mode === "blocked") {
+      onNotify?.("浏览器阻止了打印窗口，请允许弹出窗口后重试");
+    } else {
+      onNotify?.("已打开离线简档打印预览");
+    }
+  };
 
   return (
     <section className="brief-card" data-testid="personal-brief-card" aria-label="今日分身简报">
@@ -309,8 +339,13 @@ export function StructuredBriefCard({
             <span>复制简报</span>
           </button>
           <ActionOverflowMenu
-            label="同步简报到外部群"
+            label="同步或导出简报"
             items={[
+              {
+                id: "brief-export-dossier",
+                label: "导出简档",
+                onSelect: handleExportBrief,
+              },
               {
                 id: "brief-feishu",
                 label: "同步到飞书",

@@ -5,6 +5,14 @@ import {
   subscribeNotificationPayloads,
   subscribeProactiveEvents,
 } from "../lib/bridge";
+import { copyTextWithFallback } from "../lib/clipboard";
+import {
+  afterSendDraft,
+  createSendLock,
+  loadPersistedDrafts,
+  savePersistedDrafts,
+  switchChatDraft,
+} from "../lib/composerDrafts";
 import {
   buildUnifiedDecisionStream,
   partitionFocusStream,
@@ -12,6 +20,7 @@ import {
   selectLiveWeChatReminders,
   type DecisionFilter,
 } from "../lib/decisionStream";
+import { emitLiveSync, subscribeLiveSync } from "../lib/liveSync";
 import {
   CIRCLE_META,
   connectorDisplayName,
@@ -32,6 +41,11 @@ import {
   type UxTelemetryCounters,
 } from "../lib/frictionTelemetry";
 import { attachDialogEnhancements, initFormValidationAriaSync } from "../lib/modernWebEnhancements";
+import type {
+  SheetCommitmentItem,
+  SheetGraphNeighbor,
+  SheetJourneyView,
+} from "../features/MemorySheet360Dialog";
 import type { ConfirmDialogState, UndoToastItem } from "../ui/Primitives";
 import type {
   ActionTodo,
@@ -70,6 +84,7 @@ import type {
   SessionRoutingMode,
   SidecarSnapPlan,
   ThreadClusterCard,
+  UnifiedCounters,
   VaultStatusReport,
   VirtualChannel,
   WatchSubscription,
@@ -131,6 +146,14 @@ export function useWeSlackState() {
   const [ownerVoiceProfile, setOwnerVoiceProfile] = useState<OwnerVoiceProfile | null>(null);
   const [agentTurns, setAgentTurns] = useState<AgentChatTurn[]>([]);
   const [agentDraft, setAgentDraft] = useState<string>("");
+  const [draftKeys, setDraftKeys] = useState<string[]>(() =>
+    Object.keys(loadPersistedDrafts()),
+  );
+  const [unifiedCounters, setUnifiedCounters] = useState<UnifiedCounters | null>(null);
+  const [sheetProfileId, setSheetProfileId] = useState<string | null>(null);
+  const [sheetCommitments, setSheetCommitments] = useState<SheetCommitmentItem[]>([]);
+  const [sheetJourney, setSheetJourney] = useState<SheetJourneyView | null>(null);
+  const [sheetNeighbors, setSheetNeighbors] = useState<SheetGraphNeighbor[]>([]);
   const [agentContext, setAgentContext] = useState<AgentContextRef[]>([]);
   const [agentAlwaysAllowed, setAgentAlwaysAllowed] = useState<string[]>([]);
   const [agentSkills, setAgentSkills] = useState<AgentSkillSummary[]>([]);
@@ -221,6 +244,11 @@ export function useWeSlackState() {
   const cloudDialogRef = useRef<HTMLDialogElement | null>(null);
   const commandDialogRef = useRef<HTMLDialogElement | null>(null);
   const confirmDialogRef = useRef<HTMLDialogElement | null>(null);
+  const sheetDialogRef = useRef<HTMLDialogElement | null>(null);
+  const draftsRef = useRef<Record<string, string>>(loadPersistedDrafts());
+  const sendLockRef = useRef(createSendLock());
+  const activeChatIdRef = useRef<string>("chat-chief-of-staff");
+  const agentDraftRef = useRef<string>("");
   const waitlistEmailRef = useRef<HTMLInputElement | null>(null);
   const pasteFormRef = useRef<HTMLFormElement | null>(null);
   const pasteTextRef = useRef<HTMLTextAreaElement | null>(null);
@@ -269,8 +297,129 @@ export function useWeSlackState() {
         helpDialogRef.current?.open ||
         cloudDialogRef.current?.open ||
         commandDialogRef.current?.open ||
-        confirmDialogRef.current?.open,
+        confirmDialogRef.current?.open ||
+        sheetDialogRef.current?.open,
     );
+
+  const familySessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const sess of sessions) {
+      if (sess.circle === "family_inner") ids.add(sess.session_id);
+    }
+    for (const chat of agentChats) {
+      if (chat.session_id && ids.has(chat.session_id)) ids.add(chat.chat_id);
+    }
+    return ids;
+  }, [sessions, agentChats]);
+
+  const familySessionIdsRef = useRef<ReadonlySet<string>>(familySessionIds);
+  useEffect(() => {
+    familySessionIdsRef.current = familySessionIds;
+    savePersistedDrafts(draftsRef.current, familySessionIds);
+  }, [familySessionIds]);
+
+  useEffect(() => {
+    activeChatIdRef.current = activeChatId;
+  }, [activeChatId]);
+
+  useEffect(() => {
+    agentDraftRef.current = agentDraft;
+  }, [agentDraft]);
+
+  const syncDraftStore = useCallback((nextDrafts: Record<string, string>) => {
+    draftsRef.current = nextDrafts;
+    setDraftKeys(Object.keys(nextDrafts).filter((k) => nextDrafts[k]?.trim().length > 0));
+    savePersistedDrafts(nextDrafts, familySessionIdsRef.current);
+  }, []);
+
+  const updateActiveDraft = useCallback(
+    (nextText: string) => {
+      agentDraftRef.current = nextText;
+      setAgentDraft(nextText);
+      const cid = activeChatIdRef.current;
+      if (!cid) return;
+      const next = { ...draftsRef.current };
+      if (nextText.trim().length > 0) next[cid] = nextText;
+      else delete next[cid];
+      syncDraftStore(next);
+    },
+    [syncDraftStore],
+  );
+
+  const switchComposerChat = useCallback(
+    (toChatId: string) => {
+      const fromId = activeChatIdRef.current;
+      const res = switchChatDraft(draftsRef.current, fromId, agentDraftRef.current, toChatId);
+      activeChatIdRef.current = toChatId;
+      agentDraftRef.current = res.nextText;
+      setActiveChatId(toChatId);
+      setAgentDraft(res.nextText);
+      syncDraftStore(res.nextDrafts);
+    },
+    [syncDraftStore],
+  );
+
+  const setDraftForChat = useCallback(
+    (chatId: string, text: string) => {
+      if (chatId === activeChatIdRef.current) {
+        updateActiveDraft(text);
+        return;
+      }
+      const next = { ...draftsRef.current };
+      if (text.trim().length > 0) next[chatId] = text;
+      else delete next[chatId];
+      syncDraftStore(next);
+    },
+    [syncDraftStore, updateActiveDraft],
+  );
+
+  const afterComposerSend = useCallback(
+    (sentToChatId: string, sentText: string) => {
+      const res = afterSendDraft(
+        activeChatIdRef.current,
+        sentToChatId,
+        agentDraftRef.current,
+        sentText,
+        draftsRef.current,
+      );
+      if (res.clearInput) {
+        agentDraftRef.current = "";
+        setAgentDraft("");
+      }
+      syncDraftStore(res.nextDrafts);
+    },
+    [syncDraftStore],
+  );
+
+  const hasUnsentDraft = useCallback(
+    (chatId: string) => draftKeys.includes(chatId),
+    [draftKeys],
+  );
+
+  const refreshUnifiedCounters = useCallback(async () => {
+    const res = await callBackendRpc<UnifiedCounters>("unified_counters", {});
+    if (res.ok) {
+      setUnifiedCounters(res.data);
+    } else {
+      console.warn("[WeSlack] unified_counters refresh skipped:", res.error.error_code);
+    }
+  }, []);
+
+  useEffect(() => {
+    return subscribeLiveSync((domains) => {
+      if (
+        domains.some((d) =>
+          d === "proactive" ||
+          d === "tasks" ||
+          d === "channels" ||
+          d === "memory" ||
+          d === "commitments",
+        )
+      ) {
+        void refreshUnifiedCounters();
+      }
+    });
+  }, [refreshUnifiedCounters]);
 
   useEffect(() => {
     initFormValidationAriaSync();
@@ -342,6 +491,7 @@ export function useWeSlackState() {
     setAgentSkills(d.agent_skills ?? []);
     if (d.local_runtime) setLocalRuntime(d.local_runtime);
     if (d.hardware_pod) setHardwarePod(d.hardware_pod);
+    if (d.unified_counters) setUnifiedCounters(d.unified_counters);
     setSubscriptions(d.subscriptions ?? []);
     setMaterials(d.materials ?? []);
     if (d.proactive_settings) setProactiveSettings(d.proactive_settings);
@@ -443,6 +593,7 @@ export function useWeSlackState() {
     void loadBootstrap(true);
     const unsub = subscribeProactiveEvents(() => {
       void refreshProactiveFeedSilent();
+      emitLiveSync(["proactive", "tasks", "channels"]);
     });
     const unsubNotify = subscribeNotificationPayloads(
       (notes) => {
@@ -588,10 +739,9 @@ export function useWeSlackState() {
       return;
     }
     if (mode === "copy_reply" && text && !res.data.staged?.native_applied) {
-      try {
-        await navigator.clipboard.writeText(text);
-      } catch (err) {
-        console.error("[WeSlack] browser clipboard fallback failed:", err);
+      const ok = await copyTextWithFallback(text);
+      if (!ok) {
+        console.warn("[WeSlack] browser clipboard fallback returned false");
       }
     }
     setTelemetry(recordUxSignal("primaryHandoffs"));
@@ -611,6 +761,7 @@ export function useWeSlackState() {
       return;
     }
     setAgentTasks(res.data.tasks);
+    emitLiveSync(["tasks", "proactive"]);
     pushToast("已交由本机分身自主执行，产出后自动回到待拍板流");
   };
 
@@ -628,6 +779,7 @@ export function useWeSlackState() {
     }
     setAgentTasks(res.data.tasks);
     if (res.data.proactive_items) setProactiveItems(res.data.proactive_items);
+    emitLiveSync(["tasks", "proactive"]);
     pushToast("已标记办妥并同步消警");
   };
 
@@ -643,6 +795,7 @@ export function useWeSlackState() {
       return;
     }
     setAgentTasks(res.data.tasks);
+    emitLiveSync(["tasks", "proactive"]);
     setTelemetry(recordUxSignal("dismissedCards"));
     pushToast("已移出待办列表", {
       label: "撤销",
@@ -676,6 +829,7 @@ export function useWeSlackState() {
     setProactiveItems(res.data.items);
     setTodayEvents((prev) => prev.filter((x) => x.item_id !== itemId));
     setDaemonStatus(res.data.daemon_status);
+    emitLiveSync(["proactive", "tasks"]);
     if (action === "dismiss") setTelemetry(recordUxSignal("dismissedCards"));
     const label =
       action === "snooze"
@@ -1280,7 +1434,12 @@ export function useWeSlackState() {
     agentChats, setAgentChats, chiefChatId, setChiefChatId, activeChatId, setActiveChatId,
     ownerVoiceProfile, setOwnerVoiceProfile, agentTurns, setAgentTurns,
     focusItems, backlogItems, liveWeChatReminders, highlightedReminderId, setHighlightedReminderId,
-    agentDraft, setAgentDraft, agentContext, setAgentContext, agentAlwaysAllowed,
+    agentDraft, setAgentDraft: updateActiveDraft, hasUnsentDraft, switchComposerChat,
+    setDraftForChat, afterComposerSend, sendLockRef,
+    unifiedCounters, setUnifiedCounters, refreshUnifiedCounters,
+    sheetProfileId, setSheetProfileId, sheetCommitments, setSheetCommitments,
+    sheetJourney, setSheetJourney, sheetNeighbors, setSheetNeighbors, sheetDialogRef,
+    agentContext, setAgentContext, agentAlwaysAllowed,
     setAgentAlwaysAllowed, agentSkills, quickCommand, setQuickCommand, taskDeliverables,
     setTaskDeliverables, memoryProfiles, setMemoryProfiles, memoryKindFilter, setMemoryKindFilter,
     memoryQuery, setMemoryQuery, memoryNoteDrafts, setMemoryNoteDrafts, newMemTitle, setNewMemTitle,

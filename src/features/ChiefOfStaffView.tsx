@@ -6,7 +6,11 @@ import {
   IconRefresh,
   IconSendExternal,
 } from "../components/Icons";
-import type { DecisionFilter, UnifiedDecisionItem } from "../lib/decisionStream";
+import {
+  buildDailyFocusSummary,
+  type DecisionFilter,
+  type UnifiedDecisionItem,
+} from "../lib/decisionStream";
 import { extractSuggestedReply, formatClock, type ShellMode } from "../lib/formatters";
 import { ActionOverflowMenu, StructuredBriefCard } from "../ui/Primitives";
 import { AgentInboxView } from "./AgentInboxView";
@@ -17,6 +21,7 @@ import type {
   AgentDeliverables,
   AgentExecutor,
   AgentSkillSummary,
+  ChatSession,
   MaterialAsset,
   OwnerVoiceProfile,
   PersonalAgentPersona,
@@ -94,6 +99,12 @@ export function ChiefOfStaffView({
   onStageMaterial,
   onJumpToSession,
   onRehearseHardwarePod,
+  sessions = [],
+  awaitingReplyCount = 0,
+  activeCommitmentsCount = 0,
+  pausedSessionsCount = 0,
+  onToggleSessionPause,
+  onGenerateFollowupDraft,
 }: {
   shellMode: ShellMode;
   chiefChatId: string;
@@ -162,6 +173,12 @@ export function ChiefOfStaffView({
   onStageMaterial: (asset: MaterialAsset, mode: "copy_text" | "clipboard_file" | "reveal_finder") => void;
   onJumpToSession: (sessionId: string) => void;
   onRehearseHardwarePod: (sessionId: string, replyText?: string, filePath?: string) => void;
+  sessions?: ChatSession[];
+  awaitingReplyCount?: number;
+  activeCommitmentsCount?: number;
+  pausedSessionsCount?: number;
+  onToggleSessionPause?: (sessionId: string, currentlyPaused: boolean) => void;
+  onGenerateFollowupDraft?: (sessionId: string, sessionTitle?: string) => void;
 }): ReactElement {
   const isRunning = agentTurns.some((t) => t.role === "agent" && t.status === "running");
   const trimmedDraft = agentDraft.trim();
@@ -194,6 +211,14 @@ export function ChiefOfStaffView({
     onSelectChat(chiefChatId);
     onAgentDraftChange(prompt);
   };
+
+  const focusSummary = buildDailyFocusSummary({
+    focusItems,
+    awaitingReplyCount,
+    activeCommitmentsCount,
+    pausedSessionsCount,
+    ownerName,
+  });
 
   return (
     <section
@@ -537,8 +562,36 @@ export function ChiefOfStaffView({
         </section>
       </div>
 
-      {/* Secondary Column: Live WeChat Reminders + Today's 3-7 True Decisions */}
+      {/* Secondary Column: Compact Focus Strip + Live WeChat Reminders + Today's 3-7 True Decisions */}
       <div className="chief-focus-column">
+        <section className="surface-card chief-focus-strip" data-testid="chief-focus-strip" aria-label="此刻先看">
+          <div className="chief-focus-head">
+            <span className="field-label">{focusSummary.greeting} · 此刻先看</span>
+            <span className="muted-copy chief-focus-summary">{focusSummary.summaryLine}</span>
+          </div>
+          {focusSummary.items.length > 0 && (
+            <div className="chief-focus-list">
+              {focusSummary.items.map((item) => (
+                <button
+                  key={`focus-${item.id}`}
+                  type="button"
+                  className="chief-focus-item"
+                  onClick={() => onSelectFocusedIdx(item.focusIdx)}
+                >
+                  <span className="chief-focus-item-main">
+                    <span className="tag-badge">{item.badgeText}</span>
+                    <span className="chief-focus-title">{item.title}</span>
+                  </span>
+                  <span
+                    className={`mono chief-focus-age ${item.stalled ? "chief-focus-age-stalled" : ""}`}
+                  >
+                    {item.ageLabel}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
         <WeChatRemindersStrip
           items={liveWeChatReminders}
           highlightedItemId={highlightedReminderId}
@@ -597,6 +650,9 @@ export function ChiefOfStaffView({
           onRehearseHardwarePod={onRehearseHardwarePod}
           onBringToChief={handleBringToChief}
           onSanitizeWorkspace={onSanitizeWorkspace}
+          sessions={sessions}
+          onToggleSessionPause={onToggleSessionPause}
+          onGenerateFollowupDraft={onGenerateFollowupDraft}
         />
       </div>
     </section>

@@ -2468,3 +2468,293 @@ dialog.modal-sheet::backdrop {
     min-inline-size: calc(var(--control-height-lg) + var(--space-2));
   }
 }
+
+/* ---- 此刻先看聚焦条 & 未发输入提示（100% Token 驱动） ---- */
+.chief-focus-strip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  border-color: var(--color-border-strong);
+  min-inline-size: 0;
+}
+
+.chief-focus-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  min-inline-size: 0;
+}
+
+.chief-focus-summary {
+  margin: var(--space-0);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+}
+
+.chief-focus-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-inline-size: 0;
+}
+
+.chief-focus-item {
+  display: flex;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: var(--control-height-sm);
+  padding: var(--space-1-5) var(--space-2);
+  border: var(--border-hairline) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text);
+  font-size: var(--font-size-xs);
+  text-align: start;
+  cursor: pointer;
+  transition: border-color var(--motion-duration) var(--motion-ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chief-focus-item:hover {
+    border-color: var(--color-accent);
+  }
+}
+
+.chief-focus-item:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-accent);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.chief-focus-item-main {
+  display: inline-flex;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+  overflow: hidden;
+}
+
+.chief-focus-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--font-weight-medium);
+}
+
+.chief-focus-age {
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+}
+
+.chief-focus-age-stalled {
+  color: var(--color-warning);
+  font-weight: var(--font-weight-medium);
+}
+
+.draft-dot-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0-5) var(--space-1-5);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-warning-soft);
+  color: var(--color-warning);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+}
+
+/* ---- 语音条波形播放器（VoiceClipPlayer） ---- */
+.voice-clip-player {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+}
+
+.voice-clip-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.voice-play-btn {
+  flex-shrink: 0;
+  min-inline-size: var(--control-height-xs);
+  min-block-size: var(--control-height-xs);
+  padding: var(--space-0);
+  justify-content: center;
+}
+
+.voice-waveform {
+  flex: 1 1 var(--control-height-lg);
+  min-inline-size: calc(var(--space-8) * 3);
+  max-inline-size: calc(var(--select-min-basis) + var(--space-4));
+  block-size: var(--control-height-xs);
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius-sm);
+  padding-inline: var(--space-0-5);
+}
+
+.voice-waveform-interactive {
+  cursor: pointer;
+}
+
+.voice-waveform-interactive:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-accent);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.voice-waveform-static {
+  opacity: 0.72;
+}
+
+.voice-waveform-svg {
+  inline-size: 100%;
+  block-size: var(--space-6);
+  display: block;
+}
+
+.voice-bar {
+  transition: fill var(--motion-duration) var(--motion-ease);
+}
+
+.voice-bar-active {
+  fill: var(--color-accent);
+}
+
+.voice-bar-idle {
+  fill: var(--color-border-strong);
+}
+
+.voice-duration {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+}
+
+.voice-speed-btn {
+  flex-shrink: 0;
+}
+
+.voice-transcript-toggle {
+  flex-shrink: 0;
+}
+
+.voice-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  padding-top: var(--space-1);
+  border-top: var(--border-hairline) solid var(--color-border);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ---- 人物/事项 360° 档案弹窗（MemorySheet360Dialog） ---- */
+.memory-sheet-dialog {
+  inline-size: min(94dvw, calc(var(--dialog-max-width) + var(--channel-rail-width)));
+  max-inline-size: 100%;
+  max-block-size: 88dvh;
+}
+
+.sheet-header-meta {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-inline-size: 0;
+}
+
+.sheet-commitment-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+  min-inline-size: 0;
+}
+
+.sheet-commitment-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.sheet-commitment-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.sheet-kind-select {
+  flex: 0 1 calc(var(--select-min-basis) * 0.6);
+  min-inline-size: calc(var(--space-8) * 3);
+}
+
+.sheet-due-input {
+  flex: 1 1 var(--select-min-basis);
+  min-inline-size: 0;
+}
+
+.sheet-stall-banner {
+  margin: var(--space-0);
+}
+
+.sheet-timeline-groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-inline-size: 0;
+}
+
+.sheet-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+  min-inline-size: 0;
+}
+
+.sheet-timeline-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.sheet-neighbor-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+  min-inline-size: 0;
+}

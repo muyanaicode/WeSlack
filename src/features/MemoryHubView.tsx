@@ -47,6 +47,7 @@ export function MemoryHubView(props: {
   onDeleteMemoryProfile: (memoryId: string) => void;
   onStartAgentWithMemory: (profile: MemoryProfile) => void;
   onSyncContactMoments: (sessionId: string) => void;
+  onOpenMemorySheet?: (profile: MemoryProfile) => void;
   materials: MaterialAsset[];
   materialQuery: string;
   newMatTitle: string;
@@ -370,9 +371,14 @@ export function MemoryHubView(props: {
                         </span>
                         <h3 className="card-title">{prof.title}</h3>
                       </div>
-                      <span className={`tag-badge ${isFamily ? "tag-warning" : ""}`}>
-                        {isFamily ? "家人私密锁" : CIRCLE_META[prof.circle].badge}
-                      </span>
+                      <div className="topbar-row">
+                        {prof.commitments.length > 0 && (
+                          <span className="tag-badge">约定 {prof.commitments.length}</span>
+                        )}
+                        <span className={`tag-badge ${isFamily ? "tag-warning" : ""}`}>
+                          {isFamily ? "家人私密锁" : CIRCLE_META[prof.circle].badge}
+                        </span>
+                      </div>
                     </div>
 
                     {prof.summary && <p className="body-copy">{prof.summary}</p>}
@@ -435,6 +441,16 @@ export function MemoryHubView(props: {
                       >
                         带着此记忆吩咐分身
                       </button>
+                      {props.onOpenMemorySheet && (
+                        <button
+                          type="button"
+                          className="btn btn-compact"
+                          data-testid="open-memory-sheet-btn"
+                          onClick={() => props.onOpenMemorySheet?.(prof)}
+                        >
+                          查看 360 档案
+                        </button>
+                      )}
                       <ActionOverflowMenu
                         label={`管理记忆 ${prof.title}`}
                         items={[
