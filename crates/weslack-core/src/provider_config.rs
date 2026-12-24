@@ -11,6 +11,7 @@ use crate::models::{
     AppSettings, ProviderPresetItem, ProviderProtocol, ProviderSlotId, PublicCrmConnectorSettings,
     PublicProviderMap, PublicProviderSettings, PublicProviderSlot,
 };
+use crate::net_guard::normalized_url_origin;
 use crate::security::{
     extract_url_host, is_loopback_url, resolve_provider_config_path, write_secure_file_atomic,
 };
@@ -362,39 +363,91 @@ pub fn update_provider_config_at(
     }
 
     if let Some(crm) = obj.get("crm_connector").and_then(|v| v.as_object()) {
-        if let Some(v) = crm.get("endpoint_url").and_then(|x| x.as_str()) {
+        let old_url = cfg.crm_connector.endpoint_url.trim().to_string();
+        let old_saved_auth = cfg.crm_connector.auth_credential.trim().to_string();
+        let next_url = if let Some(v) = crm.get("endpoint_url").and_then(|x| x.as_str()) {
             let trimmed = v.trim();
-            if !trimmed.is_empty()
-                && !(trimmed.starts_with("https://") || is_loopback_url(trimmed, false))
-            {
-                return Err(WeSlackError::InvalidInput(
-                    "CRM 自动报价连接器地址必须使用 https://（仅本机联调允许 http://127.0.0.1 或 http://localhost）".into(),
-                ));
+            if !trimmed.is_empty() {
+                let valid_origin = normalized_url_origin(trimmed);
+                if valid_origin.is_none()
+                    || !(valid_origin
+                        .as_ref()
+                        .map(|(s, _, _)| s == "https")
+                        .unwrap_or(false)
+                        || is_loopback_url(trimmed, false))
+                {
+                    return Err(WeSlackError::InvalidInput(
+                        "CRM 自动报价连接器地址必须使用 https://（仅本机联调允许 http://127.0.0.1 或 http://localhost）".into(),
+                    ));
+                }
             }
-            cfg.crm_connector.endpoint_url = trimmed.to_string();
-        }
+            trimmed.to_string()
+        } else {
+            old_url.clone()
+        };
+        let clear = crm
+            .get("clear_auth")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let incoming_auth = crm
+            .get("auth_credential")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        ensure_origin_change_has_credential(
+            "crm_connector",
+            &old_url,
+            &next_url,
+            !old_saved_auth.is_empty(),
+            incoming_auth,
+            clear,
+        )?;
+        cfg.crm_connector.endpoint_url = next_url;
         if let Some(v) = crm.get("tenant_id").and_then(|x| x.as_str()) {
             cfg.crm_connector.tenant_id = v.trim().to_string();
         }
         if let Some(v) = crm.get("auth_env").and_then(|x| x.as_str()) {
             cfg.crm_connector.auth_env = v.trim().to_string();
         }
-        let clear = crm
-            .get("clear_auth")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
         if clear {
             cfg.crm_connector.auth_credential.clear();
-        } else if let Some(cred) = crm.get("auth_credential").and_then(|x| x.as_str()) {
-            let trimmed = cred.trim();
-            if !trimmed.is_empty() {
-                cfg.crm_connector.auth_credential = trimmed.to_string();
-            }
+        } else if !incoming_auth.is_empty() {
+            cfg.crm_connector.auth_credential = incoming_auth.to_string();
         }
     }
 
     save_provider_config_to(path, &cfg)?;
     Ok(cfg)
+}
+
+fn ensure_origin_change_has_credential(
+    slot_name: &str,
+    old_url: &str,
+    new_url: &str,
+    has_saved_cred: bool,
+    incoming_cred: &str,
+    explicit_clear: bool,
+) -> Result<()> {
+    if !has_saved_cred || explicit_clear || !incoming_cred.is_empty() {
+        return Ok(());
+    }
+    let old_origin = if old_url.trim().is_empty() {
+        None
+    } else {
+        normalized_url_origin(old_url.trim())
+    };
+    let new_origin = if new_url.trim().is_empty() {
+        None
+    } else {
+        normalized_url_origin(new_url.trim())
+    };
+    if old_origin != new_origin {
+        return Err(WeSlackError::InvalidInput(format!(
+            "{} 的服务 Origin 已变更（地址变了必须重填密钥），请提供新密钥或显式勾选清除旧密钥",
+            slot_name
+        )));
+    }
+    Ok(())
 }
 
 fn apply_slot_patch(
@@ -406,6 +459,48 @@ fn apply_slot_patch(
     let Some(obj) = incoming.and_then(|v| v.as_object()) else {
         return Ok(());
     };
+    let old_url = cur.base_url.trim().to_string();
+    let old_has_saved_key = !cur.api_key.trim().is_empty();
+    let next_url = obj
+        .get("base_url")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| old_url.clone());
+
+    if !next_url.is_empty() {
+        if normalized_url_origin(&next_url).is_none() {
+            return Err(WeSlackError::InvalidInput(format!(
+                "{} 槽位的接口地址必须是合法的 http:// 或 https:// URL",
+                name
+            )));
+        }
+        if name == "local" && !is_loopback_url(&next_url, false) {
+            return Err(WeSlackError::InvalidInput(
+                "本机槽位地址仅允许 http://127.0.0.1 或 http://localhost 回环端点".into(),
+            ));
+        }
+    }
+
+    let clear = obj
+        .get("clear_key")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let incoming_key = obj
+        .get("api_key")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if allow_key {
+        ensure_origin_change_has_credential(
+            name,
+            &old_url,
+            &next_url,
+            old_has_saved_key,
+            incoming_key,
+            clear,
+        )?;
+    }
+
     if let Some(t) = obj
         .get("type")
         .or_else(|| obj.get("provider_type"))
@@ -425,9 +520,7 @@ fn apply_slot_patch(
             _ => cur.provider_type,
         };
     }
-    if let Some(v) = obj.get("base_url").and_then(|x| x.as_str()) {
-        cur.base_url = v.trim().to_string();
-    }
+    cur.base_url = next_url;
     if let Some(v) = obj.get("model").and_then(|x| x.as_str()) {
         cur.model = v.trim().to_string();
     }
@@ -435,35 +528,14 @@ fn apply_slot_patch(
         cur.api_key_env = v.trim().to_string();
     }
     if allow_key {
-        let clear = obj
-            .get("clear_key")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
         if clear {
             cur.api_key.clear();
-        } else if let Some(k) = obj.get("api_key").and_then(|x| x.as_str()) {
-            let trimmed = k.trim();
-            // 留空保留已存密钥，仅在用户输入新密钥时更新
-            if !trimmed.is_empty() {
-                cur.api_key = trimmed.to_string();
-            }
+        } else if !incoming_key.is_empty() {
+            // 同 Origin 下留空保留已存密钥，仅在用户输入新密钥时更新
+            cur.api_key = incoming_key.to_string();
         }
     } else {
         cur.api_key.clear();
-    }
-
-    if !cur.base_url.is_empty() {
-        if !(cur.base_url.starts_with("http://") || cur.base_url.starts_with("https://")) {
-            return Err(WeSlackError::InvalidInput(format!(
-                "{} 槽位的接口地址必须以 http:// 或 https:// 开头",
-                name
-            )));
-        }
-        if name == "local" && !is_loopback_url(&cur.base_url, false) {
-            return Err(WeSlackError::InvalidInput(
-                "本机槽位地址仅允许 http://127.0.0.1 或 http://localhost 回环端点".into(),
-            ));
-        }
     }
     Ok(())
 }
@@ -611,4 +683,92 @@ pub fn list_provider_presets() -> Vec<ProviderPresetItem> {
             env_var_hint: "SILICONFLOW_API_KEY".to_string(),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn origin_change_requires_new_credential_or_explicit_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "weslack-origin-cred-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg_path = dir.join("config.json");
+
+        update_provider_config_at(
+            &cfg_path,
+            &json!({
+                "providers": {
+                    "byok": { "base_url": "https://api.example.com/v1", "model": "m1", "api_key": "k-old" },
+                    "cloud": { "base_url": "https://cloud.example.com/v1", "model": "c1", "api_key": "c-old" }
+                },
+                "crm_connector": {
+                    "endpoint_url": "https://crm.example.com/hooks",
+                    "tenant_id": "t1",
+                    "auth_credential": "crm-old"
+                }
+            }),
+            None,
+        )
+        .unwrap();
+
+        // 同 Origin 改 path/model/tenant 保留凭证
+        let same = update_provider_config_at(
+            &cfg_path,
+            &json!({
+                "providers": {
+                    "byok": { "base_url": "https://API.EXAMPLE.COM/v2", "model": "m2", "api_key": "" }
+                },
+                "crm_connector": {
+                    "endpoint_url": "https://crm.example.com:443/v2/hooks",
+                    "tenant_id": "t2",
+                    "auth_credential": ""
+                }
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(same.providers.byok.api_key, "k-old");
+        assert_eq!(same.crm_connector.auth_credential, "crm-old");
+
+        // 换 Origin 且未提供新密钥必须拒绝且不篡改落盘数据
+        assert!(update_provider_config_at(
+            &cfg_path,
+            &json!({ "providers": { "byok": { "base_url": "https://evil.example/v1", "api_key": "" } } }),
+            None
+        )
+        .is_err());
+        assert!(update_provider_config_at(
+            &cfg_path,
+            &json!({ "providers": { "cloud": { "base_url": "https://evil.example/v1", "api_key": "" } } }),
+            None
+        )
+        .is_err());
+        assert!(update_provider_config_at(
+            &cfg_path,
+            &json!({ "crm_connector": { "endpoint_url": "https://evil.example/hook", "auth_credential": "" } }),
+            None
+        )
+        .is_err());
+        let after_err = load_provider_config_from(&cfg_path, None);
+        assert_eq!(after_err.providers.byok.base_url, "https://API.EXAMPLE.COM/v2");
+        assert_eq!(after_err.providers.byok.api_key, "k-old");
+
+        // 显式传新密钥则允许切换 Origin
+        let replaced = update_provider_config_at(
+            &cfg_path,
+            &json!({ "providers": { "byok": { "base_url": "https://new.example/v1", "api_key": "k-new" } } }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(replaced.providers.byok.api_key, "k-new");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

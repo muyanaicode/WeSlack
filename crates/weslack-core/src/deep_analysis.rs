@@ -12,13 +12,27 @@ use crate::models::{
     AnalysisEntry, AnalysisTodoItem, AppSettings, DecisionReasonPair, DeepBreakdown,
     IssueCausePair, PersonRolePair, ProviderProtocol, ProviderSlotId, ReplyDraftItem,
 };
+use crate::net_guard::safe_post_json;
 use crate::provider_config::{load_provider_config, resolve_slot_api_key, StoredProviderConfig};
 use crate::security::{is_loopback_url, redact_sensitive_for_llm};
+use crate::untrusted_context::wrap_untrusted_context;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
-use std::time::Duration;
+
+const MAX_LLM_RESP_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LlmUsageCapture {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub provider_cost_micro: Option<i64>,
+}
 
 pub const MAX_PASTE_CHARS: usize = 12_000;
 
@@ -76,7 +90,7 @@ pub fn parse_model_json_value(raw: &str) -> Result<Value> {
     ))
 }
 
-/// 按当前激活的三槽位模型配置发起 JSON 对话推理。
+/// 按当前激活的三槽位模型配置发起 JSON 对话推理（兼容旧签名，不返回用量）。
 /// 返回 `Ok(None)` 表示当前为 `local` 默认离线规则模式（不发起任何网络请求）。
 pub fn call_configured_chat_json(
     system_prompt: &str,
@@ -84,6 +98,17 @@ pub fn call_configured_chat_json(
     cfg: &StoredProviderConfig,
     max_tokens: u32,
 ) -> Result<Option<(String, bool, String)>> {
+    call_configured_chat_json_with_usage(system_prompt, redacted_user_prompt, cfg, max_tokens)
+        .map(|opt| opt.map(|(content, truncated, source, _usage)| (content, truncated, source)))
+}
+
+/// 按当前激活的三槽位模型配置发起 JSON 对话推理，并捕获供应商返回的 token / 缓存 / 费用字段。
+pub fn call_configured_chat_json_with_usage(
+    system_prompt: &str,
+    redacted_user_prompt: &str,
+    cfg: &StoredProviderConfig,
+    max_tokens: u32,
+) -> Result<Option<(String, bool, String, LlmUsageCapture)>> {
     let slot = cfg.active_slot();
     match cfg.active {
         ProviderSlotId::Local => {
@@ -95,7 +120,9 @@ pub fn call_configured_chat_json(
                     slot.model.trim(),
                     max_tokens,
                 )
-                .map(Some);
+                .map(|(content, truncated, source)| {
+                    Some((content, truncated, source, LlmUsageCapture::default()))
+                });
             }
             if slot.base_url.trim().is_empty() {
                 return Ok(None);
@@ -110,7 +137,7 @@ pub fn call_configured_chat_json(
                     "请先在模型设置中填写本机槽位的模型名称".into(),
                 ));
             }
-            let (content, truncated) = match slot.provider_type {
+            let (content, truncated, usage) = match slot.provider_type {
                 ProviderProtocol::Ollama => call_ollama_chat(
                     system_prompt,
                     redacted_user_prompt,
@@ -130,7 +157,12 @@ pub fn call_configured_chat_json(
                     return Err(WeSlackError::InvalidInput("本机智能体直推已提前分支处理".into()));
                 }
             };
-            Ok(Some((content, truncated, format!("local:{}", slot.model.trim()))))
+            Ok(Some((
+                content,
+                truncated,
+                format!("local:{}", slot.model.trim()),
+                usage,
+            )))
         }
         ProviderSlotId::Byok | ProviderSlotId::Cloud => {
             if slot.base_url.trim().is_empty() || slot.model.trim().is_empty() {
@@ -144,7 +176,7 @@ pub fn call_configured_chat_json(
                 ProviderSlotId::Local => "local",
             };
             let api_key = resolve_slot_api_key(slot);
-            let (content, truncated) = match slot.provider_type {
+            let (content, truncated, usage) = match slot.provider_type {
                 ProviderProtocol::Ollama => call_ollama_chat(
                     system_prompt,
                     redacted_user_prompt,
@@ -170,8 +202,80 @@ pub fn call_configured_chat_json(
                 content,
                 truncated,
                 format!("{}:{}", slot_tag, slot.model.trim()),
+                usage,
             )))
         }
+    }
+}
+
+fn extract_openai_usage(val: &Value) -> LlmUsageCapture {
+    let Some(u) = val.get("usage").and_then(|v| v.as_object()) else {
+        return LlmUsageCapture::default();
+    };
+    let read_i64 = |obj: &serde_json::Map<String, Value>, key: &str| -> i64 {
+        obj.get(key)
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0)
+    };
+    let prompt_details = u.get("prompt_tokens_details").and_then(|v| v.as_object());
+    let completion_details = u
+        .get("completion_tokens_details")
+        .and_then(|v| v.as_object());
+
+    let input_tokens = {
+        let p = read_i64(u, "prompt_tokens");
+        if p > 0 {
+            p
+        } else {
+            read_i64(u, "input_tokens")
+        }
+    };
+    let output_tokens = {
+        let c = read_i64(u, "completion_tokens");
+        if c > 0 {
+            c
+        } else {
+            read_i64(u, "output_tokens")
+        }
+    };
+    let cache_read_tokens = prompt_details
+        .and_then(|d| d.get("cached_tokens").and_then(|v| v.as_i64()))
+        .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|v| v.as_i64()))
+        .or_else(|| u.get("cache_read_input_tokens").and_then(|v| v.as_i64()))
+        .unwrap_or(0)
+        .max(0);
+    let cache_write_tokens = u
+        .get("cache_creation_input_tokens")
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            prompt_details.and_then(|d| d.get("cache_write_tokens").and_then(|v| v.as_i64()))
+        })
+        .unwrap_or(0)
+        .max(0);
+    let reasoning_tokens = completion_details
+        .and_then(|d| d.get("reasoning_tokens").and_then(|v| v.as_i64()))
+        .or_else(|| u.get("reasoning_tokens").and_then(|v| v.as_i64()))
+        .unwrap_or(0)
+        .max(0);
+    let provider_cost_micro = u
+        .get("cost_micro")
+        .and_then(|v| v.as_i64())
+        .filter(|&c| c >= 0)
+        .or_else(|| {
+            u.get("cost")
+                .and_then(|v| v.as_f64())
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .map(|c| (c * 1_000_000.0).round() as i64)
+        });
+
+    LlmUsageCapture {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+        provider_cost_micro,
     }
 }
 
@@ -181,16 +285,13 @@ fn call_ollama_chat(
     base_url: &str,
     model: &str,
     max_tokens: u32,
-) -> Result<(String, bool)> {
+) -> Result<(String, bool, LlmUsageCapture)> {
     let ctx: u64 = std::env::var("WESLACK_CTX")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(16_384);
     let endpoint = format!("{}/api/chat", base_url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(60))
-        .build();
+    let allow_loopback = is_loopback_url(base_url, true);
     let payload = json!({
         "model": model.trim(),
         "stream": false,
@@ -205,32 +306,43 @@ fn call_ollama_chat(
             { "role": "user", "content": user_prompt }
         ]
     });
+    let body_json = serde_json::to_string(&payload)
+        .map_err(|e| WeSlackError::LlmEndpointUnreachable(e.to_string()))?;
 
-    let resp = agent
-        .post(&endpoint)
-        .set("Content-Type", "application/json")
-        .send_json(payload)
-        .map_err(|e| match e {
-            ureq::Error::Status(code, r) => {
-                let detail: String = r.into_string().unwrap_or_default().chars().take(300).collect();
-                WeSlackError::LlmEndpointUnreachable(format!(
-                    "本机回环推理返回 HTTP {}：{}",
-                    code, detail
-                ))
-            }
-            ureq::Error::Transport(t) => WeSlackError::LlmEndpointUnreachable(format!(
-                "无法连接本机回环推理端点 {}（{}）",
-                base_url, t
-            )),
-        })?;
+    let resp = safe_post_json(
+        &endpoint,
+        &[("Content-Type", "application/json")],
+        &body_json,
+        60,
+        MAX_LLM_RESP_BYTES,
+        allow_loopback,
+    )
+    .map_err(|e| {
+        WeSlackError::LlmEndpointUnreachable(format!(
+            "无法连接本机回环推理端点 {}（{}）",
+            base_url, e
+        ))
+    })?;
 
-    let val: Value = resp
-        .into_json()
+    if !(200..300).contains(&resp.status) {
+        let detail: String = resp.body.chars().take(300).collect();
+        return Err(WeSlackError::LlmEndpointUnreachable(format!(
+            "本机回环推理返回 HTTP {}：{}",
+            resp.status, detail
+        )));
+    }
+
+    let val: Value = serde_json::from_str(&resp.body)
         .map_err(|e| WeSlackError::LlmEndpointUnreachable(e.to_string()))?;
     let prompt_eval = val
         .get("prompt_eval_count")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let eval_count = val
+        .get("eval_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0);
     let truncated = prompt_eval >= ctx.saturating_sub(200);
     let content = val
         .get("message")
@@ -238,7 +350,12 @@ fn call_ollama_chat(
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .to_string();
-    Ok((content, truncated))
+    let usage = LlmUsageCapture {
+        input_tokens: prompt_eval.min(i64::MAX as u64) as i64,
+        output_tokens: eval_count,
+        ..LlmUsageCapture::default()
+    };
+    Ok((content, truncated, usage))
 }
 
 fn call_openai_chat(
@@ -248,12 +365,9 @@ fn call_openai_chat(
     model: &str,
     api_key: Option<&str>,
     max_tokens: u32,
-) -> Result<(String, bool)> {
+) -> Result<(String, bool, LlmUsageCapture)> {
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(60))
-        .build();
+    let allow_loopback = is_loopback_url(base_url, true);
 
     let mut payload = json!({
         "model": model.trim(),
@@ -266,55 +380,60 @@ fn call_openai_chat(
         "response_format": { "type": "json_object" }
     });
 
+    let auth_header = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| format!("Bearer {}", k));
+
     let mut last_val: Option<Value> = None;
     for attempt in 1..=2 {
-        let mut req = agent
-            .post(&endpoint)
-            .set("Content-Type", "application/json");
-        if let Some(key) = api_key {
-            if !key.trim().is_empty() {
-                req = req.set("Authorization", &format!("Bearer {}", key.trim()));
-            }
+        let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+        if let Some(ref auth) = auth_header {
+            headers.push(("Authorization", auth.as_str()));
         }
-        match req.send_json(payload.clone()) {
-            Ok(resp) => {
-                let val: Value = resp
-                    .into_json()
-                    .map_err(|e| WeSlackError::LlmEndpointUnreachable(e.to_string()))?;
-                last_val = Some(val);
-                break;
+        let body_json = serde_json::to_string(&payload)
+            .map_err(|e| WeSlackError::LlmEndpointUnreachable(e.to_string()))?;
+        let resp = safe_post_json(
+            &endpoint,
+            &headers,
+            &body_json,
+            60,
+            MAX_LLM_RESP_BYTES,
+            allow_loopback,
+        )
+        .map_err(|e| {
+            WeSlackError::LlmEndpointUnreachable(format!(
+                "无法连接 {} 或请求超时（{}）",
+                base_url, e
+            ))
+        })?;
+
+        if resp.status == 400 && attempt == 1 && payload.get("response_format").is_some() {
+            if let Some(map) = payload.as_object_mut() {
+                map.remove("response_format");
             }
-            Err(ureq::Error::Status(400, resp))
-                if attempt == 1 && payload.get("response_format").is_some() =>
-            {
-                let _ = resp.into_string();
-                if let Some(map) = payload.as_object_mut() {
-                    map.remove("response_format");
-                }
-                continue;
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                let detail: String = resp.into_string().unwrap_or_default().chars().take(300).collect();
-                let hint = if code == 401 || code == 403 {
-                    "（请核对接口密钥或访问令牌）"
-                } else {
-                    ""
-                };
-                return Err(WeSlackError::LlmEndpointUnreachable(format!(
-                    "模型接口返回 HTTP {}：{}{}",
-                    code, detail, hint
-                )));
-            }
-            Err(ureq::Error::Transport(t)) => {
-                return Err(WeSlackError::LlmEndpointUnreachable(format!(
-                    "无法连接 {} 或请求超时（{}）",
-                    base_url, t
-                )));
-            }
+            continue;
         }
+        if !(200..300).contains(&resp.status) {
+            let detail: String = resp.body.chars().take(300).collect();
+            let hint = if resp.status == 401 || resp.status == 403 {
+                "（请核对接口密钥或访问令牌）"
+            } else {
+                ""
+            };
+            return Err(WeSlackError::LlmEndpointUnreachable(format!(
+                "模型接口返回 HTTP {}：{}{}",
+                resp.status, detail, hint
+            )));
+        }
+        let val: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| WeSlackError::LlmEndpointUnreachable(e.to_string()))?;
+        last_val = Some(val);
+        break;
     }
 
     let val = last_val.ok_or_else(|| WeSlackError::LlmEndpointUnreachable("模型未返回响应".into()))?;
+    let usage = extract_openai_usage(&val);
     let choice = val
         .get("choices")
         .and_then(|c| c.as_array())
@@ -332,7 +451,7 @@ fn call_openai_chat(
         .and_then(|f| f.as_str())
         .map(|s| s == "length")
         .unwrap_or(false);
-    Ok((content, truncated))
+    Ok((content, truncated, usage))
 }
 
 /// 归一化模型返回的 JSON 结构，容错处理字符串数组与对象数组混用。
@@ -772,12 +891,21 @@ pub fn analyze_text_deterministic(
     (summary, todos, drafts, deep)
 }
 
-/// 执行「粘贴深析」主流程：校验长度 -> 按三槽位配置调用模型或离线引擎 -> 规范化输出。
+/// 执行「粘贴深析」主流程（兼容旧签名）：校验长度 -> 按三槽位配置调用模型或离线引擎 -> 规范化输出。
 pub fn analyze_pasted_text(
     chat: &str,
     raw_text: &str,
     settings: &AppSettings,
 ) -> Result<DraftAnalysisEntry> {
+    analyze_text_with_usage(chat, raw_text, settings).map(|(draft, _)| draft)
+}
+
+/// 执行「粘贴深析」并返回可选的供应商 token/缓存/费用用量快照。
+pub fn analyze_text_with_usage(
+    chat: &str,
+    raw_text: &str,
+    settings: &AppSettings,
+) -> Result<(DraftAnalysisEntry, Option<LlmUsageCapture>)> {
     let trimmed_text = raw_text.trim();
     if trimmed_text.is_empty() {
         return Err(WeSlackError::InvalidInput("请先粘贴需要清洗或深析的文本内容。".into()));
@@ -802,7 +930,7 @@ pub fn analyze_pasted_text(
             redact_sensitive_for_llm(trimmed_text),
         )
     };
-    let user_prompt = format!(
+    let raw_for_wrap = format!(
         "Chat: {}\n\nMessages:\n{}",
         if chat_for_model.is_empty() {
             "unnamed"
@@ -811,9 +939,15 @@ pub fn analyze_pasted_text(
         },
         redacted_for_model
     );
+    let user_prompt = wrap_untrusted_context(
+        "paste_analysis",
+        &raw_for_wrap,
+        "deep_analysis",
+        MAX_PASTE_CHARS + 300,
+    );
 
-    match call_configured_chat_json(DEEP_SYSTEM_PROMPT, &user_prompt, &cfg, 3000)? {
-        Some((content, truncated, engine_source)) => {
+    match call_configured_chat_json_with_usage(DEEP_SYSTEM_PROMPT, &user_prompt, &cfg, 3000)? {
+        Some((content, truncated, engine_source, usage)) => {
             let parsed = parse_model_json_value(&content)?;
             let (summary, todos, drafts, deep) = normalize_analysis_output(&parsed);
             let warning = if truncated {
@@ -821,30 +955,36 @@ pub fn analyze_pasted_text(
             } else {
                 None
             };
-            Ok(DraftAnalysisEntry {
-                chat: clean_chat,
-                raw: trimmed_text.to_string(),
-                summary,
-                todos,
-                drafts,
-                deep,
-                engine_source,
-                warning,
-            })
+            Ok((
+                DraftAnalysisEntry {
+                    chat: clean_chat,
+                    raw: trimmed_text.to_string(),
+                    summary,
+                    todos,
+                    drafts,
+                    deep,
+                    engine_source,
+                    warning,
+                },
+                Some(usage),
+            ))
         }
         None => {
             let (summary, todos, drafts, deep) =
                 analyze_text_deterministic(&clean_chat, trimmed_text);
-            Ok(DraftAnalysisEntry {
-                chat: clean_chat,
-                raw: trimmed_text.to_string(),
-                summary,
-                todos,
-                drafts,
-                deep,
-                engine_source: "local-rule-v2".to_string(),
-                warning: None,
-            })
+            Ok((
+                DraftAnalysisEntry {
+                    chat: clean_chat,
+                    raw: trimmed_text.to_string(),
+                    summary,
+                    todos,
+                    drafts,
+                    deep,
+                    engine_source: "local-rule-v2".to_string(),
+                    warning: None,
+                },
+                None,
+            ))
         }
     }
 }

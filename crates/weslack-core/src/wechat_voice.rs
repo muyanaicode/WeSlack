@@ -7,7 +7,9 @@
 
 use crate::error::{Result, WeSlackError};
 use crate::models::{NormalizedMessage, VoiceTranscriptRecord};
-use crate::security::{ensure_secure_data_dir, write_secure_file};
+use crate::security::{
+    ensure_secure_data_dir, read_file_capped, sniff_media_ext, write_secure_file, MediaSniffKind,
+};
 use crate::storage::HybridStore;
 use crate::vault_adapter::resolve_decrypted_vault_dir;
 use rusqlite::{Connection, OpenFlags};
@@ -15,6 +17,8 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+pub const MAX_VOICE_BYTES: usize = 25 * 1024 * 1024;
 
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -142,6 +146,11 @@ pub fn load_voice_blob(
                 if let Ok(rows) = stmt.query_map(rusqlite::params![cid, lid], |r| r.get::<_, Vec<u8>>(0)) {
                     let mut combined = Vec::new();
                     for chunk in rows.flatten() {
+                        if combined.len().saturating_add(chunk.len()) > MAX_VOICE_BYTES {
+                            return Err(WeSlackError::InvalidInput(
+                                "语音数据超过 25 MiB 安全上限".to_string(),
+                            ));
+                        }
                         combined.extend_from_slice(&chunk);
                     }
                     if !combined.is_empty() {
@@ -174,6 +183,11 @@ pub fn load_voice_blob(
                     {
                         let mut combined = Vec::new();
                         for chunk in rows.flatten() {
+                            if combined.len().saturating_add(chunk.len()) > MAX_VOICE_BYTES {
+                                return Err(WeSlackError::InvalidInput(
+                                    "语音数据超过 25 MiB 安全上限".to_string(),
+                                ));
+                            }
                             combined.extend_from_slice(&chunk);
                         }
                         if !combined.is_empty() {
@@ -191,16 +205,22 @@ pub fn load_voice_blob(
     )))
 }
 
-fn is_silk_v3(blob: &[u8]) -> bool {
-    blob.starts_with(b"\x02#!SILK_V3") || blob.starts_with(b"#!SILK_V3")
+fn is_amr_audio(blob: &[u8]) -> bool {
+    blob.starts_with(b"#!AMR\n") || blob.starts_with(b"#!AMR-WB\n")
 }
 
-/// 将语音原始字节（WAV / 腾讯 SILK v3 / AMR）解码为本机 `0600` PCM WAV 文件，返回估算时长（毫秒）。
+/// 将语音原始字节（WAV / 腾讯 SILK v3 / AMR / OGG / MP3 / M4A）解码为本机 `0600` PCM WAV 文件，返回估算时长（毫秒）。
 pub fn decode_blob_to_wav(blob: &[u8], out_wav: &Path) -> Result<u64> {
+    if blob.is_empty() || blob.len() > MAX_VOICE_BYTES {
+        return Err(WeSlackError::InvalidInput(
+            "语音数据为空或超过 25 MiB 安全上限".to_string(),
+        ));
+    }
     if let Some(parent) = out_wav.parent() {
         ensure_secure_data_dir(parent)?;
     }
-    if blob.len() >= 12 && &blob[0..4] == b"RIFF" && &blob[8..12] == b"WAVE" {
+    let sniff = sniff_media_ext(blob);
+    if sniff == MediaSniffKind::Wav {
         write_secure_file(out_wav, blob)?;
         return Ok(estimate_wav_duration_ms(blob));
     }
@@ -208,18 +228,31 @@ pub fn decode_blob_to_wav(blob: &[u8], out_wav: &Path) -> Result<u64> {
     let tmp_stem = out_wav.with_extension("tmp_in");
     write_secure_file(&tmp_stem, blob)?;
 
-    if is_silk_v3(blob) {
+    if sniff == MediaSniffKind::Silk {
         let result = decode_silk_file_to_wav(&tmp_stem, out_wav);
         let _ = fs::remove_file(&tmp_stem);
         return result;
     }
 
-    // AMR / 其他容器回退到本机 ffmpeg
+    if !matches!(
+        sniff,
+        MediaSniffKind::Ogg | MediaSniffKind::Mp3 | MediaSniffKind::M4a
+    ) && !is_amr_audio(blob)
+    {
+        let _ = fs::remove_file(&tmp_stem);
+        return Err(WeSlackError::InvalidInput(
+            "拒绝解码非法或不受支持的语音容器（拦截伪造 SVG/HTML/HLS 等载荷）".to_string(),
+        ));
+    }
+
+    // AMR / OGG / MP3 / M4A 回退到本机 ffmpeg（禁用 stdin 与网络协议）
     let ffmpeg_bins = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"];
     for bin in ffmpeg_bins {
         if let Ok(status) = Command::new(bin)
             .args([
                 "-nostdin",
+                "-protocol_whitelist",
+                "file",
                 "-y",
                 "-i",
                 &tmp_stem.to_string_lossy(),
@@ -233,7 +266,12 @@ pub fn decode_blob_to_wav(blob: &[u8], out_wav: &Path) -> Result<u64> {
         {
             if status.success() && out_wav.is_file() {
                 let _ = fs::remove_file(&tmp_stem);
-                let wav_bytes = fs::read(out_wav)?;
+                let wav_bytes = read_file_capped(out_wav, MAX_VOICE_BYTES, true)?;
+                if sniff_media_ext(&wav_bytes) != MediaSniffKind::Wav {
+                    return Err(WeSlackError::InvalidInput(
+                        "解码输出的 WAV 文件魔数校验失败".to_string(),
+                    ));
+                }
                 write_secure_file(out_wav, &wav_bytes)?;
                 return Ok(estimate_wav_duration_ms(&wav_bytes));
             }
@@ -256,7 +294,12 @@ fn decode_silk_file_to_wav(silk_path: &Path, out_wav: &Path) -> Result<u64> {
                 .status()
                 .map_err(|e| WeSlackError::StorageIo(format!("启动自定义 SILK 解码器失败: {}", e)))?;
             if status.success() && out_wav.is_file() {
-                let bytes = fs::read(out_wav)?;
+                let bytes = read_file_capped(out_wav, MAX_VOICE_BYTES, true)?;
+                if sniff_media_ext(&bytes) != MediaSniffKind::Wav {
+                    return Err(WeSlackError::InvalidInput(
+                        "自定义 SILK 解码器输出不是合法 WAV 文件".to_string(),
+                    ));
+                }
                 write_secure_file(out_wav, &bytes)?;
                 return Ok(estimate_wav_duration_ms(&bytes));
             }
@@ -269,7 +312,12 @@ fn decode_silk_file_to_wav(silk_path: &Path, out_wav: &Path) -> Result<u64> {
         if local_bin.is_file() {
             if let Ok(status) = Command::new(&local_bin).arg(silk_path).arg(out_wav).status() {
                 if status.success() && out_wav.is_file() {
-                    let bytes = fs::read(out_wav)?;
+                    let bytes = read_file_capped(out_wav, MAX_VOICE_BYTES, true)?;
+                    if sniff_media_ext(&bytes) != MediaSniffKind::Wav {
+                        return Err(WeSlackError::InvalidInput(
+                            "SILK 解码输出不是合法 WAV 文件".to_string(),
+                        ));
+                    }
                     write_secure_file(out_wav, &bytes)?;
                     return Ok(estimate_wav_duration_ms(&bytes));
                 }
@@ -307,7 +355,7 @@ fn decode_silk_file_to_wav(silk_path: &Path, out_wav: &Path) -> Result<u64> {
             continue;
         };
         if output.status.success() && pcm_path.is_file() {
-            let pcm = fs::read(&pcm_path)?;
+            let pcm = read_file_capped(&pcm_path, MAX_VOICE_BYTES, true)?;
             let _ = fs::remove_file(&pcm_path);
             if !pcm.is_empty() {
                 let wav = wrap_s16le_pcm_as_wav(&pcm, 24000, 1);
@@ -424,6 +472,13 @@ fn ensure_macos_asr_helper() -> Option<PathBuf> {
 
 /// 100% 本机离线语音转文字（绝不将音频上传至任何外部服务器）。
 pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
+    let wav_bytes = read_file_capped(wav_path, MAX_VOICE_BYTES, true)?;
+    if sniff_media_ext(&wav_bytes) != MediaSniffKind::Wav {
+        return Err(WeSlackError::InvalidInput(format!(
+            "待转写音频不是合法 WAV 文件：{}",
+            wav_path.display()
+        )));
+    }
     // 1. 显式环境变量覆盖（测试与自定义离线引擎）
     if let Ok(custom) = std::env::var("WESLACK_VOICE_ASR_CMD") {
         let bin = custom.trim();

@@ -8,9 +8,11 @@
 
 use crate::error::{Result, WeSlackError};
 use crate::models::{AppSettings, RawChatMessage};
+use crate::net_guard::safe_get_text;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+
+const MAX_BEEPER_RESP_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredSession {
@@ -69,19 +71,22 @@ impl BeeperAdapter {
 
     fn get_json(&self, path: &str) -> Result<Value> {
         let url = format!("{}{}", self.api_base, path);
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(3))
-            .timeout_read(Duration::from_secs(8))
-            .build();
-        let response = agent
-            .get(&url)
-            .set("Authorization", &format!("Bearer {}", self.token))
-            .call()
-            .map_err(|e| WeSlackError::McpSourceOffline(format!("Beeper 本地 API 不可用: {}", e)))?;
-        let text = response
-            .into_string()
-            .map_err(|e| WeSlackError::McpSourceOffline(format!("Beeper 响应读取失败: {}", e)))?;
-        serde_json::from_str(&text)
+        let auth = format!("Bearer {}", self.token);
+        let response = safe_get_text(
+            &url,
+            &[("Authorization", auth.as_str())],
+            8,
+            MAX_BEEPER_RESP_BYTES,
+            true,
+        )
+        .map_err(|e| WeSlackError::McpSourceOffline(format!("Beeper 本地 API 不可用: {}", e)))?;
+        if !(200..300).contains(&response.status) {
+            return Err(WeSlackError::McpSourceOffline(format!(
+                "Beeper 本地 API 返回 HTTP {}",
+                response.status
+            )));
+        }
+        serde_json::from_str(&response.body)
             .map_err(|e| WeSlackError::McpSourceOffline(format!("Beeper 响应不是合法 JSON: {}", e)))
     }
 

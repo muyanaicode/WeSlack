@@ -5,7 +5,7 @@
 //! - 解密后的图片以 `0600` 权限缓存至 WeSlack 私有数据目录，不外传；
 //! - 纯安全 Rust 实现 RFC-1321 MD5 与 FIPS-197 AES-128，零外部加密 crate 依赖，支持完全离线编译。
 
-use crate::security::write_secure_file;
+use crate::security::{read_file_capped, sniff_media_ext, write_secure_file, MediaSniffKind};
 use chrono::{Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
+pub const MAX_MEDIA_BYTES: usize = 25 * 1024 * 1024;
 const V2_HEADER: &[u8; 6] = b"\x07\x08V2\x08\x07";
 const MATCH_BEFORE_SECS: i64 = 120;
 const MATCH_AFTER_SECS: i64 = 420;
@@ -261,7 +262,7 @@ pub fn decrypt_v2_dat_bytes(
     aes_key: &[u8; 16],
     xor_key: u8,
 ) -> Option<(Vec<u8>, &'static str)> {
-    if raw.len() < 15 || &raw[0..6] != V2_HEADER {
+    if raw.len() > MAX_MEDIA_BYTES || raw.len() < 15 || &raw[0..6] != V2_HEADER {
         return None;
     }
     let aes_size = u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]) as usize;
@@ -269,10 +270,14 @@ pub fn decrypt_v2_dat_bytes(
     if aes_size % 16 != 0 {
         return None;
     }
+    let total_expected = aes_size.checked_add(xor_size)?;
+    if total_expected > MAX_MEDIA_BYTES {
+        return None;
+    }
     let body = &raw[15..];
-    let gap = body.len().checked_sub(aes_size.checked_add(xor_size)?)?;
+    let gap = body.len().checked_sub(total_expected)?;
 
-    let mut out = Vec::with_capacity(aes_size + xor_size);
+    let mut out = Vec::with_capacity(total_expected);
     for chunk in body[..aes_size].chunks_exact(16) {
         let mut blk = [0u8; 16];
         blk.copy_from_slice(chunk);
@@ -282,24 +287,23 @@ pub fn decrypt_v2_dat_bytes(
         out.push(b ^ xor_key);
     }
 
-    if out.len() >= 2 && out[0] == 0xff && out[1] == 0xd8 {
-        if let Some(pos) = out.windows(2).rposition(|w| w == [0xff, 0xd9]) {
-            out.truncate(pos + 2);
+    match sniff_media_ext(&out) {
+        MediaSniffKind::Jpeg => {
+            if let Some(pos) = out.windows(2).rposition(|w| w == [0xff, 0xd9]) {
+                out.truncate(pos + 2);
+            }
+            return Some((out, "jpg"));
         }
-        return Some((out, "jpg"));
-    }
-    if out.len() >= 8 && &out[0..4] == b"\x89PNG" {
-        if let Some(pos) = out.windows(4).position(|w| w == b"IEND") {
-            let end = (pos + 8).min(out.len());
-            out.truncate(end);
+        MediaSniffKind::Png => {
+            if let Some(pos) = out.windows(4).position(|w| w == b"IEND") {
+                let end = (pos + 8).min(out.len());
+                out.truncate(end);
+            }
+            return Some((out, "png"));
         }
-        return Some((out, "png"));
-    }
-    if out.len() >= 6 && (&out[0..6] == b"GIF87a" || &out[0..6] == b"GIF89a") {
-        return Some((out, "gif"));
-    }
-    if out.len() >= 12 && &out[0..4] == b"RIFF" && &out[8..12] == b"WEBP" {
-        return Some((out, "webp"));
+        MediaSniffKind::Gif => return Some((out, "gif")),
+        MediaSniffKind::Webp => return Some((out, "webp")),
+        _ => {}
     }
     if out.len() >= 8 && &out[0..4] == b"wxgf" {
         return Some((out, "wxgf"));
@@ -446,6 +450,9 @@ fn find_ffmpeg_bin() -> Option<PathBuf> {
 }
 
 fn transcode_wxgf_to_jpg(wxgf_bytes: &[u8], out_jpg: &Path) -> bool {
+    if wxgf_bytes.len() > MAX_MEDIA_BYTES {
+        return false;
+    }
     let Some(start) = wxgf_bytes.windows(4).position(|w| w == [0, 0, 0, 1]) else {
         return false;
     };
@@ -457,7 +464,17 @@ fn transcode_wxgf_to_jpg(wxgf_bytes: &[u8], out_jpg: &Path) -> bool {
         return false;
     }
     let ok = Command::new(ffmpeg)
-        .args(["-y", "-loglevel", "error", "-f", "hevc", "-i"])
+        .args([
+            "-nostdin",
+            "-protocol_whitelist",
+            "file",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "hevc",
+            "-i",
+        ])
         .arg(&tmp_hevc)
         .args(["-frames:v", "1", "-q:v", "2"])
         .arg(out_jpg)
@@ -465,9 +482,11 @@ fn transcode_wxgf_to_jpg(wxgf_bytes: &[u8], out_jpg: &Path) -> bool {
         .map(|s| s.success())
         .unwrap_or(false);
     let _ = fs::remove_file(&tmp_hevc);
-    ok && out_jpg
-        .metadata()
-        .map(|m| m.len() > 0)
+    if !ok {
+        return false;
+    }
+    read_file_capped(out_jpg, MAX_MEDIA_BYTES, true)
+        .map(|bytes| sniff_media_ext(&bytes) == MediaSniffKind::Jpeg)
         .unwrap_or(false)
 }
 
@@ -618,7 +637,7 @@ fn decrypt_and_cache(
             return Some(cached);
         }
     }
-    let raw = fs::read(dat_path).ok()?;
+    let raw = read_file_capped(dat_path, MAX_MEDIA_BYTES, true).ok()?;
     let (data, ext) = decrypt_v2_dat_bytes(&raw, &key.aes_key, key.xor_key)?;
     if ext == "wxgf" {
         let out_jpg = cache_dir.join(format!("{stem}_{variant}.jpg"));

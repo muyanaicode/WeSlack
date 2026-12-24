@@ -64,6 +64,106 @@ fn is_self_name(
     aliases.iter().any(|a| !a.trim().is_empty() && a.trim() == trimmed)
 }
 
+fn is_placeholder_sender_id(sender_id: &str) -> bool {
+    let lower = sender_id.trim().to_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "self" | "me" | "unknown" | "anonymous" | "anon" | "system" | "群成员" | "我" | "本人"
+        )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersonScopeTier {
+    FamilyPrivate,
+    PersonalOneToOne,
+    ChannelOrGroup,
+    DirectoryOnly,
+}
+
+impl PersonScopeTier {
+    fn from_session(circle: CircleTier, is_group: bool) -> Self {
+        if circle == CircleTier::FamilyInner {
+            Self::FamilyPrivate
+        } else if is_group {
+            Self::ChannelOrGroup
+        } else {
+            Self::PersonalOneToOne
+        }
+    }
+
+    fn can_absorb(self, incoming: Self) -> bool {
+        match (self, incoming) {
+            (Self::DirectoryOnly, _) | (_, Self::DirectoryOnly) => true,
+            (a, b) if a == b => true,
+            // 单调性硬闸：1:1 私聊档案绝不静默吸收群聊会话；群聊档案绝不混入 1:1 私聊；家人圈独立隔离。
+            (Self::PersonalOneToOne, Self::ChannelOrGroup)
+            | (Self::ChannelOrGroup, Self::PersonalOneToOne)
+            | (Self::FamilyPrivate, _)
+            | (_, Self::FamilyPrivate) => false,
+            _ => false,
+        }
+    }
+
+    fn absorb(&mut self, incoming: Self) {
+        if *self == Self::DirectoryOnly && incoming != Self::DirectoryOnly {
+            *self = incoming;
+        }
+    }
+}
+
+/// 作用域单调性守卫：判定既有记忆档案是否允许吸收指定会话（严禁 PersonalOneToOne 静默吸收群聊）。
+pub fn can_profile_absorb_session(
+    existing_scope: MemoryAudienceScope,
+    existing_circle: CircleTier,
+    incoming_is_group: bool,
+    incoming_circle: CircleTier,
+) -> bool {
+    if existing_circle == CircleTier::FamilyInner || incoming_circle == CircleTier::FamilyInner {
+        return existing_circle == incoming_circle;
+    }
+    if existing_scope == MemoryAudienceScope::PersonalOneToOne && incoming_is_group {
+        return false;
+    }
+    if existing_scope == MemoryAudienceScope::ChannelOrGroup && !incoming_is_group {
+        return false;
+    }
+    true
+}
+
+/// 在写入/更新记忆档案前校验作用域单调性，阻断 `PersonalOneToOne` 档案静默吸收 `ChannelOrGroup` 会话。
+pub fn upsert_memory_profile_guarded(
+    store: &HybridStore,
+    incoming: &MemoryProfile,
+    preserve_manual: bool,
+) -> Result<MemoryProfile> {
+    if let Some(prev) = store.get_memory_profile(&incoming.memory_id)? {
+        let prev_scope = classify_profile_audience_scope(store, &prev);
+        if prev_scope == MemoryAudienceScope::PersonalOneToOne {
+            let mut sanitized = incoming.clone();
+            let mut kept_sessions = Vec::new();
+            for sid in &incoming.linked_session_ids {
+                if let Some(sess) = store.get_session(sid)? {
+                    if can_profile_absorb_session(prev_scope, prev.circle, sess.is_group, sess.circle) {
+                        kept_sessions.push(sid.clone());
+                    }
+                } else if prev.linked_session_ids.iter().any(|p| p == sid) {
+                    kept_sessions.push(sid.clone());
+                }
+            }
+            sanitized.linked_session_ids = kept_sessions;
+            if prev.linked_channel_id.is_none() {
+                sanitized.linked_channel_id = None;
+            }
+            if prev.workspace_path.is_none() {
+                sanitized.workspace_path = None;
+            }
+            return store.upsert_memory_profile(&sanitized, preserve_manual);
+        }
+    }
+    store.upsert_memory_profile(incoming, preserve_manual)
+}
+
 fn extract_filenames_from_text(text: &str) -> Vec<String> {
     let mut files = Vec::new();
     for ext in [".docx", ".doc", ".pdf", ".xlsx", ".xls", ".pptx", ".csv", ".zip"] {
@@ -105,12 +205,13 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
 
     let mut written = 0usize;
 
-    // 1. 人物档案合成（Person）
+    // 1. 人物档案合成（Person：规范化身份主键，彻底杜绝同名联系人串档）
     struct PersonAcc {
         key: String,
         title: String,
         subtitle: String,
         circle: CircleTier,
+        scope_tier: PersonScopeTier,
         key_facts: Vec<String>,
         commitments: Vec<String>,
         preferences: Vec<String>,
@@ -120,8 +221,15 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
         source_count: usize,
     }
     let mut people: BTreeMap<String, PersonAcc> = BTreeMap::new();
+    let mut session_is_group_map: BTreeMap<String, bool> = BTreeMap::new();
+    let mut session_circle_map: BTreeMap<String, CircleTier> = BTreeMap::new();
+    for s in &sessions {
+        session_circle_map.insert(s.session_id.clone(), s.circle);
+        session_is_group_map.insert(s.session_id.clone(), s.is_group);
+    }
 
-    // 1a. 已登记联系人名录
+    // 1a. 已登记联系人名录（主键：contact:{contact_id}，无 contact_id 时用带序号目录键）
+    let mut contact_idx = 0usize;
     for c in &contacts {
         let name = c.display_name.trim();
         if name.is_empty()
@@ -130,7 +238,13 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
         {
             continue;
         }
-        let key = name.to_lowercase();
+        let cid = c.contact_id.trim();
+        let key = if !cid.is_empty() {
+            format!("contact:{cid}")
+        } else {
+            contact_idx += 1;
+            format!("contact-dir:{contact_idx}:{}", name.to_lowercase())
+        };
         let subtitle = match (&c.role_hint, &c.organization_hint) {
             (Some(r), Some(o)) if !r.is_empty() && !o.is_empty() => format!("{} · {}", r, o),
             (Some(r), _) if !r.is_empty() => r.clone(),
@@ -142,6 +256,7 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
             title: name.to_string(),
             subtitle: subtitle.clone(),
             circle: CircleTier::NetworkNurture,
+            scope_tier: PersonScopeTier::DirectoryOnly,
             key_facts: Vec::new(),
             commitments: Vec::new(),
             preferences: Vec::new(),
@@ -153,15 +268,13 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
         if acc.subtitle == "联系人" && subtitle != "联系人" {
             acc.subtitle = subtitle;
         }
-        if !c.contact_id.is_empty() {
-            push_unique_bounded(&mut acc.linked_sessions, &c.contact_id, 8);
+        if !cid.is_empty() {
+            push_unique_bounded(&mut acc.linked_sessions, cid, 8);
         }
     }
 
-    // 1b. 白名单会话（1:1 对话直接成人物卡，群聊提取关键活跃发言人）
-    let mut session_circle_map: BTreeMap<String, CircleTier> = BTreeMap::new();
+    // 1b. 白名单会话（1:1 对话主键 dm:{session_id}，群发言人主键 grp:{session_id}:{sender_id}）
     for s in &sessions {
-        session_circle_map.insert(s.session_id.clone(), s.circle);
         if !s.whitelisted
             || s.blacklisted
             || s.session_id == "filehelper"
@@ -173,17 +286,28 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
         let msgs = store.get_recent_session_messages(&s.session_id, 60).unwrap_or_default();
         let binding = find_binding_for_session(&s.session_id, &s.title);
         let ws_path = binding.map(|b| b.workspace_path.to_string_lossy().to_string());
+        let incoming_scope = PersonScopeTier::from_session(s.circle, s.is_group);
 
         if !s.is_group && !s.title.trim().is_empty() {
             if !crate::personal_brain::is_plausible_person_name(&s.title) {
                 continue;
             }
-            let key = s.title.trim().to_lowercase();
+            let exact_contact_key = format!("contact:{}", s.session_id.trim());
+            let key = if people
+                .get(&exact_contact_key)
+                .map(|acc| acc.scope_tier.can_absorb(incoming_scope))
+                .unwrap_or(false)
+            {
+                exact_contact_key
+            } else {
+                format!("dm:{}", s.session_id.trim())
+            };
             let acc = people.entry(key.clone()).or_insert_with(|| PersonAcc {
                 key,
                 title: s.title.trim().to_string(),
                 subtitle: s.circle.display_label().to_string(),
                 circle: s.circle,
+                scope_tier: incoming_scope,
                 key_facts: Vec::new(),
                 commitments: Vec::new(),
                 preferences: Vec::new(),
@@ -192,8 +316,10 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
                 recent_files: Vec::new(),
                 source_count: 0,
             });
+            acc.scope_tier.absorb(incoming_scope);
             if s.circle == CircleTier::FamilyInner {
                 acc.circle = CircleTier::FamilyInner;
+                acc.scope_tier = PersonScopeTier::FamilyPrivate;
             } else if acc.circle == CircleTier::NetworkNurture {
                 acc.circle = s.circle;
             }
@@ -215,19 +341,35 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
                 }
             }
         } else {
-            // 群聊中的活跃非己方关键发言人（严格过滤非法昵称与围观陌生人）
+            // 群聊中的活跃非己方关键发言人（按 (session_id, sender_id) 隔离，绝不用裸姓名做主键）
             for m in msgs.iter().rev() {
                 if is_self_name(&m.sender_name, &settings.current_user_aliases, &owners)
                     || !crate::personal_brain::is_plausible_person_name(&m.sender_name)
                 {
                     continue;
                 }
-                let key = m.sender_name.trim().to_lowercase();
+                let sid_clean = s.session_id.trim();
+                let sender_clean = m.sender_id.trim();
+                let key = if !is_placeholder_sender_id(sender_clean) {
+                    let exact_contact_key = format!("contact:{sender_clean}");
+                    if people
+                        .get(&exact_contact_key)
+                        .map(|acc| acc.scope_tier.can_absorb(incoming_scope))
+                        .unwrap_or(false)
+                    {
+                        exact_contact_key
+                    } else {
+                        format!("grp:{sid_clean}:{sender_clean}")
+                    }
+                } else {
+                    format!("grp:{sid_clean}:anon:{}", m.sender_name.trim().to_lowercase())
+                };
                 let acc = people.entry(key.clone()).or_insert_with(|| PersonAcc {
                     key,
                     title: m.sender_name.trim().to_string(),
                     subtitle: format!("{} · {}", s.circle.display_label(), truncate_chars(&s.title, 18)),
                     circle: s.circle,
+                    scope_tier: incoming_scope,
                     key_facts: Vec::new(),
                     commitments: Vec::new(),
                     preferences: Vec::new(),
@@ -236,8 +378,10 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
                     recent_files: Vec::new(),
                     source_count: 0,
                 });
+                acc.scope_tier.absorb(incoming_scope);
                 if s.circle == CircleTier::FamilyInner {
                     acc.circle = CircleTier::FamilyInner;
+                    acc.scope_tier = PersonScopeTier::FamilyPrivate;
                 }
                 if acc.workspace_path.is_none() {
                     acc.workspace_path = ws_path.clone();
@@ -258,13 +402,18 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
         }
     }
 
-    // 1c. 从粘贴深析台账补充人物角色与定版事实
+    // 1c. 从粘贴深析台账补充人物角色与定版事实（仅在兼容作用域内唯一匹配 1 条档案时才合并，同名冲突留空不猜测）
     for e in &entries {
         let is_family_entry = sessions.iter().any(|s| {
             s.circle == CircleTier::FamilyInner
                 && !s.title.is_empty()
                 && (e.chat.contains(&s.title) || s.title.contains(&e.chat))
         });
+        let entry_scope = if is_family_entry {
+            PersonScopeTier::FamilyPrivate
+        } else {
+            PersonScopeTier::ChannelOrGroup
+        };
         for person in &e.deep.people {
             let name = person.name.trim();
             if name.is_empty()
@@ -273,41 +422,72 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
             {
                 continue;
             }
-            let key = name.to_lowercase();
-            let acc = people.entry(key.clone()).or_insert_with(|| PersonAcc {
-                key,
-                title: name.to_string(),
-                subtitle: if person.role.trim().is_empty() {
-                    "深析台账联系人".to_string()
-                } else {
-                    person.role.trim().to_string()
-                },
-                circle: if is_family_entry {
-                    CircleTier::FamilyInner
-                } else {
-                    CircleTier::CustomerDelivery
-                },
-                key_facts: Vec::new(),
-                commitments: Vec::new(),
-                preferences: Vec::new(),
-                linked_sessions: Vec::new(),
-                workspace_path: None,
-                recent_files: Vec::new(),
-                source_count: 1,
-            });
-            if is_family_entry {
-                acc.circle = CircleTier::FamilyInner;
-            }
-            if !person.role.trim().is_empty() && acc.subtitle == "联系人" {
-                acc.subtitle = person.role.trim().to_string();
-            }
-            for f in &e.deep.facts {
-                push_unique_bounded(&mut acc.key_facts, &truncate_chars(f, 96), 8);
+            let norm_name = name.to_lowercase();
+            let matching_keys: Vec<String> = people
+                .iter()
+                .filter(|(_, acc)| {
+                    acc.title.trim().to_lowercase() == norm_name
+                        && acc.scope_tier.can_absorb(entry_scope)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+
+            let target_key = if matching_keys.len() == 1 {
+                Some(matching_keys[0].clone())
+            } else if matching_keys.is_empty() {
+                // 若存在同名不兼容档案（如纯 1:1 私聊同名人物），新建独立作用域键绝不串档
+                let new_key = format!(
+                    "entry:{}:{}",
+                    if is_family_entry { "family" } else { "deep" },
+                    norm_name
+                );
+                people.entry(new_key.clone()).or_insert_with(|| PersonAcc {
+                    key: new_key.clone(),
+                    title: name.to_string(),
+                    subtitle: if person.role.trim().is_empty() {
+                        "深析台账联系人".to_string()
+                    } else {
+                        person.role.trim().to_string()
+                    },
+                    circle: if is_family_entry {
+                        CircleTier::FamilyInner
+                    } else {
+                        CircleTier::CustomerDelivery
+                    },
+                    scope_tier: entry_scope,
+                    key_facts: Vec::new(),
+                    commitments: Vec::new(),
+                    preferences: Vec::new(),
+                    linked_sessions: Vec::new(),
+                    workspace_path: None,
+                    recent_files: Vec::new(),
+                    source_count: 1,
+                });
+                Some(new_key)
+            } else {
+                // 同名歧义（>= 2 条兼容档案）：保持未关联，绝不误挂
+                None
+            };
+
+            if let Some(tkey) = target_key {
+                if let Some(acc) = people.get_mut(&tkey) {
+                    acc.scope_tier.absorb(entry_scope);
+                    if is_family_entry {
+                        acc.circle = CircleTier::FamilyInner;
+                        acc.scope_tier = PersonScopeTier::FamilyPrivate;
+                    }
+                    if !person.role.trim().is_empty() && acc.subtitle == "联系人" {
+                        acc.subtitle = person.role.trim().to_string();
+                    }
+                    for f in &e.deep.facts {
+                        push_unique_bounded(&mut acc.key_facts, &truncate_chars(f, 96), 8);
+                    }
+                }
             }
         }
     }
 
-    // 1d. 关联未完成行动待办与主动提醒至人物承诺
+    // 1d. 关联未完成行动待办与主动提醒至人物承诺（严守兼容作用域与唯一匹配原则）
     for todo in &todos {
         if todo.completed {
             continue;
@@ -317,22 +497,72 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
             Some(due) if !due.trim().is_empty() => format!("{}（{}）", todo.title, due.trim()),
             _ => todo.title.clone(),
         };
-        if let Some(acc) = people.get_mut(&owner_key) {
-            push_unique_bounded(&mut acc.commitments, &truncate_chars(&line, 88), 8);
-        } else {
+        let todo_circle = session_circle_map
+            .get(&todo.session_id)
+            .copied()
+            .unwrap_or(CircleTier::CustomerDelivery);
+        let todo_is_group = session_is_group_map
+            .get(&todo.session_id)
+            .copied()
+            .unwrap_or(true);
+        let todo_scope = PersonScopeTier::from_session(todo_circle, todo_is_group);
+
+        let mut matched_key: Option<String> = None;
+        if !owner_key.is_empty() {
+            let session_scoped: Vec<String> = people
+                .iter()
+                .filter(|(_, acc)| {
+                    acc.title.trim().to_lowercase() == owner_key
+                        && acc.linked_sessions.iter().any(|sid| sid == &todo.session_id)
+                        && acc.scope_tier.can_absorb(todo_scope)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            if session_scoped.len() == 1 {
+                matched_key = Some(session_scoped[0].clone());
+            } else if session_scoped.is_empty() {
+                let global_compat: Vec<String> = people
+                    .iter()
+                    .filter(|(_, acc)| {
+                        acc.title.trim().to_lowercase() == owner_key
+                            && acc.scope_tier.can_absorb(todo_scope)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if global_compat.len() == 1 {
+                    matched_key = Some(global_compat[0].clone());
+                }
+            }
+        }
+
+        if let Some(mkey) = matched_key {
+            if let Some(acc) = people.get_mut(&mkey) {
+                push_unique_bounded(&mut acc.commitments, &truncate_chars(&line, 88), 8);
+            }
+        } else if owner_key.is_empty() {
             for acc in people.values_mut() {
-                if acc.linked_sessions.iter().any(|sid| sid == &todo.session_id) {
+                if acc.linked_sessions.iter().any(|sid| sid == &todo.session_id)
+                    && acc.scope_tier.can_absorb(todo_scope)
+                {
                     push_unique_bounded(&mut acc.commitments, &truncate_chars(&line, 88), 8);
                 }
             }
         }
     }
     for pi in &proactive {
+        let pi_is_group = session_is_group_map
+            .get(&pi.session_id)
+            .copied()
+            .unwrap_or(true);
+        let pi_scope = PersonScopeTier::from_session(pi.circle, pi_is_group);
         for acc in people.values_mut() {
-            if acc.linked_sessions.iter().any(|sid| sid == &pi.session_id) {
+            if acc.linked_sessions.iter().any(|sid| sid == &pi.session_id)
+                && acc.scope_tier.can_absorb(pi_scope)
+            {
                 push_unique_bounded(&mut acc.commitments, &truncate_chars(&pi.title, 88), 8);
                 if pi.circle == CircleTier::FamilyInner {
                     acc.circle = CircleTier::FamilyInner;
+                    acc.scope_tier = PersonScopeTier::FamilyPrivate;
                 }
             }
         }
@@ -376,7 +606,7 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
             source_count: acc.source_count.max(1),
             updated_ts: now_ts,
         };
-        store.upsert_memory_profile(&profile, true)?;
+        upsert_memory_profile_guarded(store, &profile, true)?;
         written += 1;
     }
 
@@ -1113,4 +1343,133 @@ pub fn promote_analysis_entry_to_memory(store: &HybridStore, entry_id: i64, now_
         updated_ts: now_ts,
     };
     store.upsert_memory_profile(&profile, true)
+}
+
+#[cfg(test)]
+mod homonym_isolation_tests {
+    use super::*;
+    use crate::models::{ActionTodo, ContactEntry, RawChatMessage, TodoCategory};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_db(tag: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!("weslack-homonym-{tag}-{}-{n}", std::process::id()))
+            .join("weslack.db")
+    }
+
+    #[test]
+    fn two_distinct_wang_zong_stay_isolated_and_unique_bruno_links() {
+        let db = temp_db("wang");
+        let _ = std::fs::remove_file(&db);
+        let mut store = HybridStore::open(&db).unwrap();
+        let now = 1_800_500_000i64;
+
+        store
+            .upsert_contact(&ContactEntry {
+                contact_id: "c-bruno".into(),
+                display_name: "Bruno Único".into(),
+                organization_hint: Some("ACME".into()),
+                role_hint: Some("采购总监".into()),
+            })
+            .unwrap();
+        store
+            .upsert_session("dm-wang-secret", "王总", false, 2, true, false)
+            .unwrap();
+        store
+            .upsert_session("grp-external", "外部客户交付群", true, 6, true, false)
+            .unwrap();
+        store
+            .ingest_raw_message(
+                &RawChatMessage {
+                    message_id: "m-dm-1".into(),
+                    session_id: "dm-wang-secret".into(),
+                    session_title: "王总".into(),
+                    sender_id: "u-wang-dm".into(),
+                    sender_name: "王总".into(),
+                    timestamp: now - 120,
+                    msg_type: "text".into(),
+                    content: "私聊底价确认 18万RMB，切勿外传".into(),
+                    quoted_sender: None,
+                    quoted_preview: None,
+                    transcript: None,
+                    source_channel: "wechat_vault".into(),
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .ingest_raw_message(
+                &RawChatMessage {
+                    message_id: "m-grp-1".into(),
+                    session_id: "grp-external".into(),
+                    session_title: "外部客户交付群".into(),
+                    sender_id: "u-wang-ext".into(),
+                    sender_name: "王总".into(),
+                    timestamp: now - 60,
+                    msg_type: "text".into(),
+                    content: "标准公开报价确认 26万RMB".into(),
+                    quoted_sender: None,
+                    quoted_preview: None,
+                    transcript: None,
+                    source_channel: "wechat_vault".into(),
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_todo(&ActionTodo {
+                todo_id: "t-bruno".into(),
+                session_id: "grp-external".into(),
+                session_title: "外部客户交付群".into(),
+                title: "向 Bruno Único 寄送样板".into(),
+                category: TodoCategory::Commitment,
+                due_hint: Some("周五".into()),
+                amount_hint: None,
+                owner_name: "Bruno Único".into(),
+                completed: false,
+                source_message_id: "m-grp-1".into(),
+                source_excerpt: "寄送样板".into(),
+                pushed_targets: vec![],
+                created_at: now - 30,
+            })
+            .unwrap();
+
+        let _ = synthesize_memories(&store, now).unwrap();
+        let all = store.list_memory_profiles(Some(MemoryEntityKind::Person), "", true, 50).unwrap();
+        let wangs: Vec<&MemoryProfile> = all.iter().filter(|m| m.title == "王总").collect();
+        assert_eq!(wangs.len(), 2, "two distinct 王总 must produce two distinct profiles");
+        assert_ne!(wangs[0].memory_id, wangs[1].memory_id);
+
+        // External group recall MUST NOT include 1:1 DM secret fact
+        let recalled_grp = recall_memories_for_agent(&store, "grp-external", "", "王总 底价 报价", 8).unwrap();
+        assert!(
+            recalled_grp.iter().all(|m| !m.summary.contains("18万") && !m.key_facts.iter().any(|f| f.contains("18万"))),
+            "1:1 DM secret leaked into external group recall: {recalled_grp:?}"
+        );
+
+        // Unique unlinked Bruno Único receives the todo commitment
+        let bruno = all
+            .iter()
+            .find(|m| m.title == "Bruno Único")
+            .expect("bruno profile");
+        assert!(bruno.commitments.iter().any(|c| c.contains("寄送样板")));
+
+        // Scope monotonicity guard blocks PersonalOneToOne absorbing ChannelOrGroup session
+        let dm_prof = wangs
+            .iter()
+            .find(|m| m.linked_session_ids.iter().any(|s| s == "dm-wang-secret"))
+            .expect("dm wang");
+        let mut attempted = (*dm_prof).clone();
+        attempted.linked_session_ids.push("grp-external".into());
+        let saved = upsert_memory_profile_guarded(&store, &attempted, true).unwrap();
+        assert!(
+            !saved.linked_session_ids.iter().any(|s| s == "grp-external"),
+            "PersonalOneToOne profile must not absorb ChannelOrGroup session"
+        );
+
+        let _ = std::fs::remove_file(&db);
+    }
 }

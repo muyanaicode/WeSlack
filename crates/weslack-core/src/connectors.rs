@@ -3,9 +3,12 @@ use crate::models::{
     ActionTodo, AnalysisEntry, CrmQuoteDeliveryReceipt, CrmQuoteSummary, ThreadClusterCard,
     WebhookDeliveryReceipt,
 };
+use crate::net_guard::{normalized_url_origin, safe_post_json};
 use crate::security::{is_loopback_url, redact_sensitive_for_llm};
 use chrono::Utc;
-use std::time::Duration;
+
+const MAX_WEBHOOK_RESP_BYTES: usize = 1024 * 1024;
+const MAX_CRM_RESP_BYTES: usize = 2 * 1024 * 1024;
 
 /// 构造飞书多维表格 / 飞书自定义机器人通用 Webhook JSON 载荷。
 pub fn build_feishu_todo_payload(todo: &ActionTodo) -> serde_json::Value {
@@ -181,24 +184,33 @@ pub fn deliver_webhook_json(
             target_name
         )));
     }
-    if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")) {
+    let Some((scheme, _, _)) = normalized_url_origin(url) else {
         return Err(WeSlackError::WebhookDeliveryFailed(
-            "Webhook 地址必须使用 https://（仅本机调试允许 http://127.0.0.1）".to_string(),
+            "Webhook 地址格式非法（拒绝 userinfo、反斜杠、控制字符或非 http/https 协议）"
+                .to_string(),
+        ));
+    };
+    let allow_loopback = is_loopback_url(url, false);
+    if scheme != "https" && !allow_loopback {
+        return Err(WeSlackError::WebhookDeliveryFailed(
+            "Webhook 地址必须使用 https://（仅本机调试允许 http://127.0.0.1 或 http://localhost）"
+                .to_string(),
         ));
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(4))
-        .timeout_read(Duration::from_secs(6))
-        .build();
+    let body_json = serde_json::to_string(&payload)
+        .map_err(|e| WeSlackError::WebhookDeliveryFailed(format!("序列化 Webhook 载荷失败: {}", e)))?;
+    let response = safe_post_json(
+        url,
+        &[("Content-Type", "application/json")],
+        &body_json,
+        6,
+        MAX_WEBHOOK_RESP_BYTES,
+        allow_loopback,
+    )
+    .map_err(|e| WeSlackError::WebhookDeliveryFailed(e.to_string()))?;
 
-    let response = agent
-        .post(url)
-        .set("Content-Type", "application/json")
-        .send_json(payload.clone())
-        .map_err(|e| WeSlackError::WebhookDeliveryFailed(e.to_string()))?;
-
-    let status = response.status();
+    let status = response.status;
     if !(200..300).contains(&status) {
         return Err(WeSlackError::WebhookDeliveryFailed(format!(
             "远端返回非成功状态码 HTTP {}",
@@ -360,31 +372,44 @@ pub fn deliver_crm_quote_event(
             "尚未配置 CRM 自动报价连接器地址，请在「设置 → CRM 自动报价连接器」中填写".to_string(),
         ));
     }
-    if !(url.starts_with("https://") || is_loopback_url(url, false)) {
+    let Some((scheme, _, _)) = normalized_url_origin(url) else {
+        return Err(WeSlackError::WebhookDeliveryFailed(
+            "CRM 连接器地址格式非法（拒绝 userinfo、反斜杠、控制字符或非 http/https 协议）"
+                .to_string(),
+        ));
+    };
+    let allow_loopback = is_loopback_url(url, false);
+    if scheme != "https" && !allow_loopback {
         return Err(WeSlackError::WebhookDeliveryFailed(
             "CRM 连接器地址必须使用 https://（仅本机调试允许 http://127.0.0.1 或 http://localhost）"
                 .to_string(),
         ));
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(25))
-        .build();
-
-    let mut req = agent.post(url).set("Content-Type", "application/json");
-    if let Some(cred) = bearer_auth.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.set("Authorization", &format!("Bearer {}", cred));
+    let body_json = serde_json::to_string(&payload)
+        .map_err(|e| WeSlackError::WebhookDeliveryFailed(format!("序列化 CRM 载荷失败: {}", e)))?;
+    let auth_header = bearer_auth
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|cred| format!("Bearer {}", cred));
+    let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+    if let Some(ref auth) = auth_header {
+        headers.push(("Authorization", auth.as_str()));
     }
 
-    let response = req
-        .send_json(payload.clone())
-        .map_err(|e| WeSlackError::WebhookDeliveryFailed(format!("CRM 自动报价投递失败: {}", e)))?;
+    let response = safe_post_json(
+        url,
+        &headers,
+        &body_json,
+        25,
+        MAX_CRM_RESP_BYTES,
+        allow_loopback,
+    )
+    .map_err(|e| WeSlackError::WebhookDeliveryFailed(format!("CRM 自动报价投递失败: {}", e)))?;
 
-    let status = response.status();
-    let resp_json: serde_json::Value = response
-        .into_json()
-        .unwrap_or_else(|_| serde_json::json!({}));
+    let status = response.status;
+    let resp_json: serde_json::Value =
+        serde_json::from_str(&response.body).unwrap_or_else(|_| serde_json::json!({}));
 
     if !(200..300).contains(&status) {
         let msg = resp_json
@@ -451,4 +476,21 @@ pub fn deliver_crm_quote_event(
         quote,
         mapped_payload: payload,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_rejects_loopback_lookalike_and_userinfo() {
+        for bad in [
+            "http://127.0.0.1.evil.com/hook",
+            "http://127.0.0.1@evil.com/hook",
+            "http://localhost.evil.com/hook",
+            "https://user:pass@example.com/hook",
+        ] {
+            assert!(deliver_webhook_json("test", bad, serde_json::json!({})).is_err());
+        }
+    }
 }

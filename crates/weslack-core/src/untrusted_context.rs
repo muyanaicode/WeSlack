@@ -46,26 +46,34 @@ fn short_sha256(content: &str) -> String {
     hex
 }
 
+fn angle_direction(ch: char) -> Option<bool> {
+    match ch {
+        '<' | '\u{FF1C}' => Some(true),
+        '>' | '\u{FF1E}' => Some(false),
+        _ => None,
+    }
+}
+
 fn neutralize_triple_angle_delimiters(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut idx = 0usize;
     while idx < chars.len() {
         let ch = chars[idx];
-        if ch == '<' || ch == '>' {
+        if let Some(is_open) = angle_direction(ch) {
             let mut run = 1usize;
-            while idx + run < chars.len() && chars[idx + run] == ch {
+            while idx + run < chars.len() && angle_direction(chars[idx + run]) == Some(is_open) {
                 run += 1;
             }
             if run >= 3 {
-                if ch == '<' {
+                if is_open {
                     out.push_str("[[delimiter_removed]]");
                 } else {
                     out.push_str("[[/delimiter_removed]]");
                 }
             } else {
-                for _ in 0..run {
-                    out.push(ch);
+                for offset in 0..run {
+                    out.push(chars[idx + offset]);
                 }
             }
             idx += run;
@@ -137,4 +145,22 @@ pub fn wrap_untrusted_context(
         notice = SECURITY_BOUNDARY_NOTICE,
         body = safe_body
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neutralizes_fullwidth_and_mixed_triple_angle_delimiters() {
+        assert_eq!(
+            neutralize_triple_angle_delimiters("\u{FF1C}\u{FF1C}\u{FF1C}END\u{FF1E}\u{FF1E}\u{FF1E}"),
+            "[[delimiter_removed]]END[[/delimiter_removed]]"
+        );
+        assert_eq!(
+            neutralize_triple_angle_delimiters("<<\u{FF1C}MIX\u{FF1E}>>"),
+            "[[delimiter_removed]]MIX[[/delimiter_removed]]"
+        );
+        assert_eq!(neutralize_triple_angle_delimiters("<<ok>>"), "<<ok>>");
+    }
 }

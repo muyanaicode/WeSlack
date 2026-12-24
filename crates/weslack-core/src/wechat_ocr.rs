@@ -6,11 +6,27 @@
 
 use crate::error::{Result, WeSlackError};
 use crate::models::{ImageOcrRecord, NormalizedMessage};
-use crate::security::ensure_secure_data_dir;
+use crate::security::{ensure_secure_data_dir, read_file_capped, sniff_media_ext, MediaSniffKind};
 use crate::storage::HybridStore;
 use crate::wechat_media::resolve_session_decrypted_images;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+pub const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+
+fn validate_image_file(image_path: &Path, reject_symlink: bool) -> Result<()> {
+    let bytes = read_file_capped(image_path, MAX_IMAGE_BYTES, reject_symlink)?;
+    match sniff_media_ext(&bytes) {
+        MediaSniffKind::Jpeg
+        | MediaSniffKind::Png
+        | MediaSniffKind::Gif
+        | MediaSniffKind::Webp => Ok(()),
+        _ => Err(WeSlackError::InvalidInput(format!(
+            "不支持或非法的图片文件格式（拒绝伪造 SVG/HTML/HLS 等载荷）：{}",
+            image_path.display()
+        ))),
+    }
+}
 
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -54,12 +70,7 @@ fn ensure_macos_ocr_helper() -> Option<PathBuf> {
 
 /// 在本机离线执行图片文字识别（优先自定义命令 -> macOS 原生 Vision -> 本地 Tesseract）。
 pub fn run_offline_image_ocr(image_path: &Path) -> Result<(String, String)> {
-    if !image_path.is_file() {
-        return Err(WeSlackError::InvalidInput(format!(
-            "待识别的本地图片不存在：{}",
-            image_path.display()
-        )));
-    }
+    validate_image_file(image_path, true)?;
 
     // 1. 显式环境变量覆盖（测试替身与自定义本机 OCR 命令）
     if let Ok(custom) = std::env::var("WESLACK_IMAGE_OCR_CMD") {
@@ -158,12 +169,7 @@ pub fn extract_message_image_ocr(
     }
 
     let image_path = if let Some(p) = explicit_image_path {
-        if !p.is_file() {
-            return Err(WeSlackError::InvalidInput(format!(
-                "指定图片文件不存在：{}",
-                p.display()
-            )));
-        }
+        validate_image_file(p, true)?;
         p.to_path_buf()
     } else {
         let cache_root = store

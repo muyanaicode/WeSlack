@@ -1,5 +1,30 @@
 //! 微信 4.x 富文本 XML 只读深层解包（合并转发 `<recorditem>` 与引用回复 `<refermsg>`）。
 //! 纯安全 Rust 实现，零外部 XML 依赖、零 panic 解包，支持多层嵌套转发与附件名提取。
+//! 安全防护：512 KiB 体积上限、ASCII 大小写无关拒绝 `<!DOCTYPE`/`<!ENTITY`、块数上限、单遍线性实体解码。
+
+pub const MAX_XML_BYTES: usize = 512 * 1024;
+const MAX_DATAITEM_BLOCKS: usize = 128;
+
+fn contains_forbidden_dtd(xml: &str) -> bool {
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') {
+        let pos = i + rel;
+        let tail = &bytes[pos..];
+        if tail.len() >= 9 && tail[..9].eq_ignore_ascii_case(b"<!doctype") {
+            return true;
+        }
+        if tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b"<!entity") {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+fn is_safe_xml(xml: &str) -> bool {
+    xml.len() <= MAX_XML_BYTES && !contains_forbidden_dtd(xml)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardTurnItem {
@@ -68,23 +93,44 @@ impl UnpackedForward {
     }
 }
 
-/// 去掉 `<![CDATA[...]]>` 外壳并还原常见 XML 实体（先实体后 `&amp;`，支持逐层解码）。
+/// 去掉 `<![CDATA[...]]>` 外壳并执行单遍线性 XML 实体解码（杜绝双重解码与 11 遍堆分配）。
 pub fn unescape_xml_entities(input: &str) -> String {
-    let mut s = strip_cdata(input);
-    // 先处理常见命名与数字实体，最后把 `&amp;` 还原为 `&`，避免单次过解码
-    s = s
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&#10;", "\n")
-        .replace("&#13;", "\r")
-        .replace("&#x20;", " ")
-        .replace("&#32;", " ")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&");
-    s
+    let s = strip_cdata(input);
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < s.len() {
+        if bytes[i] == b'&' {
+            let window_end = (i + 10).min(s.len());
+            if let Some(rel_semi) = bytes[i + 1..window_end].iter().position(|&b| b == b';') {
+                let entity = &s[i..=i + 1 + rel_semi];
+                let decoded = match entity {
+                    "&lt;" => Some("<"),
+                    "&gt;" => Some(">"),
+                    "&quot;" => Some("\""),
+                    "&apos;" => Some("'"),
+                    "&#39;" => Some("'"),
+                    "&#10;" => Some("\n"),
+                    "&#13;" => Some("\r"),
+                    "&#x20;" | "&#X20;" | "&#32;" | "&nbsp;" => Some(" "),
+                    "&amp;" => Some("&"),
+                    _ => None,
+                };
+                if let Some(rep) = decoded {
+                    out.push_str(rep);
+                    i += entity.len();
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn strip_cdata(input: &str) -> String {
@@ -107,7 +153,7 @@ fn strip_cdata(input: &str) -> String {
 
 /// 提取首个匹配 `<tag ...>...</tag>` 的原始内部内容（支持同名标签嵌套计数）。
 pub fn extract_raw_block(xml: &str, tag: &str) -> Option<String> {
-    extract_all_blocks_with_attrs(xml, tag)
+    extract_all_blocks_with_attrs(xml, tag, 1)
         .into_iter()
         .next()
         .map(|(_, inner)| inner)
@@ -125,15 +171,22 @@ pub fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
     }
 }
 
-/// 提取所有顶层 `<tag attrs>inner</tag>` 块，返回 `(attrs, inner)`。
-pub fn extract_all_blocks_with_attrs(xml: &str, tag: &str) -> Vec<(String, String)> {
+/// 提取所有顶层 `<tag attrs>inner</tag>` 块（受体积、DTD 与 `max_blocks` 限制），返回 `(attrs, inner)`。
+pub fn extract_all_blocks_with_attrs(
+    xml: &str,
+    tag: &str,
+    max_blocks: usize,
+) -> Vec<(String, String)> {
+    if max_blocks == 0 || !is_safe_xml(xml) {
+        return Vec::new();
+    }
     let mut results = Vec::new();
     let bytes = xml.as_bytes();
     let open_prefix = format!("<{}", tag);
     let close_token = format!("</{}>", tag);
     let mut pos = 0usize;
 
-    while pos < xml.len() {
+    while pos < xml.len() && results.len() < max_blocks {
         let Some(rel_start) = xml[pos..].find(&open_prefix) else {
             break;
         };
@@ -153,18 +206,25 @@ pub fn extract_all_blocks_with_attrs(xml: &str, tag: &str) -> Vec<(String, Strin
         let open_end = after_name + rel_gt + 1;
         let attrs_raw = &xml[after_name..after_name + rel_gt];
         if attrs_raw.trim_end().ends_with('/') {
-            // 自闭合标签 <tag ... />
             pos = open_end;
             continue;
         }
 
-        // 扫描对应闭合标签，支持同名嵌套
+        // 线性扫描对应闭合标签（缓存 next_close，杜绝嵌套未闭合时的 O(K*N) 退化）
         let mut depth = 1usize;
         let mut scan = open_end;
         let mut close_start = None;
+        let mut cached_close = xml[scan..].find(&close_token).map(|i| scan + i);
         while scan < xml.len() {
             let next_open = xml[scan..].find(&open_prefix).map(|i| scan + i);
-            let next_close = xml[scan..].find(&close_token).map(|i| scan + i);
+            let next_close = match cached_close {
+                Some(c) if c >= scan => Some(c),
+                _ => {
+                    let found = xml[scan..].find(&close_token).map(|i| scan + i);
+                    cached_close = found;
+                    found
+                }
+            };
             match (next_open, next_close) {
                 (_, None) => break,
                 (Some(o), Some(c)) if o < c => {
@@ -226,6 +286,9 @@ fn extract_attr(attrs: &str, name: &str) -> Option<String> {
 
 /// 提取首个 `<tag ...>` 开标签或自闭合标签的属性段字符串。
 pub fn extract_tag_attrs(xml: &str, tag: &str) -> Option<String> {
+    if !is_safe_xml(xml) {
+        return None;
+    }
     let open_prefix = format!("<{}", tag);
     let bytes = xml.as_bytes();
     let mut pos = 0usize;
@@ -338,7 +401,7 @@ impl WechatRichCard {
 
 /// 解析 2026 中国微信全生态富卡片 XML（小程序 / 公众号文章与网页链接 / 视频号 / 转账备注 / 位置 / 名片）。
 pub fn parse_wechat_rich_card_xml(raw_xml: &str) -> Option<WechatRichCard> {
-    if !raw_xml.contains('<') {
+    if !is_safe_xml(raw_xml) || !raw_xml.contains('<') {
         return None;
     }
     // 合并转发与引用回复由专用函数处理
@@ -492,14 +555,14 @@ pub fn parse_wechat_rich_card_xml(raw_xml: &str) -> Option<WechatRichCard> {
     None
 }
 
+/// 剥离真实 `<...>` 标签并折叠空白（不再二次解码实体，避免 `&amp;lt;dataitem&amp;gt;` 被双重解码后吞掉）。
 fn strip_xml_tags(input: &str) -> String {
-    let decoded = unescape_xml_entities(input);
-    if !decoded.contains('<') || !decoded.contains('>') {
-        return decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !input.contains('<') || !input.contains('>') {
+        return input.split_whitespace().collect::<Vec<_>>().join(" ");
     }
-    let mut out = String::with_capacity(decoded.len());
+    let mut out = String::with_capacity(input.len());
     let mut in_tag = false;
-    for ch in decoded.chars() {
+    for ch in input.chars() {
         match ch {
             '<' => in_tag = true,
             '>' => {
@@ -513,13 +576,26 @@ fn strip_xml_tags(input: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn extract_tag_plain_text(xml: &str, tag: &str) -> Option<String> {
+    let raw = extract_raw_block(xml, tag)?;
+    let no_cdata = strip_cdata(&raw);
+    let no_tags = strip_xml_tags(&no_cdata);
+    let decoded = unescape_xml_entities(&no_tags);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn collect_dataitems(recordinfo_xml: &str, depth: usize, out: &mut Vec<ForwardTurnItem>) {
-    if depth > 3 || out.len() >= 120 {
+    if depth > 3 || out.len() >= 120 || !is_safe_xml(recordinfo_xml) {
         return;
     }
     let list_scope = extract_raw_block(recordinfo_xml, "datalist")
         .unwrap_or_else(|| recordinfo_xml.to_string());
-    let blocks = extract_all_blocks_with_attrs(&list_scope, "dataitem");
+    let blocks = extract_all_blocks_with_attrs(&list_scope, "dataitem", MAX_DATAITEM_BLOCKS);
     for (attrs, item_xml) in blocks {
         if out.len() >= 120 {
             break;
@@ -529,17 +605,16 @@ fn collect_dataitems(recordinfo_xml: &str, depth: usize, out: &mut Vec<ForwardTu
             .unwrap_or_default();
         let sender = extract_tag_text(&item_xml, "sourcename").unwrap_or_else(|| "成员".to_string());
         let time_hint = extract_tag_text(&item_xml, "sourcetime").unwrap_or_default();
-        let datadesc = extract_tag_text(&item_xml, "datadesc")
-            .map(|s| strip_xml_tags(&s))
-            .unwrap_or_default();
-        let datatitle = extract_tag_text(&item_xml, "datatitle")
-            .map(|s| strip_xml_tags(&s))
-            .unwrap_or_default();
+        let datadesc = extract_tag_plain_text(&item_xml, "datadesc").unwrap_or_default();
+        let datatitle = extract_tag_plain_text(&item_xml, "datatitle").unwrap_or_default();
         let datafmt = extract_tag_text(&item_xml, "datafmt").unwrap_or_default();
 
         // 若存在嵌套 <recordxml>（合并转发里的合并转发），递归展开
         if let Some(nested_raw) = extract_raw_block(&item_xml, "recordxml") {
             let nested_unescaped = unescape_xml_entities(&nested_raw);
+            if !is_safe_xml(&nested_unescaped) {
+                continue;
+            }
             let nested_title = extract_tag_text(&nested_unescaped, "title")
                 .or_else(|| (!datatitle.is_empty()).then_some(datatitle.clone()))
                 .unwrap_or_else(|| "嵌套聊天记录".to_string());
@@ -598,6 +673,9 @@ fn collect_dataitems(recordinfo_xml: &str, depth: usize, out: &mut Vec<ForwardTu
 /// 深层解包微信合并转发 `<recorditem>`（支持 CDATA / HTML 转义 / 嵌套 `<recordxml>`）。
 /// 仅当成功解出至少 1 条 `<dataitem>` 时返回 `Some`，否则返回 `None` 走优雅降级摘要。
 pub fn parse_merged_forward_xml(raw_xml: &str) -> Option<UnpackedForward> {
+    if !is_safe_xml(raw_xml) {
+        return None;
+    }
     if !raw_xml.contains("recorditem")
         && !raw_xml.contains("recordinfo")
         && !raw_xml.contains("dataitem")
@@ -626,6 +704,9 @@ pub fn parse_merged_forward_xml(raw_xml: &str) -> Option<UnpackedForward> {
         }
         s
     };
+    if !is_safe_xml(&record_inner) {
+        return None;
+    }
 
     let recordinfo_scope = extract_raw_block(&record_inner, "recordinfo").unwrap_or(record_inner);
     let inner_title = recordinfo_scope
@@ -647,6 +728,9 @@ pub fn parse_merged_forward_xml(raw_xml: &str) -> Option<UnpackedForward> {
 
 /// 解包微信引用回复（`local_type` 子类型 `57` / `<refermsg>`），返回 `(回复正文, 被引用人, 被引用摘要)`。
 pub fn parse_quote_xml(raw_xml: &str) -> Option<(String, String, String)> {
+    if !is_safe_xml(raw_xml) {
+        return None;
+    }
     let refer_pos = raw_xml.find("<refermsg")?;
     let refer_block = extract_raw_block(raw_xml, "refermsg")?;
     let outer_scope = &raw_xml[..refer_pos];
@@ -660,9 +744,8 @@ pub fn parse_quote_xml(raw_xml: &str) -> Option<(String, String, String)> {
     let refer_content_raw = extract_raw_block(&refer_block, "content")
         .map(|s| unescape_xml_entities(&s))
         .unwrap_or_default();
-    let refer_preview = if refer_content_raw.contains("<title>") {
-        extract_tag_text(&refer_content_raw, "title")
-            .map(|s| strip_xml_tags(&s))
+    let refer_preview = if is_safe_xml(&refer_content_raw) && refer_content_raw.contains("<title>") {
+        extract_tag_plain_text(&refer_content_raw, "title")
             .unwrap_or_else(|| strip_xml_tags(&refer_content_raw))
     } else {
         strip_xml_tags(&refer_content_raw)
@@ -703,5 +786,34 @@ mod tests {
         assert_eq!(outer, "同意按周四节点执行");
         assert_eq!(sender, "王总");
         assert_eq!(preview, "请周四 17:00 前发盖章版合同");
+    }
+
+    #[test]
+    fn rejects_oversized_dtd_caps_blocks_and_avoids_double_decode() {
+        let huge = format!("<recorditem>{}</recorditem>", "<dataitem>".repeat(60_000));
+        assert!(huge.len() > MAX_XML_BYTES);
+        let t0 = std::time::Instant::now();
+        assert!(parse_merged_forward_xml(&huge).is_none());
+        assert!(t0.elapsed().as_millis() < 50);
+
+        let dtd = "<!DOCTYPE foo [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]><recorditem></recorditem>";
+        assert!(parse_merged_forward_xml(dtd).is_none());
+        let entity_upper = "<!entity a 'b'><msg><appmsg><title>x</title></appmsg></msg>";
+        assert!(parse_wechat_rich_card_xml(entity_upper).is_none());
+
+        let many = format!(
+            "<recordinfo><datalist>{}</datalist></recordinfo>",
+            "<dataitem><datadesc>hi</datadesc></dataitem>".repeat(1000)
+        );
+        let blocks = extract_all_blocks_with_attrs(&many, "dataitem", 128);
+        assert_eq!(blocks.len(), 128);
+
+        assert_eq!(
+            unescape_xml_entities("&amp;lt;dataitem&amp;gt;"),
+            "&lt;dataitem&gt;"
+        );
+        let literal_xml = "<recorditem><![CDATA[<recordinfo><datalist><dataitem><sourcename>A</sourcename><datadesc>&amp;lt;dataitem&amp;gt;</datadesc></dataitem></datalist></recordinfo>]]></recorditem>";
+        let unpacked = parse_merged_forward_xml(literal_xml).expect("literal unpacked");
+        assert_eq!(unpacked.items[0].text, "<dataitem>");
     }
 }
