@@ -2,6 +2,13 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-24 · ZapFlow 100x Maxing Pick 全量合入（安全加固 / 运营智能 / 360° 交互，独立复核 `VERDICT: PASS`）
+
+- **安全与韧性**：新增 `net_guard.rs` 统一封堵 SSRF/重绑定/302 跨域泄露并收口全仓 `ureq::AgentBuilder`；`provider_config.rs` 换源强丢或拒收旧密钥；`untrusted_context.rs` 封闭全角 `＜＜＜` 逃逸并接入 `leaks_internal_prompt`；`memory.rs` 联系人同名与 1:1/群聊单调隔离；媒体魔数/25 MiB/防软链/`ffmpeg -protocol_whitelist file` 与 `wechat_xml.rs` 线性解析/DTD/防双解；竞态安全的 `write_secure_file_atomic` 与 `VACUUM INTO` 原子快照（并修 `china_ecosystem_2026` PNG 魔数夹具与 `memory.rs`/`intel_reasoner.rs` 测试独立临时目录）。
+- **运营与智能**：新增 `ops_engine.rs`、`intel_graph.rs`、`intel_reasoner.rs`、`session_focus.rs`、`ai_metering.rs` 并扩展 `temporal.rs`（长期约定 `commitments`、本人接管自动暂停与派单前原子复核、SHA-256 哈希链 `audit_events` + `entity_links`、时区日程空闲/冲突、`unified_counters`、人话拟复 + 严格只读 `followup_draft_generate`、离席手机告警限流）；注册 21 项 RPC（`bootstrap` 嵌入 `unified_counters`）及 4 个默认锁死 `include_family = false` 的只读 MCP 工具。
+- **交互与测试**：新增 `clipboard.ts`、`composerDrafts.ts`、`liveSync.ts`、`dossierExport.ts`、`VoiceClipPlayer.tsx`、`MemorySheet360Dialog.tsx`（`toSorted` 满足 modern-web）、`.chief-focus-strip` 及 `tests/zapflow-100x-pick.test.mjs` / `crates/weslack-core/tests/zapflow_100x_pick.rs`。
+- **验证与下一步**：`cargo check --manifest-path src-tauri/Cargo.toml --locked` EXIT 0、`cargo build --release -p weslack-cli --offline` PASS、`npm test` 16/16 + `verify:d041` 36/36 + `npm run build` + `design doctor --strict`（0 错 0 警）+ `verify-modern-web --changed-only`（0 阻塞 0 告警）+ `ego-browser` 5 视口 QA 全绿；Rust 127/128 PASS（唯一未过项为既有未触及的 `macos_local_and_pod` Dec-13 宿主机 `weslack-ocr-macos` 中文渲染观测）；改动暂未提交，待主理人审阅后决定提交与打包。
+
 ## 2026-12-23 · D-041 八维工程标准落地与三模型裁判团 R3 通关（9.6/9.6/9.7 PASS，仅本地提交待审批）
 
 - **做了什么**：① 新增 `crates/weslack-core/tests/pbt_and_dst.rs`（6,000 轮 Rust PBT + 500 种子真实 SQLite `HybridStore` 复盘 DST + 36/36 黄金评测 Rust 真核对）与 `evals/{golden_cases.json,baseline.json,run-evals.mjs}`（由 `run-evals.mjs` 权威调用 `cargo test` 执行真实 Rust 核心评测，`--regression-test` exit 1，并挂入 `npm test`）；② 升级 `scripts/build-landing-site.mjs` 与 `docs/site/public/{llms.txt,robots.txt}`（22 条精编 HTTPS 链接、`7,868 B`、`proseRatio=0.686`、放行 `OAI-SearchBot`/`PerplexityBot`/`ClaudeBot`/`Claude-SearchBot`，过 `verify-geo-stack.mjs --strict`）；③ 新增 `docs/AGENTS-ABLATION-AUDIT.md` 并同步官方 TLA+ `WeSlackCloudReconcile`（`SM-17`，96 可达态）。
