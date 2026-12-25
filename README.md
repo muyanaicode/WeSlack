@@ -1,6 +1,7 @@
 # WeSlack — 强绑定微信的本地优先 Personal Agent（个人智能体分身）
 
 [![Website](https://img.shields.io/badge/官网与下载-weslack.paibaowork.com-058843.svg)](https://weslack.paibaowork.com)
+[![WeSlack MCP server](https://glama.ai/mcp/servers/@muyanaicode/WeSlack/badge.svg)](https://glama.ai/mcp/servers/@muyanaicode/WeSlack)
 [![License: MIT + No Claude](https://img.shields.io/badge/license-MIT%20%2B%20No%20Claude-058843.svg)](./LICENSE)
 [![CI](https://github.com/muyanaicode/WeSlack/actions/workflows/ci.yml/badge.svg)](https://github.com/muyanaicode/WeSlack/actions/workflows/ci.yml)
 [![Release](https://github.com/muyanaicode/WeSlack/releases)](https://github.com/muyanaicode/WeSlack/releases)

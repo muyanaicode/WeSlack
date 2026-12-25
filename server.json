@@ -1,0 +1,12 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.muyanaicode/weslack",
+  "title": "WeSlack Read-Only WeChat MCP",
+  "description": "Local-first read-only WeChat 6-tool Rust MCP server with SQLite WAL search & long-term memory.",
+  "version": "0.3.1",
+  "websiteUrl": "https://weslack.paibaowork.com",
+  "repository": {
+    "url": "https://github.com/muyanaicode/WeSlack",
+    "source": "github"
+  }
+}

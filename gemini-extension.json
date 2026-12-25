@@ -1,0 +1,11 @@
+{
+  "name": "weslack",
+  "version": "0.3.1",
+  "description": "Local-first read-only WeChat 6-tool Rust MCP server (SQLite WAL hybrid search, whitelisted sessions, long-term memory with family privacy hard-lock, zero WeChat writes).",
+  "mcpServers": {
+    "weslack-readonly": {
+      "command": "weslack-cli",
+      "args": ["mcp-stdio"]
+    }
+  }
+}
