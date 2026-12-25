@@ -6,6 +6,8 @@
 [![CI](https://github.com/muyanaicode/WeSlack/actions/workflows/ci.yml/badge.svg)](https://github.com/muyanaicode/WeSlack/actions/workflows/ci.yml)
 [![Release](https://github.com/muyanaicode/WeSlack/releases)](https://github.com/muyanaicode/WeSlack/releases)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-muyanaicode-weslack-86c02826/badge.svg)](https://www.tensorblock.co/mcp/servers/github-muyanaicode-weslack-86c02826)
+
 > **官网与一键体验**：[https://weslack.paibaowork.com](https://weslack.paibaowork.com) · [直接下载 macOS 客户端（v0.3.1 DMG）](https://weslack.paibaowork.com/download/macos)
 
 **在中国，一个人的工作与生活 90% 锁死在本地微信里；不接微信的 Personal Agent 就是失忆聊天框。**
