@@ -20,7 +20,7 @@ export const HELP_BUNDLES: Record<"zh" | "en", HelpBundle> = {
       "在「分身（⌘1）」设定主理人语气与边界红线、一键生成今日分身简报，审批待拍板任务或直接对话本机多执行器；完成后可一键组合回传文字回复与产出文件，切回微信粘贴发送。",
       "在「#频道（⌘2）」按客户与事项拆清跨群脉络，支持小程序/公众号/视频号/转账/位置/名片富卡片解析、合并转发深层展开、离线语音转写、端侧提取图中文字，以及行动待办推送飞书、企微、钉钉、Notion 或导出本地 .ics 日历。",
       "在「记忆与资料（⌘3）」维护人物与事项长期记忆档案（自动预警多版本金额口径变动，支持非家人联系人朋友圈动态刷新与家人隐私硬锁）、一键导入微信收藏夹、粘贴深析台账，或按 ⌘K 发起全局混合检索。",
-      "在「设置」中一键选用 DeepSeek、通义千问、Kimi、豆包、智谱 GLM、硅基流动或 LM Studio / llama.cpp 本机回环预设，顶栏实时披露数据是否离开本机以及具体主机名。"
+      "在「设置」中一键选用 DeepSeek、通义千问、Kimi、豆包、智谱 GLM、硅基流动或 LM Studio / llama.cpp / MLX-Serve 本机回环预设，顶栏实时披露数据是否离开本机以及具体主机名。"
     ],
     errorsHeading: "结构化错误码自愈速查",
     articles: [
@@ -58,7 +58,7 @@ export const HELP_BUNDLES: Record<"zh" | "en", HelpBundle> = {
       "Open Agent (⌘1) to configure your Owner Persona & reply style, generate a Daily Personal Brief, review deliverables awaiting confirmation, and chat with 7 local executors, then bundle-handoff replies and output files to WeChat in two seconds.",
       "Open #Channels (⌘2) to inspect cross-group threads with parsed Mini-Program, Official Account, Video Channel, Transfer, Location, and Contact cards, deep-unpacked merged forwards, offline voice ASR, on-device image OCR, and todos synced to Feishu, WeCom, DingTalk, Notion, or .ics calendar.",
       "Open Memory & Vault (⌘3) to manage persistent Person & Matter profiles (with conflict alerts, opt-in non-family Moments signals, and hard Family privacy lock), import WeChat Favorites in one click, paste deep ledgers, or press ⌘K for hybrid search.",
-      "Pick one-click presets for DeepSeek, Qwen, Kimi, Doubao, GLM, SiliconFlow, or local loopback endpoints (LM Studio / llama.cpp / Magpie) in Settings; the top bar always discloses whether text stays local or goes to a named host."
+      "Pick one-click presets for DeepSeek, Qwen, Kimi, Doubao, GLM, SiliconFlow, or local loopback endpoints (LM Studio / llama.cpp / Magpie / MLX-Serve) in Settings; the top bar always discloses whether text stays local or goes to a named host."
     ],
     errorsHeading: "Self-Healing Error Reference",
     articles: [

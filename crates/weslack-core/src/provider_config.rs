@@ -607,6 +607,20 @@ pub fn list_provider_presets() -> Vec<ProviderPresetItem> {
             env_var_hint: String::new(),
         },
         ProviderPresetItem {
+            preset_id: "local-mlx-serve".to_string(),
+            slot: ProviderSlotId::Local,
+            label: "MLX-Serve 本机回环".to_string(),
+            region_tag: "本机回环".to_string(),
+            provider_type: ProviderProtocol::Openai,
+            base_url: "http://127.0.0.1:11234/v1".to_string(),
+            default_model: "mlx-community/Qwen3.5-0.8B-MLX-4bit".to_string(),
+            recommended_models: vec![
+                "mlx-community/Qwen3.5-0.8B-MLX-4bit".to_string(),
+                "mlx-community/gemma-4-e4b-it-4bit".to_string(),
+            ],
+            env_var_hint: String::new(),
+        },
+        ProviderPresetItem {
             preset_id: "cn-deepseek".to_string(),
             slot: ProviderSlotId::Byok,
             label: "DeepSeek 深度求索".to_string(),

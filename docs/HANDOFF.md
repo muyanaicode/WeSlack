@@ -2,6 +2,12 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-28 · 新增 MLX-Serve 本机回环预设（`feat/mlx-serve-preset`）
+
+- **做了什么**：`crates/weslack-core/src/provider_config.rs` 的 `list_provider_presets()` 在 local 槽位新增 `local-mlx-serve` 预设（`http://127.0.0.1:11234/v1`，默认模型 `mlx-community/Qwen3.5-0.8B-MLX-4bit`，推荐 `mlx-community/gemma-4-e4b-it-4bit`），与既有 LM Studio / llama.cpp / Magpie 预设一致走 OpenAI 兼容回环；`src/i18n/helpContent.ts` 中英帮助同步补充 MLX-Serve。
+- **验证**：`cargo test -p weslack-core --test china_ecosystem_2026 china_provider_presets_safe_and_local_openai_loopback_works` PASS；`cargo test --workspace` 全绿（`perf_100x_budget` 首轮因本机 MLX-Serve 3D 生成占满负载抖动，空闲单测复跑 PASS 2.47s）；`npm test`（lint-invariants + tsc + node --test + verify:d041 36/36）PASS；`npm run build` PASS；`cargo check --manifest-path src-tauri/Cargo.toml` PASS；`.design-workflow/bin/design doctor --strict` 0 错误 0 警告。
+- **阻碍与下一步**：改动在 `feat/mlx-serve-preset` 分支未合并/未打包；实际推理需先启动 `mlx-serve serve` 并拉取所配模型（本次实测中 `mlx-serve pull qwen3.5:0.8b` 首次下载文件截断致模型加载失败，重拉后再验证）。
+
 ## 2026-12-25 · WeSlack 百倍性能大提速（实库热态 `bootstrap` 77.8x / 检索 35–39x）与 `/Applications/WeSlack.app` 重装
 
 - **后端与宿主**：`src-tauri/src/lib.rs` 将 `weslack_rpc`/`sync_sidecar_bounds` 异步化（`spawn_blocking`）且 `tray_patrol` 移出主线程；`storage.rs`/`rpc.rs` 上线 PRAGMA 调优、inode 校验单次建表与有界 `HybridStore` 连接池、12 个复合索引、`sessions.message_count` 缓存触发器、`hybrid_search` 进程级向量矩阵缓存与批量 `IN` 水合、批量化 `list_virtual_channels`/`get_messages_by_ids`/`enrich_memory_profiles_batch`/`compute_unified_counters`、外部慢探测纯 Rust 化 + 30–60s TTL 缓存；`daemon.rs` 复用 `local_sessions` 且仅状态变化时推送；固化 D-043 门禁 `crates/weslack-core/tests/perf_100x_budget.rs`。
