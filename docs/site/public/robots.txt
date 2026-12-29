@@ -19,7 +19,7 @@ Allow: /
 Disallow: /api/
 
 User-agent: CCBot
-Disallow: /
+Allow: /
 
 User-agent: *
 Allow: /
