@@ -79,13 +79,13 @@ export const MemoryDeepAndSearch = memo(function MemoryDeepAndSearch({
     return (
       <section className="surface-card">
         <div className="card-header">
-          <h2 className="card-title">跨群原话混合检索</h2>
+          <h2 className="card-title">查找微信原话</h2>
           {searchChannelId && (
             <button type="button" className="btn btn-compact" onClick={onClearSearchChannel}>
               当前仅搜 #
               {channels.find((c) => c.channel_id === searchChannelId)?.display_name ??
                 searchChannelId}{" "}
-              · 切回全白名单
+              · 切回全部已选聊天
             </button>
           )}
         </div>
@@ -95,24 +95,24 @@ export const MemoryDeepAndSearch = memo(function MemoryDeepAndSearch({
               id="hybrid-search-input"
               ref={searchInputRef}
               type="search"
-              aria-label="跨群原话搜索词"
+              aria-label="输入要找的人名、内容或时间"
               className="text-input"
               value={searchQuery}
               onChange={(e) => onSearchQueryChange(e.target.value)}
-              placeholder="例如：上周张总宁波港不锈钢铰链报价"
+              placeholder="例如：上周张总发的报价、合同截止时间、发票抬头"
             />
           </div>
           <button type="submit" className="btn btn-primary" disabled={busyAction === "search"}>
             <IconSearch size={16} />
-            <span>检索原话</span>
+            <span>查找原话</span>
           </button>
         </form>
 
         {searchResult && (
           <>
             <div className="meta-row">
-              <span className="mono">
-                耗时 {searchResult.elapsed_ms} ms · 共检索 {searchResult.total_indexed} 条白名单原话
+              <span className="muted-copy">
+                已查过 {searchResult.total_indexed} 条已选聊天原话（用时 {searchResult.elapsed_ms} 毫秒）
               </span>
             </div>
             {searchResult.hits.length === 0 ? (
@@ -355,7 +355,7 @@ export const MemoryDeepAndSearch = memo(function MemoryDeepAndSearch({
                       : []),
                     {
                       id: `ent-crm-${item.id}`,
-                      label: "生成 CRM 报价",
+                      label: "生成客户报价单",
                       disabled: busyAction === `crm-quote-${item.id}`,
                       onSelect: () => onTriggerCrmQuote(item),
                     },

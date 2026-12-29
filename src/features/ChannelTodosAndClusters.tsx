@@ -102,12 +102,12 @@ export const ChannelTodosAndClusters = memo(function ChannelTodosAndClusters({
             {sessions.map((s) => (
               <option key={s.session_id} value={s.session_id}>
                 {s.session_id.startsWith("beeper:")
-                  ? "Beeper · "
+                  ? "其他来源 · "
                   : s.session_id === "paste-archive"
-                    ? "深析 · "
+                    ? "粘贴整理 · "
                     : "微信 · "}
                 {s.title}（{CIRCLE_META[s.circle ?? "customer_delivery"].badge} ·{" "}
-                {s.whitelisted ? `${s.message_count} 条` : "未授权"}）
+                {s.whitelisted ? `${s.message_count} 条` : "未开启"}）
               </option>
             ))}
           </select>
@@ -161,7 +161,7 @@ export const ChannelTodosAndClusters = memo(function ChannelTodosAndClusters({
               : []),
             {
               id: "sync-beeper",
-              label: "接入本机 Beeper 会话",
+              label: "同步外部聚合消息",
               disabled: busyAction === "beeper-sessions",
               onSelect: onSyncBeeperSessions,
             },
@@ -169,7 +169,7 @@ export const ChannelTodosAndClusters = memo(function ChannelTodosAndClusters({
               ? [
                   {
                     id: "sync-beeper-hist",
-                    label: "同步当前 Beeper 历史",
+                    label: "拉取当前外部聊天历史",
                     disabled: busyAction === "beeper-history",
                     onSelect: onSyncBeeperHistory,
                   },
@@ -256,7 +256,7 @@ export const ChannelTodosAndClusters = memo(function ChannelTodosAndClusters({
                     disabled={busyAction === `ics-${todo.todo_id}`}
                     onClick={() => onExportTodoIcs(todo.todo_id)}
                   >
-                    <span>{busyAction === `ics-${todo.todo_id}` ? "导出中" : "加入日历 .ics"}</span>
+                    <span>{busyAction === `ics-${todo.todo_id}` ? "导出中" : "加入系统日历"}</span>
                   </button>
                   <button
                     type="button"
@@ -294,7 +294,7 @@ export const ChannelTodosAndClusters = memo(function ChannelTodosAndClusters({
                       },
                       {
                         id: `todo-team-${todo.todo_id}`,
-                        label: "脱敏同步团队看板",
+                        label: "隐藏隐私后同步团队",
                         disabled: busyAction === `sync-${todo.todo_id}`,
                         onSelect: () =>
                           onSyncInsight(
@@ -385,7 +385,7 @@ export const ChannelTodosAndClusters = memo(function ChannelTodosAndClusters({
                         items={[
                           {
                             id: `cluster-sync-${card.cluster_id}`,
-                            label: "脱敏同步团队看板",
+                            label: "隐藏隐私后同步团队",
                             disabled: busyAction === `sync-${card.cluster_id}`,
                             onSelect: () =>
                               onSyncInsight(

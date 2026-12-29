@@ -74,19 +74,22 @@ export const DecisionLedgerTable = memo(function DecisionLedgerTable({
   );
 
   return (
-    <StructuredLedgerTable
-      data={rows}
-      columns={columns}
-      caption="待拍板事项与简报台账"
-      searchPlaceholder="搜索事项、会话或状态…"
-      emptyTitle="当前没有待拍板条目"
-      emptyHint="守护进程会自动感知新消息，也可点下方立即巡检。"
-      emptyActionLabel="立即巡检"
-      onEmptyAction={onRefresh}
-      onRowActivate={(row) => {
-        const idx = items.findIndex((i) => i.id === row.id);
-        if (idx >= 0) onSelectItem(idx);
-      }}
-    />
+    <section aria-label="待拍板事项列表">
+      <h3 className="visually-hidden">待拍板事项列表</h3>
+      <StructuredLedgerTable
+        data={rows}
+        columns={columns}
+        caption="待拍板事项与简报列表"
+        searchPlaceholder="搜索事项、联系人或状态…"
+        emptyTitle="眼下没有待拍板事项"
+        emptyHint="分身会在后台自动留意新消息，也可以点下方立即检查。"
+        emptyActionLabel="立即检查"
+        onEmptyAction={onRefresh}
+        onRowActivate={(row) => {
+          const idx = items.findIndex((i) => i.id === row.id);
+          if (idx >= 0) onSelectItem(idx);
+        }}
+      />
+    </section>
   );
 });

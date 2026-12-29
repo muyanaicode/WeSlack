@@ -1,6 +1,7 @@
 import { memo, useState, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
 import {
   IconChevronDown,
+  IconClose,
   IconCopy,
   IconHash,
   IconPlus,
@@ -43,6 +44,7 @@ export const AgentChatView = memo(function AgentChatView({
   onAgentChoiceChange,
   onAgentDraftChange,
   onSendMessage,
+  onCancelAgentChat,
   onRespondPermission,
   onClearAlwaysAllowed,
   onTranscribeSessionVoices,
@@ -69,6 +71,7 @@ export const AgentChatView = memo(function AgentChatView({
   onAgentChoiceChange: (id: string) => void;
   onAgentDraftChange: (text: string) => void;
   onSendMessage: (e: FormEvent<HTMLFormElement>) => void;
+  onCancelAgentChat?: (chatId?: string) => void;
   onRespondPermission: (decision: "once" | "always" | "reject") => void;
   onClearAlwaysAllowed: () => void;
   onTranscribeSessionVoices: (sessionId: string) => void;
@@ -243,7 +246,7 @@ export const AgentChatView = memo(function AgentChatView({
               </div>
               <div className="select-wrap">
                 <label className="visually-hidden" htmlFor="agent-chat-executor">
-                  选择本地执行器
+                  选择 AI 助手
                 </label>
                 <select
                   id="agent-chat-executor"
@@ -457,15 +460,28 @@ export const AgentChatView = memo(function AgentChatView({
                 />
               </div>
               <div className="card-footer">
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={busyAction === "agent-send" || !agentDraft.trim() || isRunning}
-                >
-                  <IconSendExternal size={16} />
-                  <span>{isRunning ? "执行中" : "交给本机分身"}</span>
-                </button>
-                <span className="muted-copy">只读本机微信上下文；对外操作前停下等你确认</span>
+                {isRunning && onCancelAgentChat ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    data-testid="agent-chat-cancel-btn"
+                    disabled={busyAction === "agent-cancel"}
+                    onClick={() => onCancelAgentChat(activeChatId)}
+                  >
+                    <IconClose size={16} />
+                    <span>{busyAction === "agent-cancel" ? "正在停止" : "停止生成"}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={busyAction === "agent-send" || !agentDraft.trim() || isRunning}
+                  >
+                    <IconSendExternal size={16} />
+                    <span>{isRunning ? "处理中" : "交给分身办"}</span>
+                  </button>
+                )}
+                <span className="muted-copy">只读本机微信上下文；重要决定前必停下等你确认</span>
               </div>
             </form>
           </section>

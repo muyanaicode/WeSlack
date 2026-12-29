@@ -127,7 +127,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
         id: "cmd-brief",
         group: "快捷指令",
         title: "生成今日分身简报",
-        subtitle: "汇总优先承诺、待拍板任务与口径冲突（跳过家人私密）",
+        subtitle: "汇总优先承诺、待拍板事项与前后说法差异（跳过家人私密）",
         badge: "简报",
         onRun: () => {
           closePalette();
@@ -138,8 +138,8 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       {
         id: "cmd-patrol",
         group: "快捷指令",
-        title: "立即巡检微信新消息与提醒",
-        subtitle: "增量拉取已授权白名单会话并更新待拍板流",
+        title: "立即检查微信新消息与提醒",
+        subtitle: "查看已选微信聊天的最新动静并刷新待拍板流",
         badge: "巡检",
         onRun: () => {
           closePalette();
@@ -164,7 +164,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       {
         id: "cmd-settings-model",
         group: "快捷指令",
-        title: "切换推理模型与企微/钉钉/飞书连接器",
+        title: "切换 AI 助手与企业微信/钉钉/飞书同步",
         subtitle: "DeepSeek / 通义千问 / Kimi / 豆包 / 本机离线预设",
         badge: "设置",
         onRun: () => {
@@ -175,9 +175,9 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       {
         id: "cmd-tab-channels",
         group: "快捷指令",
-        title: "前往 #频道 跨群脉络与待办",
+        title: "前往微信对话与行动待办",
         subtitle: "快捷键 ⌘2",
-        badge: "#频道",
+        badge: "对话",
         onRun: () => {
           closePalette();
           onNavigateTab("channels");
@@ -256,7 +256,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
         subtitle: hasConflict
           ? (mem.conflict_alerts?.[0] ?? mem.summary)
           : mem.summary || mem.subtitle || "已沉淀长期记忆",
-        badge: hasConflict ? "口径冲突" : mem.kind === "person" ? "人物" : "事项",
+        badge: hasConflict ? "说法有出入" : mem.kind === "person" ? "人物" : "事项",
         warning: hasConflict,
         onRun: () => {
           closePalette();
@@ -305,9 +305,10 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       ref={dialogRef}
       className="modal-sheet cmd-palette-sheet"
       closedby="any"
-      aria-label="全局快捷指令与跨群检索"
+      aria-label="全局快捷查找与指令"
       data-testid="command-palette-dialog"
     >
+      <h2 className="visually-hidden">全局快捷查找与指令</h2>
       {open && (
         <CommandMenu
           open={open}

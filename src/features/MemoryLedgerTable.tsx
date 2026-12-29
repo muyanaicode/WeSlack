@@ -86,16 +86,19 @@ export const MemoryLedgerTable = memo(function MemoryLedgerTable({
   );
 
   return (
-    <StructuredLedgerTable
-      data={rows}
-      columns={columns}
-      caption="人物与事项长期记忆台账"
-      searchPlaceholder="搜索人名、事项、范围或概况…"
-      emptyTitle="暂无匹配的记忆条目"
-      emptyHint="点击「从微信脉络刷新」自动沉淀联系人与事项档案。"
-      emptyActionLabel="刷新记忆"
-      onEmptyAction={onRefresh}
-      onRowActivate={(row) => onOpenSheet?.(row.profile)}
-    />
+    <section aria-label="人物与事项长期记忆列表">
+      <h3 className="visually-hidden">人物与事项长期记忆列表</h3>
+      <StructuredLedgerTable
+        data={rows}
+        columns={columns}
+        caption="人物与事项长期记忆列表"
+        searchPlaceholder="搜索人名、事项、范围或概况…"
+        emptyTitle="暂无匹配的记忆档案"
+        emptyHint="点击「从微信聊天刷新」自动整理联系人与事项档案。"
+        emptyActionLabel="刷新记忆"
+        onEmptyAction={onRefresh}
+        onRowActivate={(row) => onOpenSheet?.(row.profile)}
+      />
+    </section>
   );
 });

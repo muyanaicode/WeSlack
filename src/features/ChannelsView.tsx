@@ -14,6 +14,7 @@ import type {
   CircleTier,
   MessageSpan,
   NormalizedMessage,
+  ResolvedSessionMediaItem,
   SessionRoutingMode,
   ThreadClusterCard,
   VaultStatusReport,
@@ -50,6 +51,8 @@ export const ChannelsView = memo(function ChannelsView(props: {
   scopedMessages: NormalizedMessage[];
   vaultStatus: VaultStatusReport | null;
   busyAction: string | null;
+  sessionMediaCache?: Record<string, ResolvedSessionMediaItem[]>;
+  onResolveSessionMedia?: (sessionId: string) => void;
   onSelectChannel: (channelId: string) => void;
   onToggleCreateChannel: () => void;
   onToggleAddAnchor: () => void;
@@ -95,29 +98,10 @@ export const ChannelsView = memo(function ChannelsView(props: {
   onExportTodoIcs: (todoId: string) => void;
 }): ReactElement {
   const {
-    shellMode,
-    subView,
-    onSubViewChange,
-    channels,
-    activeChannelId,
-    channelSpans,
-    channelTodos,
-    lastChannelOp,
-    expandedSpanIds,
-    proposalNames,
-    proposalBindPeople,
-    showCreateChannel,
-    showAddAnchor,
-    channelFilter,
-    newChannelName,
-    newChannelDomain,
-    newAnchorType,
-    newAnchorValue,
-    sessions,
-    activeSessionId,
-    clusters,
-    todos,
-    busyAction,
+    shellMode, subView, onSubViewChange, channels, activeChannelId, channelSpans, channelTodos,
+    lastChannelOp, expandedSpanIds, proposalNames, proposalBindPeople, showCreateChannel,
+    showAddAnchor, channelFilter, newChannelName, newChannelDomain, newAnchorType, newAnchorValue,
+    sessions, activeSessionId, clusters, todos, busyAction, sessionMediaCache = {},
   } = props;
 
   const deferredChannelFilter = useDeferredValue(channelFilter);
@@ -223,7 +207,7 @@ export const ChannelsView = memo(function ChannelsView(props: {
         >
           <div className={shellMode === "sidecar" ? "surface-card" : "channel-mobile-bar surface-card"}>
             <div className="card-header">
-              <span className="field-label">虚拟话题频道</span>
+              <span className="field-label">微信话题整理</span>
               <div className="topbar-row">
                 {triageChannel && (
                   <button
@@ -231,7 +215,7 @@ export const ChannelsView = memo(function ChannelsView(props: {
                     className={`btn btn-compact ${activeChannelId === TRIAGE_INBOX_CHANNEL_ID ? "btn-primary" : ""}`}
                     onClick={() => props.onSelectChannel(TRIAGE_INBOX_CHANNEL_ID)}
                   >
-                    <span>#待归属</span>
+                    <span>#待整理</span>
                     <span className="count-pill">{triageChannel.span_count}</span>
                   </button>
                 )}
@@ -437,11 +421,11 @@ export const ChannelsView = memo(function ChannelsView(props: {
                           )
                         }
                       >
-                        <option value="auto">路由：自动判定</option>
-                        <option value="dedicated">路由：专群直通单频道</option>
-                        <option value="multiplexed_hub">路由：多客户串线拆封</option>
-                        <option value="radar_pool">路由：社群雷达池</option>
-                        <option value="family_locked">路由：家人私密隔离</option>
+                        <option value="auto">归类方式：自动识别</option>
+                        <option value="dedicated">归类方式：专群归入同一项目</option>
+                        <option value="multiplexed_hub">归类方式：按不同客户自动拆开</option>
+                        <option value="radar_pool">归类方式：行业群静默关注</option>
+                        <option value="family_locked">归类方式：家人私密仅留本机</option>
                       </select>
                       <IconChevronDown size={16} className="select-chevron" />
                     </div>
@@ -460,7 +444,7 @@ export const ChannelsView = memo(function ChannelsView(props: {
                   {lastChannelOp.op_kind === "confirm_proposed_channel"
                     ? "一键建档并归位"
                     : lastChannelOp.op_kind === "split_span"
-                      ? "拆分话轮"
+                      ? "拆出独立对话"
                       : "手动改绑频道"}
                 </span>
                 <button
@@ -527,7 +511,7 @@ export const ChannelsView = memo(function ChannelsView(props: {
                           <button
                             type="button"
                             className="anchor-chip-remove"
-                            aria-label={`移除锚点 ${anc.anchor_value}`}
+                            aria-label={`移除归类词 ${anc.anchor_value}`}
                             onClick={() => props.onDeleteAnchor(anc.anchor_id)}
                           >
                             <IconClose size={16} />
@@ -540,7 +524,7 @@ export const ChannelsView = memo(function ChannelsView(props: {
                         onClick={props.onToggleAddAnchor}
                       >
                         <IconPlus size={16} />
-                        <span>{showAddAnchor ? "收起" : "添加锚点"}</span>
+                        <span>{showAddAnchor ? "收起" : "添加归类词"}</span>
                       </button>
                     </div>
                   )}
@@ -551,7 +535,7 @@ export const ChannelsView = memo(function ChannelsView(props: {
                       <select
                         id="anchor-type-select"
                         className="select-control"
-                        aria-label="锚点类型"
+                        aria-label="归类词类型"
                         value={newAnchorType}
                         onChange={(e) => props.onNewAnchorTypeChange(e.target.value as AnchorType)}
                       >
@@ -566,7 +550,7 @@ export const ChannelsView = memo(function ChannelsView(props: {
                       <input
                         id="anchor-value-input"
                         type="text"
-                        aria-label="锚点取值"
+                        aria-label="关键词内容"
                         className="text-input"
                         placeholder="例如：zyjcxs.com / Grace Qian"
                         value={newAnchorValue}
@@ -745,19 +729,19 @@ export const ChannelsView = memo(function ChannelsView(props: {
                                     <span className="tag-badge tag-accent">{richBadge}</span>
                                   </>
                                 )}
-                                {msg.msg_type === "voice" || msg.degradation === "voice_untranscribed" ? (
-                                  <VoiceClipPlayer
-                                    messageId={msg.message_id}
-                                    durationMs={0}
-                                    transcript={msg.degradation === "voice_untranscribed" ? "" : msg.display_text}
-                                    transcribing={busyAction === `voice-${msg.message_id}`}
-                                    onRequestTranscribe={
-                                      msg.degradation === "voice_untranscribed"
-                                        ? () => props.onTranscribeVoiceMessage(msg.message_id)
-                                        : undefined
-                                    }
-                                  />
-                                ) : (
+                                {msg.msg_type === "voice" || msg.degradation === "voice_untranscribed" ? (() => {
+                                  const mediaHit = sessionMediaCache[span.session_id]?.find((m) => m.message_id === msg.message_id);
+                                  return (
+                                    <VoiceClipPlayer
+                                      messageId={msg.message_id}
+                                      durationMs={mediaHit?.duration_ms ?? 0}
+                                      audioSrc={mediaHit?.audio_url ?? null}
+                                      transcript={msg.degradation === "voice_untranscribed" ? "" : msg.display_text}
+                                      transcribing={busyAction === `voice-${msg.message_id}`}
+                                      onRequestTranscribe={msg.degradation === "voice_untranscribed" ? () => props.onTranscribeVoiceMessage(msg.message_id) : undefined}
+                                    />
+                                  );
+                                })() : (
                                   <p className="body-copy msg-prewrap">{msg.display_text}</p>
                                 )}
                               </div>
@@ -809,7 +793,12 @@ export const ChannelsView = memo(function ChannelsView(props: {
                       <button
                         type="button"
                         className="btn btn-compact"
-                        onClick={() => props.onToggleSpanExpanded(span.span_id)}
+                        onClick={() => {
+                          if (!isExpanded && props.onResolveSessionMedia && !sessionMediaCache[span.session_id] && span.messages.some((m) => m.msg_type === "voice" || m.msg_type === "image")) {
+                            props.onResolveSessionMedia(span.session_id);
+                          }
+                          props.onToggleSpanExpanded(span.span_id);
+                        }}
                       >
                         {isExpanded ? "收起原话" : `展开 ${span.message_count} 条原话`}
                       </button>
