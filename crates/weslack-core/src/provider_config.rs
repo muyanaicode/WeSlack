@@ -263,6 +263,57 @@ pub fn save_provider_config_to(path: &Path, cfg: &StoredProviderConfig) -> Resul
     write_secure_file_atomic(path, &bytes)
 }
 
+/// 判断地址是否指向本机 Magpie 代理网关（默认 `127.0.0.1:3425` 或显式 `WESLACK_MAGPIE_BASE_URL`）。
+/// Magpie 虽运行在回环端口，但实际会将推理转发至上游云端模型，必须诚实披露离机并强制本地脱敏。
+pub fn is_magpie_proxy_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some((_, host, port)) = normalized_url_origin(trimmed) else {
+        return false;
+    };
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") && port == 3425 {
+        return true;
+    }
+    if let Ok(explicit) = std::env::var("WESLACK_MAGPIE_BASE_URL") {
+        let ex = explicit.trim();
+        if !ex.is_empty() {
+            if let Some((_, ex_host, ex_port)) = normalized_url_origin(ex) {
+                if host == ex_host && port == ex_port {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 诚实判断当前激活槽位是否会离开本机（BYOK / Cloud / LocalAgent CLI / Magpie 云路由代理均为 `true`；
+/// 仅内置离线规则与真正的端侧本地权重回环如 MLX-Serve / llama.cpp / LM Studio 为 `false`）。
+pub fn slot_leaves_computer(cfg: &StoredProviderConfig) -> bool {
+    match cfg.active {
+        ProviderSlotId::Byok | ProviderSlotId::Cloud => true,
+        ProviderSlotId::Local => {
+            let slot = &cfg.providers.local;
+            slot.provider_type == ProviderProtocol::LocalAgent
+                || is_magpie_proxy_url(&slot.base_url)
+        }
+    }
+}
+
+/// 判断当前激活槽位是否为真正零云端外泄的本机回环大模型（MLX-Serve / llama-server / LM Studio / Ollama）。
+pub fn is_zero_egress_local_llm(cfg: &StoredProviderConfig) -> bool {
+    if cfg.active != ProviderSlotId::Local {
+        return false;
+    }
+    let slot = &cfg.providers.local;
+    slot.provider_type != ProviderProtocol::LocalAgent
+        && !slot.base_url.trim().is_empty()
+        && is_loopback_url(&slot.base_url, false)
+        && !is_magpie_proxy_url(&slot.base_url)
+}
+
 pub fn to_public_settings(cfg: &StoredProviderConfig) -> PublicProviderSettings {
     let to_slot = |s: &StoredProviderSlot| {
         let has_saved_key = !s.api_key.trim().is_empty();
@@ -290,8 +341,8 @@ pub fn to_public_settings(cfg: &StoredProviderConfig) -> PublicProviderSettings 
         active_slot.model.clone()
     };
 
-    let leaves_computer = cfg.active != ProviderSlotId::Local;
-    let destination_host = if leaves_computer {
+    let leaves_computer = slot_leaves_computer(cfg);
+    let destination_host = if cfg.active != ProviderSlotId::Local {
         extract_url_host(&active_slot.base_url)
     } else if active_slot.provider_type == ProviderProtocol::LocalAgent {
         Some(format!("local-agent:{}", active_model))

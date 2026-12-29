@@ -47,6 +47,10 @@ pub struct GraphEdgeDto {
     pub evidence_ref: String,
     pub evidence_text: String,
     pub updated_ts: i64,
+    #[serde(default)]
+    pub valid_at_ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_at_ts: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,11 +172,28 @@ pub fn init_graph_schema(conn: &Connection) -> Result<()> {
             audience_scope TEXT NOT NULL DEFAULT 'channel_or_group',
             evidence_ref TEXT NOT NULL DEFAULT '',
             evidence_text TEXT NOT NULL DEFAULT '',
-            updated_ts INTEGER NOT NULL DEFAULT 0
+            updated_ts INTEGER NOT NULL DEFAULT 0,
+            valid_at_ts INTEGER NOT NULL DEFAULT 0,
+            invalid_at_ts INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_kg_edges_src ON kg_edges(src, circle);
         CREATE INDEX IF NOT EXISTS idx_kg_edges_dst ON kg_edges(dst, circle);
         CREATE INDEX IF NOT EXISTS idx_kg_nodes_circle ON kg_nodes(circle, kind);",
+    )?;
+    // 幂等双时态列迁移（兼容既有旧库）
+    let edge_cols = table_columns(conn, "kg_edges")?;
+    if !edge_cols.contains("valid_at_ts") {
+        conn.execute(
+            "ALTER TABLE kg_edges ADD COLUMN valid_at_ts INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !edge_cols.contains("invalid_at_ts") {
+        conn.execute("ALTER TABLE kg_edges ADD COLUMN invalid_at_ts INTEGER", [])?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_kg_edges_bitemporal ON kg_edges(invalid_at_ts, valid_at_ts)",
+        [],
     )?;
     Ok(())
 }
@@ -694,7 +715,7 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
         }
     }
 
-    // 6. 可选 commitments 表（按实际列自适应，存在则同步）
+    // 6. 可选 commitments 表（优先兼容 ops_engine 的 text/scope_kind/scope_id/waiting_on/updated_at_ts 列）
     if table_exists(conn, "commitments")? {
         let cols = table_columns(conn, "commitments")?;
         let id_col = if cols.contains("commitment_id") {
@@ -705,7 +726,9 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
             None
         };
         if let Some(id_col) = id_col {
-            let title_col = if cols.contains("title") {
+            let title_col = if cols.contains("text") {
+                "text"
+            } else if cols.contains("title") {
                 "title"
             } else if cols.contains("summary") {
                 "summary"
@@ -716,6 +739,13 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
             };
             let sess_expr = if cols.contains("session_id") {
                 "COALESCE(session_id, '')"
+            } else if cols.contains("scope_kind") && cols.contains("scope_id") {
+                "CASE WHEN scope_kind = 'session' THEN COALESCE(scope_id, '') ELSE '' END"
+            } else {
+                "''"
+            };
+            let chan_expr = if cols.contains("scope_kind") && cols.contains("scope_id") {
+                "CASE WHEN scope_kind = 'channel' THEN COALESCE(scope_id, '') ELSE '' END"
             } else {
                 "''"
             };
@@ -725,11 +755,18 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
                 "'customer_delivery'"
             };
             let status_expr = if cols.contains("status") {
-                "COALESCE(status, 'open')"
+                "COALESCE(status, 'active')"
             } else {
-                "'open'"
+                "'active'"
             };
-            let ts_expr = if cols.contains("updated_ts") {
+            let waiting_expr = if cols.contains("waiting_on") {
+                "COALESCE(waiting_on, 'owner')"
+            } else {
+                "'owner'"
+            };
+            let ts_expr = if cols.contains("updated_at_ts") {
+                "COALESCE(updated_at_ts, 0)"
+            } else if cols.contains("updated_ts") {
                 "COALESCE(updated_ts, 0)"
             } else if cols.contains("created_ts") {
                 "COALESCE(created_ts, 0)"
@@ -738,9 +775,15 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
             } else {
                 "0"
             };
+            let due_expr = if cols.contains("due_at_ts") {
+                "due_at_ts"
+            } else {
+                "NULL"
+            };
             let sql = format!(
-                "SELECT CAST({id_col} AS TEXT), CAST({title_col} AS TEXT), {sess_expr}, {circle_expr}, {status_expr}, {ts_expr}
+                "SELECT CAST({id_col} AS TEXT), CAST({title_col} AS TEXT), {sess_expr}, {chan_expr}, {circle_expr}, {status_expr}, {waiting_expr}, {ts_expr}, {due_expr}
                  FROM commitments
+                 ORDER BY {ts_expr} DESC
                  LIMIT 500"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -751,11 +794,14 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
                 ))
             })?;
             for row in rows {
-                let (cid, ctitle, sid, circle, status, ts) = row?;
+                let (cid, ctitle, sid, chid, circle, status, waiting_on, ts, due_at_ts) = row?;
                 let session_info = if !sid.is_empty() {
                     session_meta.get(&sid)
                 } else {
@@ -778,6 +824,11 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
                 } else {
                     (circle, SCOPE_CHANNEL_OR_GROUP.to_string())
                 };
+                let wait_zh = match waiting_on.as_str() {
+                    "counterparty" => "等对方",
+                    "external" => "等外部",
+                    _ => "我答应",
+                };
                 let cnode_id = format!("commitment:{cid}");
                 upsert_pending_node(
                     &mut nodes,
@@ -785,12 +836,17 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
                         id: cnode_id.clone(),
                         kind: "commitment".to_string(),
                         label: truncate_chars(&ctitle, 64),
-                        summary: format!("状态：{status}"),
+                        summary: format!("{wait_zh} · 状态：{status}"),
                         circle: eff_circle,
                         audience_scope: eff_scope,
                         ref_table: "commitments".to_string(),
                         ref_id: cid.clone(),
-                        meta_json: serde_json::json!({ "status": status }).to_string(),
+                        meta_json: serde_json::json!({
+                            "status": status,
+                            "waiting_on": waiting_on,
+                            "due_at_ts": due_at_ts
+                        })
+                        .to_string(),
                         updated_ts: if ts > 0 { ts } else { now_ts },
                     },
                 );
@@ -801,12 +857,28 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
                         eid.clone(),
                         PendingEdge {
                             id: eid,
+                            src: cnode_id.clone(),
+                            dst,
+                            rel: "commitment_in".to_string(),
+                            weight: 1.0,
+                            evidence_ref: format!("commitments:{cid}"),
+                            evidence_text: format!("承诺来源（{wait_zh}）：{}", truncate_chars(&ctitle, 48)),
+                            updated_ts: if ts > 0 { ts } else { now_ts },
+                        },
+                    );
+                } else if !chid.is_empty() && channel_titles.contains_key(&chid) {
+                    let dst = format!("channel:{chid}");
+                    let eid = format!("edge:{}", short_hash(&format!("{cnode_id}|commitment_in|{dst}")));
+                    edges.insert(
+                        eid.clone(),
+                        PendingEdge {
+                            id: eid,
                             src: cnode_id,
                             dst,
                             rel: "commitment_in".to_string(),
                             weight: 1.0,
                             evidence_ref: format!("commitments:{cid}"),
-                            evidence_text: format!("承诺来源：{}", truncate_chars(&ctitle, 48)),
+                            evidence_text: format!("频道约定（{wait_zh}）：{}", truncate_chars(&ctitle, 48)),
                             updated_ts: if ts > 0 { ts } else { now_ts },
                         },
                     );
@@ -871,8 +943,8 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
     let mut written_edges: HashSet<String> = HashSet::new();
     {
         let mut upsert_edge = tx.prepare(
-            "INSERT INTO kg_edges(id, src, dst, rel, weight, circle, audience_scope, evidence_ref, evidence_text, updated_ts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO kg_edges(id, src, dst, rel, weight, circle, audience_scope, evidence_ref, evidence_text, updated_ts, valid_at_ts, invalid_at_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, NULL)
              ON CONFLICT(id) DO UPDATE SET
                 src = excluded.src,
                 dst = excluded.dst,
@@ -882,7 +954,8 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
                 audience_scope = excluded.audience_scope,
                 evidence_ref = excluded.evidence_ref,
                 evidence_text = excluded.evidence_text,
-                updated_ts = excluded.updated_ts",
+                updated_ts = excluded.updated_ts,
+                valid_at_ts = CASE WHEN kg_edges.valid_at_ts > 0 THEN kg_edges.valid_at_ts ELSE excluded.valid_at_ts END",
         )?;
         for edge in edges.values() {
             let (Some(src_node), Some(dst_node)) = (nodes.get(&edge.src), nodes.get(&edge.dst)) else {
@@ -923,6 +996,95 @@ pub fn sync_knowledge_graph(conn: &Connection, now_ts: i64) -> Result<(usize, us
 
     tx.commit()?;
     Ok((nodes.len(), written_edges.len()))
+}
+
+/// 双时态知识图谱软淘汰（Sleep-Time Compute 调用）：
+/// - 对已履约/取消/过期承诺对应的 `commitment_in` 边打 `invalid_at_ts`，保留历史审计痕迹但不污染当前邻域；
+/// - 对指向已归档/已办妥/已忽略 `proactive_items` 的 `matched_material` 边软淘汰；
+/// - 对同 `(src, rel)` 存在较新替代边的旧 `bound_workspace` 边打 `invalid_at_ts`。
+pub fn soft_expire_superseded_edges(conn: &Connection, now_ts: i64) -> Result<usize> {
+    init_graph_schema(conn)?;
+    let _ = conn.execute(
+        "UPDATE kg_edges SET valid_at_ts = updated_ts WHERE valid_at_ts = 0 AND updated_ts > 0",
+        [],
+    );
+    let mut expired = 0usize;
+
+    // 1. 已终态承诺对应的关系边软淘汰
+    if table_exists(conn, "commitments")? {
+        let cols = table_columns(conn, "commitments")?;
+        if cols.contains("commitment_id") && cols.contains("status") {
+            let changed = conn.execute(
+                "UPDATE kg_edges
+                 SET invalid_at_ts = ?1
+                 WHERE invalid_at_ts IS NULL
+                   AND rel = 'commitment_in'
+                   AND evidence_ref LIKE 'commitments:%'
+                   AND EXISTS (
+                       SELECT 1 FROM commitments c
+                       WHERE ('commitments:' || c.commitment_id) = kg_edges.evidence_ref
+                         AND COALESCE(c.status, 'active') != 'active'
+                   )",
+                params![now_ts],
+            )?;
+            expired += changed;
+        }
+    }
+
+    // 2. 已终态主动事项对应的旧资料引用边软淘汰
+    if table_exists(conn, "proactive_items")? {
+        let changed = conn.execute(
+            "UPDATE kg_edges
+             SET invalid_at_ts = ?1
+             WHERE invalid_at_ts IS NULL
+               AND rel = 'matched_material'
+               AND evidence_ref LIKE 'proactive_items:%'
+               AND EXISTS (
+                   SELECT 1 FROM proactive_items p
+                   WHERE ('proactive_items:' || p.item_id) = kg_edges.evidence_ref
+                     AND p.status IN ('done', 'auto_resolved', 'dismissed')
+               )",
+            params![now_ts],
+        )?;
+        expired += changed;
+    }
+
+    // 3. 同一主体被较新边替代的旧工作区绑定边软淘汰
+    let changed_ws = conn.execute(
+        "UPDATE kg_edges
+         SET invalid_at_ts = ?1
+         WHERE invalid_at_ts IS NULL
+           AND rel = 'bound_workspace'
+           AND EXISTS (
+               SELECT 1 FROM kg_edges newer
+               WHERE newer.src = kg_edges.src
+                 AND newer.rel = 'bound_workspace'
+                 AND newer.id != kg_edges.id
+                 AND newer.invalid_at_ts IS NULL
+                 AND newer.updated_ts > kg_edges.updated_ts
+           )",
+        params![now_ts],
+    )?;
+    expired += changed_ws;
+
+    // 4. 若关联的 memory_facts 已被标记 superseded，对应引用边软淘汰
+    if table_exists(conn, "memory_facts")? {
+        let changed_facts = conn.execute(
+            "UPDATE kg_edges
+             SET invalid_at_ts = ?1
+             WHERE invalid_at_ts IS NULL
+               AND evidence_ref LIKE 'memory_facts:%'
+               AND EXISTS (
+                   SELECT 1 FROM memory_facts f
+                   WHERE ('memory_facts:' || f.fact_id) = kg_edges.evidence_ref
+                     AND f.status IN ('superseded', 'dismissed')
+               )",
+            params![now_ts],
+        )?;
+        expired += changed_facts;
+    }
+
+    Ok(expired)
 }
 
 fn visibility_clause(prefix: &str, include_family: bool, allow_one_to_one: bool) -> String {
@@ -1082,9 +1244,9 @@ pub fn graph_neighbors(
     let mut truncated = false;
 
     let edge_sql = format!(
-        "SELECT e.id, e.src, e.dst, e.rel, e.weight, e.circle, e.audience_scope, e.evidence_ref, e.evidence_text, e.updated_ts
+        "SELECT e.id, e.src, e.dst, e.rel, e.weight, e.circle, e.audience_scope, e.evidence_ref, e.evidence_text, e.updated_ts, e.valid_at_ts, e.invalid_at_ts
          FROM kg_edges e
-         WHERE (e.src = ?1 OR e.dst = ?1) AND ({edge_guard})
+         WHERE (e.src = ?1 OR e.dst = ?1) AND e.invalid_at_ts IS NULL AND ({edge_guard})
          LIMIT ?2"
     );
     let mut edge_stmt = conn.prepare(&edge_sql)?;
@@ -1107,6 +1269,8 @@ pub fn graph_neighbors(
                 evidence_ref: r.get(7)?,
                 evidence_text: r.get(8)?,
                 updated_ts: r.get(9)?,
+                valid_at_ts: r.get(10)?,
+                invalid_at_ts: r.get(11)?,
             })
         })?;
         for row in rows {

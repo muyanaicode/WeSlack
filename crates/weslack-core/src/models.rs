@@ -1371,3 +1371,281 @@ pub struct FilehelperCommandReceipt {
     pub company_queued: bool,
     pub processed_at: i64,
 }
+
+/// 从用户显式/隐式反馈中习得的可查看、可一键重置规则（绝不存储 FamilyInner 明文）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LearnedPreferenceRule {
+    pub rule_id: String,
+    pub rule_kind: String,
+    pub session_id: String,
+    pub proactive_kind: String,
+    pub sender_key: String,
+    pub pattern_text: String,
+    pub action_mode: String,
+    pub trigger_count: i64,
+    pub human_summary: String,
+    pub enabled: bool,
+    pub updated_at_ts: i64,
+}
+
+/// 带来源溯源与时间替代状态的长期记忆事实条目（`memory_facts` 表投影）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryFactClaim {
+    pub fact_id: String,
+    pub memory_id: String,
+    pub category: String,
+    pub claim_text: String,
+    pub normalized_val: String,
+    pub source_msg_id: String,
+    pub source_session_id: String,
+    pub source_ts: i64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    pub updated_at_ts: i64,
+}
+
+/// 晨晚节奏简报中的可点击行动条目（前端可一键跳转对应会话/档案/承诺）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BriefActionItem {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub priority: String,
+    pub kind: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub session_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at_ts: Option<i64>,
+    #[serde(default)]
+    pub waiting_on: String,
+}
+
+/// 主分身每日晨报 / 晚间复盘结构化节奏简报（`get_daily_rhythm_brief` 权威契约）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DailyRhythmBrief {
+    pub brief_id: String,
+    pub date_key: String,
+    pub mode: String,
+    pub generated_at_ts: i64,
+    pub headline: String,
+    #[serde(default)]
+    pub must_decide: Vec<BriefActionItem>,
+    #[serde(default)]
+    pub agenda_slots: Vec<crate::temporal::ScheduleSlot>,
+    #[serde(default)]
+    pub conflicts: Vec<crate::temporal::ScheduleConflictItem>,
+    #[serde(default)]
+    pub waiting_nudges: Vec<BriefActionItem>,
+    #[serde(default)]
+    pub fact_conflicts: Vec<BriefActionItem>,
+    #[serde(default)]
+    pub closed_today: Vec<String>,
+    #[serde(default)]
+    pub slipped_today: Vec<BriefActionItem>,
+    #[serde(default)]
+    pub family_care_local: Vec<BriefActionItem>,
+}
+
+/// 活体 Markdown 大脑单个文件视图（`SOUL.md` / `USER.md` / `MEMORY.md` / `RULES.md` / `ROUTINES.md`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LivingBrainFile {
+    pub key: String,
+    pub filename: String,
+    pub title: String,
+    pub content: String,
+    pub read_only: bool,
+    pub char_count: usize,
+    pub char_budget: usize,
+    pub updated_at_ts: i64,
+    #[serde(default)]
+    pub provenance_summary: String,
+    #[serde(default)]
+    pub file_path: String,
+}
+
+/// 活体大脑历史版本摘要（支持一键撤销回滚）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrainRevisionSummary {
+    pub revision_id: String,
+    pub file_key: String,
+    pub diff_summary: String,
+    pub actor: String,
+    pub reason: String,
+    pub created_at_ts: i64,
+    pub can_undo: bool,
+    pub undone: bool,
+}
+
+/// 活体大脑写入/自然语言自配置回执（含 1 键撤销 `revision_id`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrainDiffReceipt {
+    pub ok: bool,
+    pub revision_id: String,
+    pub file_key: String,
+    pub file_title: String,
+    pub diff_summary: String,
+    pub char_count: usize,
+    pub char_budget: usize,
+    pub can_undo: bool,
+    pub created_at_ts: i64,
+}
+
+/// 主理人通过自然语言或大脑面板建立的条件守望者与例行任务（Watcher / Cron Routine）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentWatcher {
+    pub watcher_id: String,
+    pub title: String,
+    pub kind: String,
+    #[serde(default)]
+    pub target_session_id: String,
+    #[serde(default)]
+    pub target_name: String,
+    #[serde(default)]
+    pub condition_text: String,
+    #[serde(default)]
+    pub schedule_expr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at_ts: Option<i64>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub last_checked_ts: i64,
+    #[serde(default)]
+    pub last_triggered_ts: i64,
+    #[serde(default)]
+    pub trigger_count: i64,
+    pub created_at_ts: i64,
+    pub updated_at_ts: i64,
+}
+
+/// 创建或更新守望者 / 例行任务的入参。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatcherUpsertInput {
+    #[serde(default)]
+    pub watcher_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub target_session_id: Option<String>,
+    #[serde(default)]
+    pub target_name: Option<String>,
+    #[serde(default)]
+    pub condition_text: String,
+    #[serde(default)]
+    pub schedule_expr: Option<String>,
+    #[serde(default)]
+    pub due_at_ts: Option<i64>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// 静默心跳巡检结果（无事返回 `status = "HEARTBEAT_OK"`，零骚扰）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeartbeatEvalResult {
+    pub status: String,
+    pub checked_watchers: usize,
+    pub triggered_count: usize,
+    #[serde(default)]
+    pub triggered_watcher_ids: Vec<String>,
+    #[serde(default)]
+    pub created_item_ids: Vec<String>,
+    pub checked_at_ts: i64,
+}
+
+/// 闲时睡眠反思算力（Sleep-Time Compute）运行汇总。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SleepTimeReport {
+    pub ok: bool,
+    pub skipped: bool,
+    pub commitments_mined: usize,
+    pub commitments_fulfilled: usize,
+    pub facts_consolidated: usize,
+    pub edges_soft_expired: usize,
+    pub memory_chars: usize,
+    pub memory_budget: usize,
+    pub pulse_ready: usize,
+    pub summary: String,
+    pub ran_at_ts: i64,
+}
+
+/// 活体大脑完整快照（`get_living_brain` RPC 权威契约）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LivingBrainSnapshot {
+    pub files: Vec<LivingBrainFile>,
+    pub watchers: Vec<AgentWatcher>,
+    pub last_sleep_compute_ts: i64,
+    pub last_heartbeat_ts: i64,
+    pub heartbeat_status: String,
+    pub recent_revisions: Vec<BrainRevisionSummary>,
+    pub brain_dir: String,
+}
+
+/// 每日有限精选 Pulse 卡片（严格 <= 5 张「已办好等你一拍板」高杠杆个人事项）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DailyPulseCard {
+    pub card_id: String,
+    pub source_kind: String,
+    pub source_id: String,
+    pub priority: String,
+    pub badge: String,
+    pub session_id: String,
+    pub session_title: String,
+    #[serde(default)]
+    pub contact_name: String,
+    pub verdict: String,
+    #[serde(default)]
+    pub evidence_excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_reply: Option<String>,
+    #[serde(default)]
+    pub action_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at_ts: Option<i64>,
+    pub timestamp: i64,
+    #[serde(default)]
+    pub circle: CircleTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proactive_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watcher_id: Option<String>,
+}
+
+/// 每日有限精选 Pulse 报告（`get_daily_pulse` RPC 权威契约）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DailyPulseReport {
+    pub cards: Vec<DailyPulseCard>,
+    pub total_filtered_noise: usize,
+    pub company_pending_count: usize,
+    pub heartbeat_status: String,
+    pub last_heartbeat_ts: i64,
+    pub zero_state_message: String,
+    pub mode: String,
+    pub generated_at_ts: i64,
+}
+
+/// 真 Personal Agent 统一单输入框对话轮次结果（`personal_agent_turn` RPC 权威契约）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalTurnResult {
+    pub turn_id: String,
+    pub route: String,
+    pub reply_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_receipt: Option<BrainDiffReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub investigation: Option<crate::intel_reasoner::EvidenceReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_chat_id: Option<String>,
+    pub pulse_refresh_needed: bool,
+    pub created_at_ts: i64,
+}

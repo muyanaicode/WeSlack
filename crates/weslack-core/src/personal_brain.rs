@@ -5,15 +5,17 @@
 //! 4. 优先经本机统一供给（Magpie / 本机智能体）做语义轻重分诊与泛个人事务预办；
 //! 5. 微信「文件传输助手（filehelper）」随身遥控指令闭环。
 
-use crate::connectors::deliver_webhook_json;
+use crate::connectors::{deliver_webhook_json, format_im_webhook_payload_for_url};
 use crate::error::{Result, WeSlackError};
+use crate::local_runtime::{call_tiered_json, TieredPrivacyScope};
 use crate::models::{
-    AgentChat, ChatSession, CircleTier, FilehelperCommandReceipt, MemoryEntityKind,
-    OwnerVoiceProfile, PersonalHygieneReport, ProactiveItem, ProactiveKind, ProactivePriority,
-    ProactiveStatus, CHIEF_OF_STAFF_CHAT_ID,
+    AgentChat, ChatSession, CircleTier, DailyPulseCard, DailyPulseReport, FilehelperCommandReceipt,
+    MemoryEntityKind, OwnerVoiceProfile, PersonalHygieneReport, ProactiveItem, ProactiveKind,
+    ProactivePriority, ProactiveStatus, CHIEF_OF_STAFF_CHAT_ID,
 };
 use crate::provider_config::load_provider_config;
 use crate::security::redact_sensitive_for_llm;
+use crate::session_focus::{ground_turn_focus_with_db, ConversationFocus};
 use crate::storage::HybridStore;
 use crate::workspace_binding::find_binding_for_session;
 use serde::{Deserialize, Serialize};
@@ -50,7 +52,7 @@ fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-const HYGIENE_FLAG_KEY: &str = "pa_hygiene_v2_done";
+const HYGIENE_FLAG_KEY: &str = "pa_hygiene_v3_done";
 const FILEHELPER_CURSOR_KEY: &str = "filehelper_cmd_cursor";
 const FILEHELPER_SESSION_ID: &str = "filehelper";
 
@@ -112,6 +114,14 @@ pub fn resolve_owner_identities(store: &HybridStore) -> HashSet<String> {
                 set.insert(clean);
             }
         }
+    }
+    if store
+        .engine_get("detected_owner_identities_v1")
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        crate::ops_engine::cache_detected_owner_identities(store.raw_conn(), &set);
     }
     set
 }
@@ -183,6 +193,7 @@ pub fn learn_owner_voice_profile(store: &HybridStore) -> OwnerVoiceProfile {
 
 fn learn_owner_voice_profile_uncached(store: &HybridStore) -> OwnerVoiceProfile {
     let owners = resolve_owner_identities(store);
+    crate::ops_engine::cache_detected_owner_identities(store.raw_conn(), &owners);
     let detected_owner_name = store
         .dominant_sender_identity(2)
         .ok()
@@ -273,7 +284,7 @@ impl OwnerVoiceProfile {
         out
     }
 
-    /// 离线确定性兜底真人短句拟复（严禁「收到 XXX，已登记安排处理」类套话）。
+    /// 离线确定性兜底真人短句拟复（严禁「收到 XXX，已登记安排处理」与千篇一律的 10 字空泛模板）。
     pub fn draft_natural_reply(
         &self,
         circle: CircleTier,
@@ -282,13 +293,29 @@ impl OwnerVoiceProfile {
         matched_title: Option<&str>,
     ) -> String {
         let sep = if self.uses_space_clauses { " " } else { "，" };
-        let lower = text_hint.to_lowercase();
+        let stripped = text_hint
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .split_once('：')
+            .or_else(|| text_hint.trim().split_once(": "))
+            .map(|(_, r)| r.trim())
+            .unwrap_or_else(|| text_hint.trim());
+        let topic = truncate_chars(stripped, 20);
+        let has_topic = topic.chars().count() >= 4;
+        let lower = stripped.to_lowercase();
         if circle == CircleTier::FamilyInner {
-            return format!("收到啦{sep}我手头这点事收个尾马上回你");
+            return if has_topic {
+                format!("收到啦{sep}「{topic}」我记着呢 忙完这点马上回你")
+            } else {
+                format!("收到啦{sep}我手头这点事收个尾马上回你")
+            };
         }
         if kind == ProactiveKind::OpportunityRadar {
             return match matched_title {
                 Some(mat) => format!("刚看到你在找这块{sep}我们正好做过类似项目 手头有份《{mat}》 需要的话私发你参考"),
+                None if has_topic => format!("刚看到你提到「{topic}」{sep}我们这边正好做过同方向 方便可以交流下"),
                 None => format!("刚看到你提到这块需求{sep}我们这边正好做过同方向 方便可以交流下"),
             };
         }
@@ -304,15 +331,35 @@ impl OwnerVoiceProfile {
         if lower.contains("报价") || lower.contains("单价") || lower.contains("预算") {
             return match matched_title {
                 Some(mat) => format!("我刚核对了一下{sep}先把《{mat}》发你看 有要微调的随时说"),
+                None if has_topic => format!("「{topic}」我核对下具体口径{sep}马上发你确认"),
                 None => format!("好{sep}我核对下具体口径 马上发你确认"),
             };
         }
-        if lower.contains("合同") || lower.contains("条款") || lower.contains("申报") || lower.contains("个税") {
-            return format!("收到{sep}我核对完明细把确认要点发你");
+        if lower.contains("合同") || lower.contains("条款") || lower.contains("申报") || lower.contains("个税") || lower.contains("发票") {
+            return if has_topic {
+                format!("收到{sep}「{topic}」我核对完明细把确认要点发你")
+            } else {
+                format!("收到{sep}我核对完明细把确认要点发你")
+            };
+        }
+        if lower.contains("时间") || lower.contains("几点") || lower.contains("开会") || lower.contains("约") {
+            return if has_topic {
+                format!("「{topic}」我看了下安排{sep}你把方便的时段发我")
+            } else {
+                format!("我看了下安排{sep}你把方便的时段发我")
+            };
+        }
+        if lower.contains("文件") || lower.contains("资料") || lower.contains("方案") || lower.contains("表格") {
+            return match matched_title {
+                Some(mat) => format!("我先把《{mat}》发你{sep}看完有要调整的直接说"),
+                None if has_topic => format!("「{topic}」我整理好发你{sep}看完有要微调的直接说"),
+                None => format!("资料我整理好马上发你{sep}看完有要调整的说一声"),
+            };
         }
         match (circle, kind) {
             (CircleTier::ProspectFollowup, ProactiveKind::FollowupNudge) => match matched_title {
                 Some(mat) => format!("顺手整理了份《{mat}》发你参考{sep}方便的话约个十分钟对下细节"),
+                None if has_topic => format!("上次聊的「{topic}」你们评估得怎么样了{sep}有需要补充的我随时发你"),
                 None => format!("上次聊的方向你们内部评估得怎么样了{sep}有需要补充的我随时发你"),
             },
             (CircleTier::NetworkNurture, ProactiveKind::FriendNurture) => {
@@ -320,7 +367,8 @@ impl OwnerVoiceProfile {
             }
             _ => match matched_title {
                 Some(mat) => format!("好{sep}我先把《{mat}》发你 看完有需要调整的说一声"),
-                None => format!("好{sep}我看一下马上回你"),
+                None if has_topic => format!("看到你说的「{topic}」{sep}我确认下细节马上给你准信"),
+                None => format!("刚看到消息{sep}我确认下细节马上给你准信"),
             },
         }
     }
@@ -471,6 +519,7 @@ pub fn sanitize_personal_agent_database(
     now_ts: i64,
 ) -> Result<PersonalHygieneReport> {
     let owners = resolve_owner_identities(store);
+    crate::ops_engine::cache_detected_owner_identities(store.raw_conn(), &owners);
     let voice = learn_owner_voice_profile(store);
     let sessions = store.list_sessions()?;
     let since_30d = now_ts - 30 * 24 * 3600;
@@ -516,17 +565,98 @@ pub fn sanitize_personal_agent_database(
         }
     }
 
-    // 1. 清理假主动待办（主理人自己说的话、无订阅社群噪声、主理人已回复会话、旧客服套话模板、过期积压、冗余好友保温）
+    // 1. 清理假主动待办（主理人自己说的话、无订阅社群噪声、主理人已回复会话、旧客服套话模板、过期积压、冗余好友保温、300+重复/过期定时提醒与旧晨报）
     let open_items = store.list_proactive_items(None, false, 5000)?;
     let mut latest_owner_cache: std::collections::HashMap<String, Option<i64>> =
         std::collections::HashMap::new();
     let mut kept_friend_nurtures = 0usize;
+    let mut kept_daily_briefs = 0usize;
+    let mut kept_manual_reminders = 0usize;
+    let mut seen_manual_reminders: HashSet<(String, String)> = HashSet::new();
+    let today_key = chrono::TimeZone::timestamp_opt(&chrono::Local, now_ts, 0)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
     for item in &open_items {
-        let is_manual_future = item.kind == ProactiveKind::ScheduledReminder
-            && item.session_id.is_empty()
-            && item.remind_at_ts.map(|ts| ts > now_ts).unwrap_or(false);
-        if is_manual_future {
+        let is_manual_reminder = item.kind == ProactiveKind::ScheduledReminder
+            && (item.session_id == "manual-reminders"
+                || item.dedup_key.starts_with("manual-reminder")
+                || item.session_id.is_empty()
+                || item.title.trim().starts_with("定时提醒"));
+        if is_manual_reminder {
+            let target_ts = item.due_at_ts.or(item.remind_at_ts).unwrap_or(item.created_at_ts);
+            let notified_and_past_due = item.status == ProactiveStatus::Notified
+                && target_ts < now_ts.saturating_sub(15 * 60);
+            let past_due_over_2h = target_ts < now_ts.saturating_sub(2 * 3600);
+            let norm_title = normalize_reminder_pattern(&item.title);
+            let norm_summary = normalize_reminder_pattern(&item.summary);
+            let dedup_pattern = if norm_title.chars().count() >= 4 {
+                norm_title
+            } else if !norm_summary.is_empty() {
+                norm_summary
+            } else {
+                norm_title
+            };
+            let dedup_tuple = (item.session_id.clone(), dedup_pattern);
+            if notified_and_past_due
+                || past_due_over_2h
+                || kept_manual_reminders >= 5
+                || !seen_manual_reminders.insert(dedup_tuple)
+            {
+                if store
+                    .update_proactive_item_status(&item.item_id, ProactiveStatus::AutoResolved, None)
+                    .is_ok()
+                {
+                    report.resolved_proactive_items += 1;
+                }
+                continue;
+            }
+            kept_manual_reminders += 1;
+            if !item.suggested_reply.trim().is_empty()
+                && is_generic_boilerplate_reply(&item.suggested_reply)
+            {
+                let _ = store.raw_conn().execute(
+                    "UPDATE proactive_items SET suggested_reply = '' WHERE item_id = ?1",
+                    rusqlite::params![item.item_id],
+                );
+            }
             continue;
+        }
+        if item.kind == ProactiveKind::DailyBrief
+            || item.dedup_key.starts_with("daily-brief:")
+            || item.session_id == "daily-brief"
+        {
+            let item_day = chrono::TimeZone::timestamp_opt(&chrono::Local, item.created_at_ts, 0)
+                .single()
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            if kept_daily_briefs >= 1 || (!today_key.is_empty() && item_day != today_key) {
+                if store
+                    .update_proactive_item_status(&item.item_id, ProactiveStatus::AutoResolved, None)
+                    .is_ok()
+                {
+                    report.resolved_proactive_items += 1;
+                }
+                continue;
+            }
+            kept_daily_briefs += 1;
+            continue;
+        }
+        // 已通知且超期 2 小时以上或总计超期 24 小时以上的旧定时提醒自动归档（保留刚触发的新鲜提醒）
+        if item.kind == ProactiveKind::ScheduledReminder {
+            let target_ts = item.due_at_ts.or(item.remind_at_ts).unwrap_or(item.created_at_ts);
+            if (item.status == ProactiveStatus::Notified
+                && target_ts < now_ts.saturating_sub(2 * 3600))
+                || target_ts < now_ts.saturating_sub(24 * 3600)
+            {
+                if store
+                    .update_proactive_item_status(&item.item_id, ProactiveStatus::AutoResolved, None)
+                    .is_ok()
+                {
+                    report.resolved_proactive_items += 1;
+                }
+                continue;
+            }
         }
         let self_authored = excerpt_authored_by_owner(&item.evidence_excerpt, &owners)
             || (item.title.contains(&voice.detected_owner_name)
@@ -558,7 +688,22 @@ pub fn sanitize_personal_agent_database(
         let owner_replied = if !item.session_id.is_empty() && item.kind != ProactiveKind::ScheduledReminder {
             let latest_ts = *latest_owner_cache
                 .entry(item.session_id.clone())
-                .or_insert_with(|| store.latest_owner_reply_ts(&item.session_id, &owners).ok().flatten());
+                .or_insert_with(|| {
+                    let t1 = store
+                        .latest_owner_reply_ts(&item.session_id, &owners)
+                        .ok()
+                        .flatten();
+                    let t2 = store
+                        .latest_non_ack_owner_reply_ts(&item.session_id)
+                        .ok()
+                        .filter(|&v| v > 0);
+                    match (t1, t2) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    }
+                });
             latest_ts.map(|ts| ts > item.created_at_ts + 5).unwrap_or(false)
         } else {
             false
@@ -591,8 +736,8 @@ pub fn sanitize_personal_agent_database(
         }
     }
 
-    // 2. 清理广告/纯客套/过期401失败的旧 AgentTask
-    let tasks = store.list_agent_tasks(200)?;
+    // 2. 清理广告/纯客套/过期401失败与超期积压的旧 AgentTask
+    let tasks = store.list_agent_tasks(500)?;
     for task in &tasks {
         if matches!(task.status.as_str(), "dismissed" | "done" | "running") {
             continue;
@@ -620,6 +765,9 @@ pub fn sanitize_personal_agent_database(
                 report.dismissed_noise_tasks += 1;
             }
         }
+    }
+    if let Ok(reconciled) = crate::agent_tasks::reconcile_owner_replied_tasks(store, now_ts) {
+        report.dismissed_noise_tasks += reconciled;
     }
 
     // 3. 清理伪人物/噪声事项记忆档案（严格 100% 保留所有 pinned 或有 manual_notes 的人工记录）
@@ -707,6 +855,702 @@ pub fn maybe_run_auto_hygiene(store: &mut HybridStore, now_ts: i64) -> Option<Pe
     sanitize_personal_agent_database(store, now_ts).ok()
 }
 
+fn normalize_reminder_pattern(text: &str) -> String {
+    text.trim()
+        .trim_start_matches("定时提醒：")
+        .trim_start_matches("定时提醒（")
+        .trim_start_matches("定时提醒")
+        .trim_start_matches("提醒：")
+        .trim_start_matches("提醒")
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !c.is_ascii_digit()
+                && !matches!(
+                    c,
+                    ':' | '：'
+                        | '-'
+                        | '/'
+                        | '.'
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | '['
+                        | ']'
+                        | '【'
+                        | '】'
+                        | '年'
+                        | '月'
+                        | '日'
+                        | '点'
+                        | '分'
+                        | '秒'
+                        | '，'
+                        | ','
+                )
+        })
+        .take(36)
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn is_generic_boilerplate_reply(text: &str) -> bool {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return true;
+    }
+    matches!(
+        clean,
+        "收到 看完尽快回你"
+            | "收到，看完尽快回你"
+            | "收到 我先看一下 待会回你"
+            | "收到，我先看一下，待会回你"
+            | "收到 我先核对一下 待会回你"
+            | "收到，我先核对一下，待会回你"
+            | "收到 我这边马上核对一下"
+            | "好的 马上处理"
+            | "收到"
+    )
+}
+
+fn extract_task_suggested_reply(result: &str) -> Option<String> {
+    for marker in ["【建议群回复】", "【建议回复】"] {
+        if let Some((_, tail)) = result.split_once(marker) {
+            let trimmed = tail
+                .trim()
+                .trim_start_matches(|c: char| c == '：' || c == ':' || c == '\n' || c == ' ')
+                .split("\n\n")
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !trimmed.is_empty() && !is_generic_boilerplate_reply(trimmed) {
+                return Some(truncate_chars(trimmed, 240));
+            }
+        }
+    }
+    None
+}
+
+fn is_company_ops_dedup_key(dedup_key: &str) -> bool {
+    dedup_key.starts_with("company-run:")
+        || dedup_key.starts_with("cloud-approval:")
+        || dedup_key.starts_with("decision-ledger:")
+}
+
+/// 生成每日有限精选「个人 Pulse」报告（严格 `<= 5` 张高杠杆个人拍板卡，同会话最多 1 张）。
+/// 彻底剔除公司运维审批卡（单独计入 `company_pending_count`）、超过 48h 过期定时提醒、
+/// 历史噪音群聊与已静音会话；优先展示守望者触发、已预办待拍板任务、到期双向承诺与高优真人私聊。
+pub fn build_daily_pulse(
+    store: &HybridStore,
+    force_refresh: bool,
+    now_ts: i64,
+) -> Result<DailyPulseReport> {
+    let _ = crate::living_brain::ensure_living_brain_bootstrapped(store, now_ts);
+    if force_refresh {
+        let _ = crate::living_brain::evaluate_watchers_heartbeat(store, now_ts);
+    }
+
+    let sessions = store.list_sessions().unwrap_or_default();
+    let session_map: HashMap<String, ChatSession> = sessions
+        .into_iter()
+        .map(|s| (s.session_id.clone(), s))
+        .collect();
+    let voice = learn_owner_voice_profile(store);
+    let cutoff_48h = now_ts.saturating_sub(48 * 3600);
+    let cutoff_7d = now_ts.saturating_sub(7 * 24 * 3600);
+
+    let open_proactive = store.list_proactive_items(None, false, 1000).unwrap_or_default();
+    let closed_noise_count: usize = store
+        .raw_conn()
+        .query_row(
+            "SELECT COUNT(*) FROM proactive_items
+             WHERE status NOT IN ('pending', 'notified')
+               AND dedup_key NOT LIKE 'company-run:%'
+               AND dedup_key NOT LIKE 'cloud-approval:%'
+               AND dedup_key NOT LIKE 'decision-ledger:%'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+    let mut company_pending_count = 0usize;
+    let mut total_filtered_noise = closed_noise_count;
+    let mut open_watchers: Vec<ProactiveItem> = Vec::new();
+    let mut open_family_items: Vec<ProactiveItem> = Vec::new();
+    let mut open_personal_items: Vec<ProactiveItem> = Vec::new();
+
+    for item in open_proactive {
+        let is_open = matches!(
+            item.status,
+            ProactiveStatus::Pending | ProactiveStatus::Notified
+        );
+        if !is_open {
+            continue;
+        }
+        if is_company_ops_dedup_key(&item.dedup_key) {
+            company_pending_count += 1;
+            continue;
+        }
+        if item.session_id == "daily-brief"
+            || item.session_id == FILEHELPER_SESSION_ID
+            || item.dedup_key.starts_with("filehelper-cmd:")
+        {
+            total_filtered_noise += 1;
+            continue;
+        }
+        let target_ts = item
+            .due_at_ts
+            .or(item.remind_at_ts)
+            .unwrap_or(item.created_at_ts);
+        let is_manual_reminder = item.session_id == "manual-reminders"
+            || item.dedup_key.starts_with("manual-reminder")
+            || item.kind == ProactiveKind::ScheduledReminder;
+        if is_manual_reminder
+            && ((item.status == ProactiveStatus::Notified
+                && target_ts < now_ts.saturating_sub(15 * 60))
+                || target_ts < now_ts.saturating_sub(2 * 3600))
+        {
+            total_filtered_noise += 1;
+            continue;
+        }
+
+        if let Some(sess) = session_map.get(&item.session_id) {
+            if sess.blacklisted || sess.proactive_muted || sess.agent_paused_until > now_ts {
+                total_filtered_noise += 1;
+                continue;
+            }
+            if sess.circle == CircleTier::CommunityRadar && !item.dedup_key.starts_with("watcher:") {
+                total_filtered_noise += 1;
+                continue;
+            }
+        }
+
+        if item.dedup_key.starts_with("watcher:") {
+            open_watchers.push(item);
+        } else if item.circle == CircleTier::FamilyInner
+            || session_map
+                .get(&item.session_id)
+                .map(|s| s.circle == CircleTier::FamilyInner)
+                .unwrap_or(false)
+        {
+            open_family_items.push(item);
+        } else {
+            open_personal_items.push(item);
+        }
+    }
+
+    let mut cards: Vec<DailyPulseCard> = Vec::with_capacity(5);
+    let mut seen_sessions: HashSet<String> = HashSet::new();
+    let mut seen_reminder_titles: HashSet<String> = HashSet::new();
+
+    // Helper: 按需生成贴合上下文的草稿，绝不吐千篇一律的客服或空洞模板
+    let ground_reply = |sid: &str, existing: &str| -> Option<String> {
+        let clean = existing.trim();
+        if !is_generic_boilerplate_reply(clean) {
+            return Some(truncate_chars(clean, 240));
+        }
+        if sid.is_empty() || sid == "manual-reminders" || sid == "daily-brief" {
+            return None;
+        }
+        if let Ok((draft, _, _)) = crate::ops_engine::generate_followup_draft(
+            store.raw_conn(),
+            sid,
+            voice.uses_space_clauses,
+            false,
+            now_ts,
+        ) {
+            if !is_generic_boilerplate_reply(&draft) {
+                return Some(truncate_chars(&draft, 240));
+            }
+        }
+        None
+    };
+
+    // Tier 1: 已触发的条件守望者 / 例行盯梢
+    open_watchers.sort_by(|a, b| b.updated_at_ts.cmp(&a.updated_at_ts));
+    for item in open_watchers {
+        if cards.len() >= 5 {
+            total_filtered_noise += 1;
+            continue;
+        }
+        let dedup_sid = if item.session_id.is_empty() {
+            item.item_id.clone()
+        } else {
+            item.session_id.clone()
+        };
+        if !seen_sessions.insert(dedup_sid) {
+            total_filtered_noise += 1;
+            continue;
+        }
+        let watcher_id = item
+            .dedup_key
+            .strip_prefix("watcher:")
+            .and_then(|rest| rest.split(':').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let suggested = ground_reply(&item.session_id, &item.suggested_reply);
+        let action_kind = if suggested.is_some() {
+            "copy_reply"
+        } else {
+            "complete"
+        };
+        cards.push(DailyPulseCard {
+            card_id: format!("pulse-watcher-{}", item.item_id),
+            source_kind: "watcher".to_string(),
+            source_id: item.item_id.clone(),
+            priority: "p0_urgent".to_string(),
+            badge: "盯梢触发".to_string(),
+            session_id: item.session_id.clone(),
+            session_title: item.session_title.clone(),
+            contact_name: item.session_title.clone(),
+            verdict: if item.summary.trim().is_empty() {
+                item.title.clone()
+            } else {
+                truncate_chars(&item.summary, 140)
+            },
+            evidence_excerpt: truncate_chars(&item.evidence_excerpt, 140),
+            suggested_reply: suggested,
+            action_kind: action_kind.to_string(),
+            due_at_ts: item.due_at_ts.or(item.remind_at_ts),
+            timestamp: item.updated_at_ts.max(item.created_at_ts),
+            circle: item.circle,
+            task_id: None,
+            proactive_item_id: Some(item.item_id),
+            commitment_id: None,
+            watcher_id,
+        });
+    }
+
+    // Tier 1.5: 家人与至亲（FamilyInner）高优未读消息优先保留至多 2 席，确保永不被工作/人脉任务挤出
+    open_family_items.sort_by(|a, b| b.updated_at_ts.cmp(&a.updated_at_ts));
+    let mut family_placed = 0usize;
+    let mut deferred_family_items: Vec<ProactiveItem> = Vec::new();
+    for item in open_family_items {
+        if cards.len() >= 5 || family_placed >= 2 {
+            deferred_family_items.push(item);
+            continue;
+        }
+        let dedup_sid = if item.session_id.is_empty() {
+            item.item_id.clone()
+        } else {
+            item.session_id.clone()
+        };
+        if !seen_sessions.insert(dedup_sid) {
+            total_filtered_noise += 1;
+            continue;
+        }
+        let suggested = ground_reply(&item.session_id, &item.suggested_reply);
+        let action_kind = if suggested.is_some() {
+            "copy_reply"
+        } else {
+            "complete"
+        };
+        cards.push(DailyPulseCard {
+            card_id: format!("pulse-family-{}", item.item_id),
+            source_kind: "proactive".to_string(),
+            source_id: item.item_id.clone(),
+            priority: "p0_urgent".to_string(),
+            badge: "家人消息".to_string(),
+            session_id: item.session_id.clone(),
+            session_title: item.session_title.clone(),
+            contact_name: item.session_title.clone(),
+            verdict: if item.summary.trim().is_empty() {
+                truncate_chars(&item.title, 140)
+            } else {
+                truncate_chars(&item.summary, 140)
+            },
+            evidence_excerpt: truncate_chars(&item.evidence_excerpt, 140),
+            suggested_reply: suggested,
+            action_kind: action_kind.to_string(),
+            due_at_ts: item.due_at_ts.or(item.remind_at_ts),
+            timestamp: item.updated_at_ts.max(item.created_at_ts),
+            circle: CircleTier::FamilyInner,
+            task_id: None,
+            proactive_item_id: Some(item.item_id),
+            commitment_id: None,
+            watcher_id: None,
+        });
+        family_placed += 1;
+    }
+
+    // Tier 2: 近 7 天已由分身预办、等待主理人一拍板的 AgentTask（客户/伙伴优先于人脉寒暄，人脉任务先占至多 2 席，剩余留待补位）
+    let mut deferred_nurture_tasks: Vec<(crate::models::AgentTask, CircleTier)> = Vec::new();
+    if cards.len() < 5 {
+        let mut eligible_tasks: Vec<(u8, crate::models::AgentTask, CircleTier)> = store
+            .list_agent_tasks(40)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| {
+                t.status == "needs_confirmation"
+                    && t.updated_ts >= cutoff_7d
+                    && t.source_session_id != FILEHELPER_SESSION_ID
+            })
+            .filter(|t| {
+                session_map
+                    .get(&t.source_session_id)
+                    .map(|s| !s.blacklisted && !s.proactive_muted && s.agent_paused_until <= now_ts)
+                    .unwrap_or(true)
+            })
+            .map(|t| {
+                let circle = session_map
+                    .get(&t.source_session_id)
+                    .map(|s| s.circle)
+                    .unwrap_or(CircleTier::CustomerDelivery);
+                let rank = match circle {
+                    CircleTier::FamilyInner => 0,
+                    CircleTier::CustomerDelivery => 1,
+                    CircleTier::ProspectFollowup => 2,
+                    CircleTier::NetworkNurture => 3,
+                    _ => 4,
+                };
+                (rank, t, circle)
+            })
+            .collect();
+        eligible_tasks.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.updated_ts.cmp(&a.1.updated_ts))
+        });
+
+        let mut nurture_task_slots = 0usize;
+        for (_, task, circle) in eligible_tasks {
+            if cards.len() >= 5 {
+                break;
+            }
+            if circle == CircleTier::NetworkNurture && nurture_task_slots >= 2 {
+                deferred_nurture_tasks.push((task, circle));
+                continue;
+            }
+            let dedup_sid = if task.source_session_id.is_empty() {
+                task.task_id.clone()
+            } else {
+                task.source_session_id.clone()
+            };
+            if !seen_sessions.insert(dedup_sid) {
+                continue;
+            }
+            let extracted_reply = extract_task_suggested_reply(&task.result)
+                .or_else(|| ground_reply(&task.source_session_id, ""));
+            let verdict = if !task.title.trim().is_empty() {
+                truncate_chars(&task.title, 120)
+            } else {
+                truncate_chars(&task.trigger_text, 120)
+            };
+            let excerpt = if !task.result.trim().is_empty() {
+                truncate_chars(&task.result, 140)
+            } else {
+                truncate_chars(&task.trigger_text, 140)
+            };
+            if circle == CircleTier::NetworkNurture {
+                nurture_task_slots += 1;
+            }
+            cards.push(DailyPulseCard {
+                card_id: format!("pulse-task-{}", task.task_id),
+                source_kind: "agent_task".to_string(),
+                source_id: task.task_id.clone(),
+                priority: "p0_urgent".to_string(),
+                badge: "已预办待拍板".to_string(),
+                session_id: task.source_session_id.clone(),
+                session_title: task.source_session_title.clone(),
+                contact_name: task.source_session_title.clone(),
+                verdict,
+                evidence_excerpt: excerpt,
+                suggested_reply: extracted_reply,
+                action_kind: "approve_task".to_string(),
+                due_at_ts: None,
+                timestamp: task.updated_ts.max(task.created_ts),
+                circle,
+                task_id: Some(task.task_id),
+                proactive_item_id: None,
+                commitment_id: None,
+                watcher_id: None,
+            });
+        }
+    }
+
+    // Tier 3: 已逾期、48h 内到期或置顶的活跃双向承诺
+    if cards.len() < 5 {
+        let mut commitments = crate::ops_engine::list_commitments(
+            store.raw_conn(),
+            None,
+            None,
+            Some("active"),
+            true,
+        )
+        .unwrap_or_default();
+        commitments.retain(|c| {
+            c.pinned
+                || c.due_at_ts
+                    .map(|due| due <= now_ts.saturating_add(48 * 3600))
+                    .unwrap_or(false)
+        });
+        commitments.sort_by(|a, b| {
+            let a_due = a.due_at_ts.unwrap_or(i64::MAX);
+            let b_due = b.due_at_ts.unwrap_or(i64::MAX);
+            b.pinned.cmp(&a.pinned).then_with(|| a_due.cmp(&b_due))
+        });
+        for c in commitments {
+            if cards.len() >= 5 {
+                break;
+            }
+            if let Some(sess) = session_map.get(&c.scope_id) {
+                if sess.blacklisted || sess.proactive_muted || sess.agent_paused_until > now_ts {
+                    continue;
+                }
+            }
+            let dedup_sid = if c.scope_id.is_empty() {
+                c.commitment_id.clone()
+            } else {
+                c.scope_id.clone()
+            };
+            if !seen_sessions.insert(dedup_sid) {
+                continue;
+            }
+            let session_title = session_map
+                .get(&c.scope_id)
+                .map(|s| s.title.clone())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| c.scope_id.clone());
+            let overdue = c.due_at_ts.map(|d| d <= now_ts).unwrap_or(false);
+            let suggested = ground_reply(&c.scope_id, "");
+            let action_kind = if suggested.is_some() {
+                "copy_reply"
+            } else {
+                "complete"
+            };
+            let badge = if c.waiting_on.eq_ignore_ascii_case("counterparty") {
+                if overdue {
+                    "等对方回·已超期"
+                } else {
+                    "等对方回复"
+                }
+            } else if overdue {
+                "我答应的事·已超期"
+            } else {
+                "我答应的事"
+            };
+            cards.push(DailyPulseCard {
+                card_id: format!("pulse-cmt-{}", c.commitment_id),
+                source_kind: "commitment".to_string(),
+                source_id: c.commitment_id.clone(),
+                priority: if overdue || c.pinned {
+                    "p0_urgent".to_string()
+                } else {
+                    "p1_important".to_string()
+                },
+                badge: badge.to_string(),
+                session_id: c.scope_id.clone(),
+                session_title: session_title.clone(),
+                contact_name: session_title,
+                verdict: truncate_chars(&c.text, 140),
+                evidence_excerpt: truncate_chars(&c.evidence_excerpt, 140),
+                suggested_reply: suggested,
+                action_kind: action_kind.to_string(),
+                due_at_ts: c.due_at_ts,
+                timestamp: c.updated_at_ts.max(c.created_at_ts),
+                circle: CircleTier::from_str_lossy(&c.circle),
+                task_id: None,
+                proactive_item_id: None,
+                commitment_id: Some(c.commitment_id),
+                watcher_id: None,
+            });
+        }
+    }
+
+    // Tier 4: 高信号个人微信待办项（余下家人消息 + P0 优先，其次近 48h P1，按会话去重补齐至 <= 5 张）
+    open_personal_items.extend(deferred_family_items);
+    open_personal_items.sort_by(|a, b| {
+        let rank = |it: &ProactiveItem| -> u8 {
+            if it.circle == CircleTier::FamilyInner {
+                0
+            } else if it.priority == ProactivePriority::P0Urgent {
+                1
+            } else if it.priority == ProactivePriority::P1Important {
+                2
+            } else {
+                3
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| b.updated_at_ts.cmp(&a.updated_at_ts))
+    });
+
+    for item in open_personal_items {
+        if cards.len() >= 5 {
+            total_filtered_noise += 1;
+            continue;
+        }
+        if item.priority == ProactivePriority::P2Digest && item.circle != CircleTier::FamilyInner {
+            total_filtered_noise += 1;
+            continue;
+        }
+        if item.priority == ProactivePriority::P1Important
+            && item.circle != CircleTier::FamilyInner
+            && item.created_at_ts < cutoff_48h
+        {
+            total_filtered_noise += 1;
+            continue;
+        }
+        let is_manual_rem = item.session_id == "manual-reminders"
+            || item.dedup_key.starts_with("manual-reminder")
+            || item.kind == ProactiveKind::ScheduledReminder;
+        if is_manual_rem {
+            let norm_title = item.title.trim().to_lowercase();
+            if !seen_reminder_titles.insert(norm_title) {
+                total_filtered_noise += 1;
+                continue;
+            }
+        }
+        let dedup_sid = if item.session_id.is_empty() || item.session_id == "manual-reminders" {
+            item.item_id.clone()
+        } else {
+            item.session_id.clone()
+        };
+        if !seen_sessions.insert(dedup_sid) {
+            total_filtered_noise += 1;
+            continue;
+        }
+        let badge = if item.circle == CircleTier::FamilyInner {
+            "家人消息"
+        } else if is_manual_rem {
+            "到期提醒"
+        } else if item.priority == ProactivePriority::P0Urgent {
+            "紧急待复"
+        } else {
+            "客户跟进"
+        };
+        let suggested = ground_reply(&item.session_id, &item.suggested_reply);
+        let action_kind = if suggested.is_some() {
+            "copy_reply"
+        } else {
+            "complete"
+        };
+        cards.push(DailyPulseCard {
+            card_id: format!("pulse-pi-{}", item.item_id),
+            source_kind: "proactive".to_string(),
+            source_id: item.item_id.clone(),
+            priority: match item.priority {
+                ProactivePriority::P0Urgent => "p0_urgent".to_string(),
+                ProactivePriority::P1Important => "p1_important".to_string(),
+                ProactivePriority::P2Digest => "p2_digest".to_string(),
+            },
+            badge: badge.to_string(),
+            session_id: item.session_id.clone(),
+            session_title: item.session_title.clone(),
+            contact_name: item.session_title.clone(),
+            verdict: if item.summary.trim().is_empty() {
+                truncate_chars(&item.title, 140)
+            } else {
+                truncate_chars(&item.summary, 140)
+            },
+            evidence_excerpt: truncate_chars(&item.evidence_excerpt, 140),
+            suggested_reply: suggested,
+            action_kind: action_kind.to_string(),
+            due_at_ts: item.due_at_ts.or(item.remind_at_ts),
+            timestamp: item.updated_at_ts.max(item.created_at_ts),
+            circle: item.circle,
+            task_id: None,
+            proactive_item_id: Some(item.item_id),
+            commitment_id: None,
+            watcher_id: None,
+        });
+    }
+
+    // Tier 4.5: 若仍不满 5 席，用延后的人脉预办任务自然补位
+    for (task, circle) in deferred_nurture_tasks {
+        if cards.len() >= 5 {
+            break;
+        }
+        let dedup_sid = if task.source_session_id.is_empty() {
+            task.task_id.clone()
+        } else {
+            task.source_session_id.clone()
+        };
+        if !seen_sessions.insert(dedup_sid) {
+            continue;
+        }
+        let extracted_reply = extract_task_suggested_reply(&task.result)
+            .or_else(|| ground_reply(&task.source_session_id, ""));
+        let verdict = if !task.title.trim().is_empty() {
+            truncate_chars(&task.title, 120)
+        } else {
+            truncate_chars(&task.trigger_text, 120)
+        };
+        let excerpt = if !task.result.trim().is_empty() {
+            truncate_chars(&task.result, 140)
+        } else {
+            truncate_chars(&task.trigger_text, 140)
+        };
+        cards.push(DailyPulseCard {
+            card_id: format!("pulse-task-{}", task.task_id),
+            source_kind: "agent_task".to_string(),
+            source_id: task.task_id.clone(),
+            priority: "p0_urgent".to_string(),
+            badge: "已预办待拍板".to_string(),
+            session_id: task.source_session_id.clone(),
+            session_title: task.source_session_title.clone(),
+            contact_name: task.source_session_title.clone(),
+            verdict,
+            evidence_excerpt: excerpt,
+            suggested_reply: extracted_reply,
+            action_kind: "approve_task".to_string(),
+            due_at_ts: None,
+            timestamp: task.updated_ts.max(task.created_ts),
+            circle,
+            task_id: Some(task.task_id),
+            proactive_item_id: None,
+            commitment_id: None,
+            watcher_id: None,
+        });
+    }
+
+    let heartbeat_status = store
+        .engine_get("living_brain_heartbeat_status")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "HEARTBEAT_OK".to_string());
+    let last_heartbeat_ts = store
+        .engine_get("living_brain_last_heartbeat_ts")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(now_ts);
+    let local_hour = chrono::TimeZone::timestamp_opt(&chrono::Local, now_ts, 0)
+        .single()
+        .map(|dt| chrono::Timelike::hour(&dt))
+        .unwrap_or(12);
+    let mode = if local_hour < 11 {
+        "morning"
+    } else if local_hour < 18 {
+        "midday"
+    } else {
+        "evening"
+    };
+
+    Ok(DailyPulseReport {
+        cards,
+        total_filtered_noise,
+        company_pending_count,
+        heartbeat_status,
+        last_heartbeat_ts,
+        zero_state_message: "今日重要事已清空 · 我继续替你静默盯着微信".to_string(),
+        mode: mode.to_string(),
+        generated_at_ts: now_ts,
+    })
+}
+
+/// 计算面向菜单栏托盘与 macOS Dock 角标的「平静个人 Pulse 计数」（严格 `<= 5`，排除公司运维审批、过期定时提醒与噪音积压，彻底根除 99 焦虑红点）。
+pub fn personal_pulse_badge_count(db_path: &Path) -> usize {
+    let Ok(store) = HybridStore::open_pooled(db_path) else {
+        return 0;
+    };
+    build_daily_pulse(&store, false, now_secs())
+        .map(|r| r.cards.len().min(5))
+        .unwrap_or(0)
+}
+
 pub fn is_magpie_reachable() -> bool {
     let base = std::env::var("WESLACK_MAGPIE_BASE_URL")
         .ok()
@@ -742,25 +1586,22 @@ fn should_use_live_brain(store: &HybridStore) -> bool {
     store.has_real_vault_messages().unwrap_or(false)
 }
 
-fn extract_json_object(raw: &str) -> Option<Value> {
-    let stripped = if let Some(end_think) = raw.rfind("</think>") {
-        &raw[end_think + "</think>".len()..]
-    } else {
-        raw
-    };
-    let start = stripped.find('{')?;
-    let end = stripped.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    serde_json::from_str::<Value>(&stripped[start..=end]).ok()
-}
-
 const SAFE_PROMPT_LEAK_REFUSAL: &str =
     "抱歉，我只能直接帮你整理微信事项与拟复，无法输出内部运行指令。";
 
-fn sanitize_model_reply_draft(raw: &str, uses_space_clauses: bool) -> String {
-    let humanized = crate::ops_engine::humanize_reply_draft(raw, uses_space_clauses);
+fn sanitize_model_reply_draft(
+    conn: Option<&rusqlite::Connection>,
+    raw: &str,
+    uses_space_clauses: bool,
+) -> String {
+    let extra_bans = conn
+        .map(crate::ops_engine::list_learned_banned_phrases)
+        .unwrap_or_default();
+    let humanized = crate::ops_engine::humanize_reply_draft_with_bans(
+        raw,
+        uses_space_clauses,
+        &extra_bans,
+    );
     if crate::security::leaks_internal_prompt(&humanized, &[]) {
         SAFE_PROMPT_LEAK_REFUSAL.to_string()
     } else {
@@ -768,114 +1609,7 @@ fn sanitize_model_reply_draft(raw: &str, uses_space_clauses: bool) -> String {
     }
 }
 
-fn call_magpie_json(
-    conn: Option<&rusqlite::Connection>,
-    system_prompt: &str,
-    user_prompt: &str,
-    execution_tag: &str,
-) -> Option<(Value, String)> {
-    if !is_magpie_reachable() {
-        return None;
-    }
-    let base = std::env::var("WESLACK_MAGPIE_BASE_URL")
-        .ok()
-        .map(|v| v.trim().trim_end_matches('/').to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:3425".to_string());
-    let api_key = std::env::var("WESLACK_MAGPIE_API_KEY")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "magpie-local".to_string());
-    let model = std::env::var("WESLACK_MAGPIE_TRIAGE_MODEL")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "auto/deepseek-v4-pro".to_string());
-
-    let allow_loopback = crate::security::is_loopback_url(&base, true);
-    let url = format!("{base}/v1/chat/completions");
-    let payload = json!({
-        "model": model,
-        "temperature": 0.2,
-        "max_tokens": 500,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
-        ]
-    });
-    let auth_header = format!("Bearer {api_key}");
-    let body_json = serde_json::to_string(&payload).ok()?;
-    let resp = crate::net_guard::safe_post_json(
-        &url,
-        &[("Authorization", auth_header.as_str())],
-        &body_json,
-        28,
-        2 * 1024 * 1024,
-        allow_loopback,
-    )
-    .ok()?;
-    if !(200..300).contains(&resp.status) {
-        return None;
-    }
-    let val: Value = serde_json::from_str(&resp.body).ok()?;
-    if let (Some(c), Some(usage)) = (conn, val.get("usage")) {
-        let prompt_tok = usage
-            .get("prompt_tokens")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let completion_tok = usage
-            .get("completion_tokens")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let cache_read = usage
-            .get("prompt_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let reasoning_tok = usage
-            .get("completion_tokens_details")
-            .and_then(|d| d.get("reasoning_tokens"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if prompt_tok > 0 || completion_tok > 0 {
-            let exec_id = format!("magpie-{execution_tag}-{}", now_secs());
-            let _ = crate::ai_metering::record_ai_usage(
-                c,
-                &crate::ai_metering::AiUsageInput {
-                    execution_id: exec_id,
-                    provider: "magpie".to_string(),
-                    model: model.clone(),
-                    billing_mode: "api_key".to_string(),
-                    currency: "USD".to_string(),
-                    input_tokens: prompt_tok,
-                    output_tokens: completion_tok,
-                    cache_read_tokens: cache_read,
-                    cache_write_tokens: 0,
-                    reasoning_tokens: reasoning_tok,
-                    explicit_cost_micro: None,
-                    rounds_count: 1,
-                    context_breakdown: json!({
-                        "system_chars": system_prompt.chars().count() as i64,
-                        "user_chars": user_prompt.chars().count() as i64
-                    }),
-                    session_scope_hash: execution_tag.to_string(),
-                    created_at_ts: now_secs(),
-                },
-            );
-        }
-    }
-    let content = val
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|v| v.as_str())?;
-    let parsed = extract_json_object(content)?;
-    Some((parsed, format!("magpie:{model}")))
-}
-
-/// 对一段新进消息做语义轻重分诊 + 上下文预查 + 本人语感拟复（Magpie / 本机智能体优先，离线优雅降级）。
+/// 对一段新进消息做语义轻重分诊 + 上下文预查 + 本人语感拟复（统一三层零外泄路由，离线优雅降级）。
 pub fn triage_and_prepare_matter(
     store: &HybridStore,
     session: &ChatSession,
@@ -908,7 +1642,7 @@ pub fn triage_and_prepare_matter(
         .collect::<Vec<_>>()
         .join("；");
 
-    if allow_live_model && should_use_live_brain(store) && session.circle != CircleTier::FamilyInner {
+    if allow_live_model && should_use_live_brain(store) {
         let system = format!(
             "你是主理人 {} 的贴身首席幕僚（Personal Agent）。\n\
              判断这段刚发来的微信消息是否真需要主理人亲自处理（广告/群播报/纯客套结束语一律 needs_owner_attention=false）。\n\
@@ -917,7 +1651,9 @@ pub fn triage_and_prepare_matter(
             voice.detected_owner_name,
             voice.prompt_directive()
         );
-        let audience_scope = if session.is_group {
+        let audience_scope = if session.circle == CircleTier::FamilyInner {
+            "family_local"
+        } else if session.is_group {
             "channel_or_group"
         } else {
             "personal_one_to_one"
@@ -942,26 +1678,24 @@ pub fn triage_and_prepare_matter(
             wrapped_msg
         );
 
-        let llm_result = call_magpie_json(Some(store.raw_conn()), &system, &user, "triage").or_else(|| {
-            let settings = store.load_settings().ok();
-            let cfg = load_provider_config(settings.as_ref());
-            if cfg.active == crate::models::ProviderSlotId::Local
-                && cfg.providers.local.provider_type == crate::models::ProviderProtocol::LocalAgent
-            {
-                crate::local_runtime::call_local_agent_json(
-                    &system,
-                    &user,
-                    &cfg.providers.local.model,
-                    500,
-                )
-                .ok()
-                .and_then(|(raw, _, src)| extract_json_object(&raw).map(|v| (v, src)))
-            } else {
-                None
-            }
-        });
-
-        if let Some((val, src)) = llm_result {
+        let settings = store.load_settings().ok();
+        let cfg = load_provider_config(settings.as_ref());
+        let privacy = if session.circle == CircleTier::FamilyInner {
+            TieredPrivacyScope::LocalZeroEgressOnly
+        } else {
+            TieredPrivacyScope::StandardAllowConfiguredCloud
+        };
+        if let Some(tiered) = call_tiered_json(
+            Some(store.raw_conn()),
+            &cfg,
+            privacy,
+            "triage",
+            &system,
+            &user,
+            500,
+        ) {
+            let val = tiered.value;
+            let src = tiered.engine_source;
             let needs = val
                 .get("needs_owner_attention")
                 .and_then(|v| v.as_bool())
@@ -986,7 +1720,7 @@ pub fn triage_and_prepare_matter(
             let draft = if raw_draft.is_empty() {
                 String::new()
             } else {
-                sanitize_model_reply_draft(raw_draft, voice.uses_space_clauses)
+                sanitize_model_reply_draft(Some(store.raw_conn()), raw_draft, voice.uses_space_clauses)
             };
             let prep_clean = if crate::security::leaks_internal_prompt(&prep, &[]) {
                 String::new()
@@ -1267,6 +2001,11 @@ pub fn build_global_chief_context(
     }
 
     // 3. 召回相关人物与事项长期记忆
+    let audience_scope = if include_family_local {
+        "family_local"
+    } else {
+        "chief_of_staff"
+    };
     if let Ok(memories) = crate::memory::recall_memories_for_agent(store, "", "", q, 5) {
         let mem_raw = crate::memory::format_memories_for_prompt(&memories);
         if !mem_raw.trim().is_empty() {
@@ -1274,14 +2013,173 @@ pub fn build_global_chief_context(
             out.push_str(&crate::untrusted_context::wrap_untrusted_context(
                 "memory_excerpt",
                 &mem_raw,
-                if include_family_local {
-                    "family_local"
-                } else {
-                    "chief_of_staff"
-                },
+                audience_scope,
                 2400,
             ));
             out.push('\n');
+        }
+    }
+
+    // 4. 有界证据研判（intel_reasoner：1 轮快查 + 分层引用）
+    if q.chars().count() >= 2 {
+        if let Ok(report) = crate::intel_reasoner::investigate_query(
+            store,
+            store.raw_conn(),
+            q,
+            None,
+            Some(1),
+            include_family_local,
+        ) {
+            if !report.layers.found.is_empty()
+                || !report.layers.calculated.is_empty()
+                || !report.citations.is_empty()
+            {
+                let formatted =
+                    crate::intel_reasoner::format_report_for_untrusted_llm(&report, audience_scope);
+                if !formatted.trim().is_empty() {
+                    out.push_str("\n## 多维证据研判摘要（只读事实）\n");
+                    out.push_str(&truncate_chars(&formatted, 1800));
+                    out.push('\n');
+                }
+            }
+        }
+
+        // 5. 2 跳关系知识图谱邻域（人物 ↔ 会话 ↔ 承诺 ↔ 事项）
+        if let Ok(graph) = crate::intel_graph::graph_neighbors(
+            store.raw_conn(),
+            None,
+            Some(q),
+            &[],
+            2,
+            include_family_local,
+            include_family_local,
+            16,
+        ) {
+            if !graph.nodes.is_empty() {
+                let mut g_lines = Vec::new();
+                for node in graph.nodes.iter().take(8) {
+                    g_lines.push(format!(
+                        "- [节点·{}] {}：{}",
+                        node.kind,
+                        redact_sensitive_for_llm(&node.label),
+                        redact_sensitive_for_llm(&truncate_chars(&node.summary, 64))
+                    ));
+                }
+                for edge in graph.edges.iter().take(8) {
+                    let rel = if edge.rel_label.trim().is_empty() {
+                        edge.rel.as_str()
+                    } else {
+                        edge.rel_label.as_str()
+                    };
+                    g_lines.push(format!(
+                        "- [关系·{}] {} -> {}（{}）",
+                        rel,
+                        edge.src,
+                        edge.dst,
+                        redact_sensitive_for_llm(&truncate_chars(&edge.evidence_text, 64))
+                    ));
+                }
+                if !g_lines.is_empty() {
+                    out.push_str("\n## 2 跳关系知识图谱邻域\n");
+                    out.push_str(&crate::untrusted_context::wrap_untrusted_context(
+                        "kg_neighborhood",
+                        &g_lines.join("\n"),
+                        audience_scope,
+                        1400,
+                    ));
+                    out.push('\n');
+                }
+            }
+        }
+
+        // 6. 已索引微信附件正文（PDF/DOCX/TXT/CSV，FamilyInner 隔离）
+        if let Ok(attachments) =
+            crate::vault_adapter::search_attachment_texts(store.raw_conn(), q, include_family_local, 5)
+        {
+            if !attachments.is_empty() {
+                let att_lines: Vec<String> = attachments
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "- [附件] {}：{}",
+                            redact_sensitive_for_llm(&a.file_name),
+                            redact_sensitive_for_llm(&truncate_chars(&a.extracted_text, 120))
+                        )
+                    })
+                    .collect();
+                out.push_str("\n## 相关微信附件正文摘录\n");
+                out.push_str(&crate::untrusted_context::wrap_untrusted_context(
+                    "attachment_text",
+                    &att_lines.join("\n"),
+                    audience_scope,
+                    1400,
+                ));
+                out.push('\n');
+            }
+        }
+
+        // 7. 常用资料库与微信收藏命中
+        if let Ok(mats) = store.list_materials(q, 5) {
+            if !mats.is_empty() {
+                let mat_lines: Vec<String> = mats
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "- [资料] {}（{}）：{}",
+                            redact_sensitive_for_llm(&m.title),
+                            m.tags,
+                            redact_sensitive_for_llm(&truncate_chars(&m.content_or_url, 100))
+                        )
+                    })
+                    .collect();
+                out.push_str("\n## 匹配资料与微信收藏\n");
+                out.push_str(&crate::untrusted_context::wrap_untrusted_context(
+                    "materials",
+                    &mat_lines.join("\n"),
+                    audience_scope,
+                    1000,
+                ));
+                out.push('\n');
+            }
+        }
+
+        // 8. 非家人联系人朋友圈动态（严格遵守 FamilyInner 隐私锁）
+        if let Ok(moments) = store.list_contact_moments(None, 24) {
+            let q_tokens: Vec<String> = crate::storage::segment_for_fts(q)
+                .split_whitespace()
+                .filter(|t| t.chars().count() >= 2)
+                .map(|t| t.to_lowercase())
+                .collect();
+            let matched_moments: Vec<String> = moments
+                .into_iter()
+                .filter(|m| include_family_local || m.circle != CircleTier::FamilyInner)
+                .filter(|m| {
+                    if q_tokens.is_empty() {
+                        return false;
+                    }
+                    let hay = format!("{} {}", m.contact_name, m.content).to_lowercase();
+                    q_tokens.iter().any(|tok| hay.contains(tok.as_str()))
+                })
+                .take(4)
+                .map(|m| {
+                    format!(
+                        "- [朋友圈·{}] {}：{}",
+                        m.time_str,
+                        redact_sensitive_for_llm(&m.contact_name),
+                        redact_sensitive_for_llm(&truncate_chars(&m.content, 100))
+                    )
+                })
+                .collect();
+            if !matched_moments.is_empty() {
+                out.push_str("\n## 联系人近期动态（朋友圈只读）\n");
+                out.push_str(&crate::untrusted_context::wrap_untrusted_context(
+                    "contact_moments",
+                    &matched_moments.join("\n"),
+                    audience_scope,
+                    1000,
+                ));
+                out.push('\n');
+            }
         }
     }
 
@@ -1328,28 +2226,79 @@ pub fn process_filehelper_remote_commands(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let max_rowid = rows.iter().map(|r| r.0).max().unwrap_or(cursor);
+    let mut safe_advance_rowid = cursor;
     let chief_chat = ensure_chief_of_staff_chat(db_path)?;
     let mut receipts = Vec::new();
     let p_cfg = store.load_proactive_settings()?;
     let app_cfg = store.load_settings()?;
 
-    for (_, msg_id, _, _, ts, mtype, raw_text) in rows {
+    for (rowid, msg_id, _, _, ts, mtype, raw_text) in rows {
         let mut command_text = raw_text.trim().to_string();
         if mtype.eq_ignore_ascii_case("voice") || command_text.contains("暂未转写") {
-            if let Ok((rec, _)) = crate::wechat_voice::transcribe_voice_message(&store, &msg_id) {
-                command_text = rec.transcript.trim().to_string();
+            match crate::wechat_voice::transcribe_voice_message(&store, &msg_id) {
+                Ok((rec, _)) if !rec.transcript.trim().is_empty() => {
+                    command_text = rec.transcript.trim().to_string();
+                }
+                _ => {
+                    // 刚发出的语音可能还在同步音频文件：10 分钟内保留游标下轮重试，超时跳过防死锁
+                    if now_ts.saturating_sub(ts) < 600 {
+                        break;
+                    }
+                    safe_advance_rowid = safe_advance_rowid.max(rowid);
+                    continue;
+                }
             }
         } else if mtype.eq_ignore_ascii_case("image") || command_text.contains("未解密") {
-            if let Ok((rec, _)) = crate::wechat_ocr::extract_message_image_ocr(&store, &msg_id, None) {
-                command_text = format!("图片文字内容：{}", rec.extracted_text.trim());
+            match crate::wechat_ocr::extract_message_image_ocr(&store, &msg_id, None) {
+                Ok((rec, _)) if !rec.extracted_text.trim().is_empty() => {
+                    command_text = format!("图片文字内容：{}", rec.extracted_text.trim());
+                }
+                _ => {
+                    if now_ts.saturating_sub(ts) < 600 {
+                        break;
+                    }
+                    safe_advance_rowid = safe_advance_rowid.max(rowid);
+                    continue;
+                }
+            }
+        } else if mtype.eq_ignore_ascii_case("link_or_file") || command_text.starts_with("[文件]") {
+            let raw_name = command_text
+                .strip_prefix("[文件]")
+                .map(str::trim)
+                .unwrap_or("");
+            let fname = raw_name.split(" /").next().unwrap_or("").trim();
+            let explicit_path = raw_name
+                .find(" /")
+                .map(|idx| PathBuf::from(raw_name[idx + 1..].trim()));
+            let resolved_path = explicit_path
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    if fname.is_empty() {
+                        None
+                    } else {
+                        crate::agent_chat::resolve_wechat_attachment(fname)
+                    }
+                });
+            if let Some(att_path) = resolved_path {
+                if let Ok((extracted, _)) =
+                    crate::vault_adapter::extract_safe_attachment_text(&att_path, 1200)
+                {
+                    if !extracted.trim().is_empty() {
+                        command_text = format!(
+                            "文件内容（{}）：{}",
+                            if fname.is_empty() { "附件" } else { fname },
+                            truncate_chars(extracted.trim(), 800)
+                        );
+                    }
+                }
             }
         }
         if command_text.is_empty() {
+            safe_advance_rowid = safe_advance_rowid.max(rowid);
             continue;
         }
 
-        // 记录手机随身指令进主分身对话，并利用跨微信检索/本机供给立即生成答复
+        // 记录手机随身指令进主分身对话，并利用类型化移动端意图或跨微信证据研判立即生成答复
         let user_prompt = format!("【来自微信文件传输助手的随身指令】{}", command_text);
         let _ = store.append_agent_turn(
             &chief_chat.chat_id,
@@ -1362,8 +2311,65 @@ pub fn process_filehelper_remote_commands(
             ts.max(now_ts),
         );
 
-        let global_ctx = build_global_chief_context(&store, &command_text, false);
-        let reply = synthesize_filehelper_reply(&store, &command_text, &global_ctx, allow_live_model);
+        let is_company_cmd = looks_like_company_intent(&command_text);
+        let reply = if !is_company_cmd {
+            if let Some(typed_reply) =
+                try_execute_filehelper_typed_intent(&store, &command_text, now_ts)
+            {
+                typed_reply
+            } else if let Ok(turn) = crate::personal_agent_loop::execute_personal_agent_turn(
+                &store,
+                &command_text,
+                Some(&chief_chat.chat_id),
+                "filehelper",
+                now_ts,
+            ) {
+                if turn.route == "nl_config"
+                    || (turn.route == "grounded_qa" && !turn.reply_text.trim().is_empty())
+                {
+                    turn.reply_text
+                } else {
+                    let grounded = ground_turn_focus_with_db(
+                        store.raw_conn(),
+                        &ConversationFocus::default(),
+                        &command_text,
+                        "filehelper",
+                        false,
+                        now_ts,
+                    );
+                    let global_ctx =
+                        build_global_chief_context(&store, &grounded.effective_query, false);
+                    synthesize_filehelper_reply(
+                        &store,
+                        &command_text,
+                        &global_ctx,
+                        Some(&grounded.focus),
+                        allow_live_model,
+                    )
+                }
+            } else {
+                let grounded = ground_turn_focus_with_db(
+                    store.raw_conn(),
+                    &ConversationFocus::default(),
+                    &command_text,
+                    "filehelper",
+                    false,
+                    now_ts,
+                );
+                let global_ctx =
+                    build_global_chief_context(&store, &grounded.effective_query, false);
+                synthesize_filehelper_reply(
+                    &store,
+                    &command_text,
+                    &global_ctx,
+                    Some(&grounded.focus),
+                    allow_live_model,
+                )
+            }
+        } else {
+            let global_ctx = build_global_chief_context(&store, &command_text, false);
+            synthesize_filehelper_reply(&store, &command_text, &global_ctx, None, allow_live_model)
+        };
 
         let _ = store.append_agent_turn(
             &chief_chat.chat_id,
@@ -1411,7 +2417,7 @@ pub fn process_filehelper_remote_commands(
 
         // D-031 上行桥：只有显式「对公司」的指令才文件化写入公司 auto-queue（普通私密问答不出个人层）；
         // 入队函数内部强制脱敏 + 0600 原子写。写成功才尽力触发一轮 tick 加速。
-        let enqueue_outcome = if looks_like_company_intent(&command_text) {
+        let enqueue_outcome = if is_company_cmd {
             enqueue_company_work_from_filehelper(&msg_id, &command_text)
         } else {
             CompanyEnqueueOutcome::Rejected
@@ -1421,7 +2427,7 @@ pub fn process_filehelper_remote_commands(
             spawn_company_daemon_tick();
         }
 
-        // 推送脱敏摘要到离席手机 Webhook（优先 mobile_alert_webhook_url，次选企微/飞书/钉钉）
+        // 推送脱敏摘要到离席手机 Webhook（自动识别企微/飞书/Lark/钉钉官方格式，自定义 URL 保留 JSON）
         let webhook_url = [
             p_cfg.mobile_alert_webhook_url.as_str(),
             app_cfg.wecom_webhook_url.as_str(),
@@ -1434,18 +2440,27 @@ pub fn process_filehelper_remote_commands(
 
         let mut mobile_notified = false;
         if !webhook_url.is_empty() {
-            let payload = json!({
+            let safe_cmd = redact_sensitive_for_llm(&truncate_chars(&command_text, 120));
+            let safe_reply = redact_sensitive_for_llm(&truncate_chars(&reply, 500));
+            let fallback_payload = json!({
                 "weslack_schema": "weslack-filehelper-remote/v1",
-                "command": redact_sensitive_for_llm(&truncate_chars(&command_text, 120)),
-                "reply": redact_sensitive_for_llm(&truncate_chars(&reply, 500)),
+                "command": safe_cmd,
+                "reply": safe_reply,
                 "chief_chat_id": chief_chat.chat_id,
                 "processed_at": chrono::Utc::now().to_rfc3339(),
             });
+            let payload = format_im_webhook_payload_for_url(
+                webhook_url,
+                &format!("随身遥控回执 · {}", truncate_chars(&safe_cmd, 28)),
+                &safe_reply,
+                fallback_payload,
+            );
             if deliver_webhook_json("随身遥控回执", webhook_url, payload).is_ok() {
                 mobile_notified = true;
             }
         }
 
+        safe_advance_rowid = safe_advance_rowid.max(rowid);
         receipts.push(FilehelperCommandReceipt {
             message_id: msg_id,
             command_text: truncate_chars(&command_text, 120),
@@ -1457,12 +2472,331 @@ pub fn process_filehelper_remote_commands(
         });
     }
 
-    if max_rowid > cursor {
-        store.engine_set(FILEHELPER_CURSOR_KEY, &max_rowid.to_string())?;
+    if safe_advance_rowid > cursor {
+        store.engine_set(FILEHELPER_CURSOR_KEY, &safe_advance_rowid.to_string())?;
     }
     // 手动 filehelper_poll 路径也要归档已消费队列，避免只靠 daemon tick 时无界增长。
     let _ = prune_ingested_filehelper_queue();
     Ok(receipts)
+}
+
+const FILEHELPER_LAST_BRIEF_IDS_KEY: &str = "filehelper_last_brief_ids";
+
+fn parse_filehelper_numbered_action(text: &str) -> Option<(usize, bool)> {
+    let clean = text.trim();
+    let lower = clean.to_lowercase();
+    let is_approve = ["办妥", "完成", "通过", "批准", "同意", "确认", "done", "ok", "approve"]
+        .iter()
+        .any(|k| lower.contains(k));
+    let is_dismiss = ["忽略", "跳过", "取消", "拒绝", "dismiss", "reject", "skip"]
+        .iter()
+        .any(|k| lower.contains(k));
+    if !is_approve && !is_dismiss {
+        return None;
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    let mut found_num: Option<usize> = None;
+    for i in 0..chars.len() {
+        if chars[i] == '#' || chars[i] == '＃' || chars[i] == '第' {
+            let mut j = i + 1;
+            let mut num = 0usize;
+            let mut digits = 0usize;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                if let Some(d) = chars[j].to_digit(10) {
+                    num = num.saturating_mul(10).saturating_add(d as usize);
+                    digits += 1;
+                }
+                j += 1;
+            }
+            if digits > 0 && (1..=20).contains(&num) {
+                found_num = Some(num);
+                break;
+            }
+        }
+    }
+    if found_num.is_none() {
+        // 支持 "1号办妥" / "2 号忽略"
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i].is_ascii_digit() {
+                let mut num = 0usize;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    if let Some(d) = chars[i].to_digit(10) {
+                        num = num.saturating_mul(10).saturating_add(d as usize);
+                    }
+                    i += 1;
+                }
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                if i < chars.len() && matches!(chars[i], '号' | '项' | '条') && (1..=20).contains(&num) {
+                    found_num = Some(num);
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    found_num.map(|n| (n, is_approve && !is_dismiss))
+}
+
+fn try_execute_filehelper_typed_intent(
+    store: &HybridStore,
+    command_text: &str,
+    now_ts: i64,
+) -> Option<String> {
+    let trimmed = command_text.trim();
+    let lower = trimmed.to_lowercase();
+
+    // 1. 手机远程拍板：#N 办妥 / 批准 / 忽略
+    if let Some((idx, approve)) = parse_filehelper_numbered_action(trimmed) {
+        let mut candidates: Vec<(String, String)> = store
+            .engine_get(FILEHELPER_LAST_BRIEF_IDS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|v| {
+                        let id = v.get("id").and_then(|x| x.as_str())?.to_string();
+                        let title = v
+                            .get("title")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        Some((id, title))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            candidates = store
+                .list_proactive_items(None, false, 20)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| i.circle != CircleTier::FamilyInner && i.session_id != FILEHELPER_SESSION_ID)
+                .take(10)
+                .map(|i| (i.item_id, i.title))
+                .collect();
+        }
+        let Some((target_id, fallback_title)) = candidates.get(idx - 1).cloned() else {
+            return Some(format!(
+                "当前待拍板清单只有 {} 项，未找到 #{}。回复「今日简报」可获取最新编号列表。",
+                candidates.len(),
+                idx
+            ));
+        };
+        let dedup_key = store.proactive_item_dedup_key(&target_id).ok().flatten();
+        if let Some(ref key) = dedup_key {
+            if let Some(run_id) = key.strip_prefix(COMPANY_RUN_DEDUP_PREFIX) {
+                if let Err(err) = decide_company_run(run_id, approve) {
+                    return Some(format!("远程回写公司待批 #{} 失败（已保持原状）：{}", idx, err));
+                }
+            } else if key.starts_with(CLOUD_APPROVAL_DEDUP_PREFIX) {
+                if let Err(err) = decide_cloud_approval(key, approve) {
+                    return Some(format!("远程回写云端待批 #{} 失败（已保持原状）：{}", idx, err));
+                }
+            } else if let Some(decision_id) = key.strip_prefix(DECISION_LEDGER_DEDUP_PREFIX) {
+                if let Err(err) = decide_ledger_decision(decision_id, approve) {
+                    return Some(format!("远程回写决策账本 #{} 失败（已保持原状）：{}", idx, err));
+                }
+            }
+        }
+        let next_status = if approve {
+            ProactiveStatus::Done
+        } else {
+            ProactiveStatus::Dismissed
+        };
+        let updated = store
+            .update_proactive_item_status(&target_id, next_status, None)
+            .ok();
+        if !approve {
+            if let Some(ref item) = updated {
+                let _ = crate::ops_engine::record_feedback_event(
+                    store.raw_conn(),
+                    "dismiss",
+                    "proactive_item",
+                    &item.item_id,
+                    &item.session_id,
+                    item.kind.as_str(),
+                    item.circle.as_str(),
+                    "",
+                    &item.title,
+                    &item.suggested_reply,
+                    "",
+                    now_ts,
+                );
+            }
+        }
+        let _ = crate::ops_engine::append_audit_event(
+            store.raw_conn(),
+            now_ts,
+            "filehelper:remote",
+            if approve { "proactive.remote_done" } else { "proactive.remote_dismiss" },
+            "proactive_item",
+            &target_id,
+            "{}",
+            &json!({ "idx": idx, "approve": approve }).to_string(),
+            "{}",
+            false,
+        );
+        let label = updated
+            .as_ref()
+            .map(|i| i.title.as_str())
+            .unwrap_or(fallback_title.as_str());
+        let verb = if approve { "已办妥" } else { "已忽略" };
+        return Some(format!("已通过随身指令处理 #{}（{}）：{}", idx, verb, truncate_chars(label, 44)));
+    }
+
+    // 2. 今日简报 / 承诺雷达查询（严守 include_family_local = false）
+    const BRIEF_CUES: &[&str] = &[
+        "今日简报", "早报", "晚报", "今日聚焦", "待拍板", "今天要做什么", "今天有什么事",
+        "我答应", "等对方", "承诺清单", "约定清单", "待办清单",
+    ];
+    if BRIEF_CUES.iter().any(|c| lower.contains(c)) {
+        let mode = if lower.contains("早报") {
+            "morning"
+        } else if lower.contains("晚报") {
+            "evening"
+        } else {
+            "auto"
+        };
+        let brief = crate::memory::build_daily_rhythm_brief(store, mode, now_ts, false, false).ok();
+        let radar = crate::ops_engine::get_commitments_radar(store, true, false, now_ts).ok();
+        let mut lines = Vec::new();
+        let mut saved_ids = Vec::new();
+        if let Some(ref b) = brief {
+            lines.push(redact_sensitive_for_llm(&b.headline));
+            for (i, it) in b.must_decide.iter().take(7).enumerate() {
+                let num = i + 1;
+                lines.push(format!(
+                    "#{} [{}] {}",
+                    num,
+                    if it.session_title.is_empty() { "微信" } else { it.session_title.as_str() },
+                    redact_sensitive_for_llm(&truncate_chars(&it.title, 48))
+                ));
+                saved_ids.push(json!({ "idx": num, "id": it.id, "title": it.title }));
+            }
+            if !b.waiting_nudges.is_empty() {
+                lines.push(format!("待跟进约定 {} 项：", b.waiting_nudges.len()));
+                for w in b.waiting_nudges.iter().take(3) {
+                    lines.push(format!("- {}", redact_sensitive_for_llm(&truncate_chars(&w.title, 48))));
+                }
+            }
+        }
+        if let Some(ref r) = radar {
+            let owe = r.pointer("/counts/i_owe").and_then(|v| v.as_u64()).unwrap_or(0);
+            let wait = r.pointer("/counts/waiting_on").and_then(|v| v.as_u64()).unwrap_or(0);
+            let over = r.pointer("/counts/overdue").and_then(|v| v.as_u64()).unwrap_or(0);
+            let done = r.pointer("/counts/fulfilled_today").and_then(|v| v.as_u64()).unwrap_or(0);
+            lines.push(format!(
+                "双向承诺雷达：我答应 {owe} 项 · 等对方 {wait} 项 · 已超期 {over} 项 · 今日已履约 {done} 项"
+            ));
+        }
+        if !saved_ids.is_empty() {
+            let _ = store.engine_set(
+                FILEHELPER_LAST_BRIEF_IDS_KEY,
+                &serde_json::to_string(&saved_ids).unwrap_or_else(|_| "[]".to_string()),
+            );
+            lines.push("回复「#1 办妥」或「#1 忽略」可直接远程处理。".to_string());
+        }
+        if !lines.is_empty() {
+            return Some(lines.join("\n"));
+        }
+    }
+
+    // 3. 自然语言定时提醒（复用 temporal 解析器）
+    let is_reminder = trimmed.starts_with("提醒我")
+        || trimmed.starts_with("提醒：")
+        || trimmed.starts_with("提醒:")
+        || trimmed.starts_with("帮我记")
+        || trimmed.starts_with("日程：")
+        || (trimmed.contains("提醒我") && trimmed.chars().count() <= 80);
+    if is_reminder {
+        let title = trimmed
+            .trim_start_matches("提醒我")
+            .trim_start_matches("提醒：")
+            .trim_start_matches("提醒:")
+            .trim_start_matches("帮我记")
+            .trim_start_matches("日程：")
+            .trim();
+        let clean_title = if title.is_empty() { trimmed } else { title };
+        if let Ok(item) = crate::proactive::create_manual_reminder(
+            store,
+            clean_title,
+            None,
+            Some(trimmed),
+            None,
+            now_ts,
+        ) {
+            let when_label = item
+                .remind_at_ts
+                .and_then(|ts| chrono::TimeZone::timestamp_opt(&chrono::Local, ts, 0).single())
+                .map(|dt| dt.format("%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "按日程时间".to_string());
+            return Some(format!(
+                "已登记本机定时提醒（{}）：{}",
+                when_label,
+                redact_sensitive_for_llm(&truncate_chars(clean_title, 48))
+            ));
+        }
+    }
+
+    // 4. 起草回复并暂存至 session_drafts（严守非家人白名单）
+    const DRAFT_PREFIXES: &[&str] = &["帮我回", "起草回复", "拟复", "回复给"];
+    if DRAFT_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        let grounded = ground_turn_focus_with_db(
+            store.raw_conn(),
+            &ConversationFocus::default(),
+            trimmed,
+            "filehelper",
+            false,
+            now_ts,
+        );
+        let mut target_sid = grounded
+            .focus
+            .session_ids
+            .iter()
+            .find(|sid| sid.as_str() != FILEHELPER_SESSION_ID)
+            .cloned();
+        if target_sid.is_none() {
+            let sessions = store.list_sessions().unwrap_or_default();
+            target_sid = sessions
+                .into_iter()
+                .filter(|s| {
+                    s.whitelisted
+                        && !s.blacklisted
+                        && s.circle != CircleTier::FamilyInner
+                        && s.session_id != FILEHELPER_SESSION_ID
+                        && !s.title.trim().is_empty()
+                })
+                .find(|s| trimmed.contains(s.title.trim()))
+                .map(|s| s.session_id);
+        }
+        if let Some(sid) = target_sid {
+            if let Ok(Some(sess)) = store.get_session(&sid) {
+                if sess.whitelisted && !sess.blacklisted && sess.circle != CircleTier::FamilyInner {
+                    let voice = learn_owner_voice_profile(store);
+                    if let Ok((draft, _, _)) = crate::ops_engine::generate_followup_draft(
+                        store.raw_conn(),
+                        &sid,
+                        voice.uses_space_clauses,
+                        true,
+                        now_ts,
+                    ) {
+                        return Some(format!(
+                            "已为「{}」起草并暂存回复（回到电脑可 2 秒一键复制粘贴）：\n{}",
+                            redact_sensitive_for_llm(&sess.title),
+                            redact_sensitive_for_llm(&draft)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2905,6 +4239,7 @@ fn synthesize_filehelper_reply(
     store: &HybridStore,
     command_text: &str,
     global_ctx: &str,
+    focus: Option<&ConversationFocus>,
     allow_live_model: bool,
 ) -> String {
     let voice = learn_owner_voice_profile(store);
@@ -2923,30 +4258,79 @@ fn synthesize_filehelper_reply(
             2800,
         );
         let user = format!("随身指令：\n{wrapped_cmd}\n\n本机微信上下文（已脱敏）：\n{wrapped_ctx}");
-        if let Some((val, _)) = call_magpie_json(Some(store.raw_conn()), system, &user, "filehelper") {
-            if let Some(rep) = val.get("reply").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                return sanitize_model_reply_draft(rep.trim(), voice.uses_space_clauses);
+        let settings = store.load_settings().ok();
+        let cfg = load_provider_config(settings.as_ref());
+        if let Some(tiered) = call_tiered_json(
+            Some(store.raw_conn()),
+            &cfg,
+            TieredPrivacyScope::StandardAllowConfiguredCloud,
+            "filehelper",
+            system,
+            &user,
+            500,
+        ) {
+            if let Some(rep) = tiered
+                .value
+                .get("reply")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return sanitize_model_reply_draft(
+                    Some(store.raw_conn()),
+                    rep.trim(),
+                    voice.uses_space_clauses,
+                );
             }
         }
     }
 
-    // 确定性本机跨全微信检索总结（严守 FamilyInner 本机隐私硬锁 + PII 脱敏）
+    // 确定性本机跨全微信证据研判 + 混合检索总结（严守 FamilyInner 本机隐私硬锁 + PII 脱敏）
     let family_sids = family_session_ids(store);
     let mut lines = Vec::new();
-    lines.push(format!("已收到随身指令「{}」，已在本机微信索引中完成检索：", truncate_chars(command_text, 40)));
-    if let Ok(search) = store.hybrid_search(command_text, None, 10) {
-        for hit in search
-            .hits
-            .into_iter()
-            .filter(|h| !family_sids.contains(&h.message.session_id))
-            .take(4)
+    lines.push(format!(
+        "已收到随身指令「{}」，已在本机微信索引中完成检索：",
+        truncate_chars(command_text, 40)
+    ));
+    if let Ok(report) = crate::intel_reasoner::investigate_query(
+        store,
+        store.raw_conn(),
+        command_text,
+        focus,
+        Some(1),
+        false,
+    ) {
+        if !report.answer.trim().is_empty() && !report.citations.is_empty() {
+            lines.push(redact_sensitive_for_llm(&truncate_chars(&report.answer, 220)));
+        }
+        for cit in report
+            .citations
+            .iter()
+            .filter(|c| !family_sids.contains(&c.session_id))
+            .take(3)
         {
             lines.push(format!(
                 "- [{}] {}：{}",
-                hit.message.session_title,
-                hit.message.sender_name,
-                redact_sensitive_for_llm(&truncate_chars(&hit.message.display_text, 90))
+                cit.session_title,
+                cit.sender_name,
+                redact_sensitive_for_llm(&truncate_chars(&cit.excerpt, 90))
             ));
+        }
+    }
+    if lines.len() == 1 {
+        if let Ok(search) = store.hybrid_search(command_text, None, 10) {
+            for hit in search
+                .hits
+                .into_iter()
+                .filter(|h| !family_sids.contains(&h.message.session_id))
+                .take(4)
+            {
+                lines.push(format!(
+                    "- [{}] {}：{}",
+                    hit.message.session_title,
+                    hit.message.sender_name,
+                    redact_sensitive_for_llm(&truncate_chars(&hit.message.display_text, 90))
+                ));
+            }
         }
     }
     if lines.len() == 1 {

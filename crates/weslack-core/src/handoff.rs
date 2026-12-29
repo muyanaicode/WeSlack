@@ -336,6 +336,149 @@ pub fn stage_agent_handoff(
     }
 }
 
+/// 多文件 2 秒回传增强版（绝对零模拟按键、严守红线 #1）：
+/// - 支持一次性装填/定位最多 12 个产出文件（`file_paths`）；
+/// - 传入 `db_path` + `session_id` 时自动记录 `audit_events`（含 `FamilyInner` 脱敏保护），
+///   并在 `copy_reply` / `bundle_handoff` 完成后清理对应会话已暂存的 `session_drafts`。
+pub fn stage_agent_handoff_multi(
+    db_path: Option<&Path>,
+    session_id: Option<&str>,
+    mode: &str,
+    text: Option<&str>,
+    file_paths: &[String],
+    activate_wechat: bool,
+) -> Result<Value> {
+    let skip_native = std::env::var("WESLACK_NO_OSASCRIPT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let mut canonical_files: Vec<String> = Vec::new();
+    for raw in file_paths.iter().take(12) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        if p.exists() && p.is_file() {
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let s = canon.to_string_lossy().to_string();
+            if !canonical_files.iter().any(|x| x == &s) {
+                canonical_files.push(s);
+            }
+        }
+    }
+
+    let mut result = if mode == "bundle_handoff" && canonical_files.len() > 1 {
+        let body = text.unwrap_or("").trim();
+        let mut reply_copied = false;
+        let mut revealed_count = 0usize;
+        #[cfg(target_os = "macos")]
+        if !skip_native {
+            for f in &canonical_files {
+                if let Ok(st) = Command::new("open").arg("-R").arg(f).status() {
+                    if st.success() {
+                        revealed_count += 1;
+                    }
+                }
+            }
+            if !body.is_empty() {
+                if let Ok(mut child) = Command::new("pbcopy")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(body.as_bytes());
+                    }
+                    if let Ok(st) = child.wait() {
+                        reply_copied = st.success();
+                    }
+                }
+            }
+            if activate_wechat {
+                let _ = Command::new("open").args(["-a", "WeChat"]).status();
+            }
+        }
+        json!({
+            "mode": "bundle_handoff",
+            "staged_text": body,
+            "file_path": canonical_files.first().cloned(),
+            "staged_files": canonical_files,
+            "file_count": canonical_files.len(),
+            "reply_copied": reply_copied,
+            "file_revealed": revealed_count > 0,
+            "revealed_count": revealed_count,
+            "native_applied": reply_copied || revealed_count > 0,
+            "wechat_activated": activate_wechat && !skip_native,
+            "hint": format!(
+                "已复制建议回复并定位 {} 个产出文件，切回微信按 Cmd+V 发送并拖入附件即可",
+                canonical_files.len()
+            )
+        })
+    } else {
+        let first_file = canonical_files.first().map(String::as_str);
+        let mut val = stage_agent_handoff(mode, text, first_file, activate_wechat)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("staged_files".to_string(), json!(canonical_files));
+            obj.insert("file_count".to_string(), json!(canonical_files.len()));
+        }
+        val
+    };
+
+    // 可选审计与暂存草稿清理（零阻塞、严守 FamilyInner 脱敏）
+    let mut draft_cleared = false;
+    let mut audit_recorded = false;
+    if let (Some(db), Some(sid_raw)) = (db_path, session_id) {
+        let sid = sid_raw.trim();
+        if !sid.is_empty() {
+            if let Ok(store) = crate::storage::HybridStore::open_pooled(db) {
+                let is_family = store
+                    .get_session(sid)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.circle == crate::models::CircleTier::FamilyInner)
+                    .unwrap_or(false);
+                if matches!(mode, "copy_reply" | "bundle_handoff") {
+                    if crate::ops_engine::clear_session_draft(store.raw_conn(), sid).is_ok() {
+                        draft_cleared = true;
+                    }
+                }
+                let now_ts = Utc::now().timestamp();
+                let after_summary = json!({
+                    "mode": mode,
+                    "has_text": text.map(|t| !t.trim().is_empty()).unwrap_or(false),
+                    "file_count": canonical_files.len(),
+                    "draft_cleared": draft_cleared
+                })
+                .to_string();
+                if crate::ops_engine::append_audit_event(
+                    store.raw_conn(),
+                    now_ts,
+                    "owner",
+                    &format!("handoff:{mode}"),
+                    "session",
+                    sid,
+                    "{}",
+                    &after_summary,
+                    "{}",
+                    is_family,
+                )
+                .is_ok()
+                {
+                    audit_recorded = true;
+                }
+            }
+        }
+    }
+
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("draft_cleared".to_string(), json!(draft_cleared));
+        obj.insert("audit_recorded".to_string(), json!(audit_recorded));
+    }
+    Ok(result)
+}
+
 fn escape_ics_text(input: &str) -> String {
     input
         .replace('\\', "\\\\")

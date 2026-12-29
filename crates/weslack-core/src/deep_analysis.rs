@@ -137,17 +137,22 @@ pub fn call_configured_chat_json_with_usage(
                     "请先在模型设置中填写本机槽位的模型名称".into(),
                 ));
             }
+            let effective_prompt = if crate::provider_config::is_magpie_proxy_url(&slot.base_url) {
+                redact_sensitive_for_llm(redacted_user_prompt)
+            } else {
+                redacted_user_prompt.to_string()
+            };
             let (content, truncated, usage) = match slot.provider_type {
                 ProviderProtocol::Ollama => call_ollama_chat(
                     system_prompt,
-                    redacted_user_prompt,
+                    &effective_prompt,
                     &slot.base_url,
                     &slot.model,
                     max_tokens,
                 )?,
                 ProviderProtocol::Openai => call_openai_chat(
                     system_prompt,
-                    redacted_user_prompt,
+                    &effective_prompt,
                     &slot.base_url,
                     &slot.model,
                     None,
@@ -176,17 +181,18 @@ pub fn call_configured_chat_json_with_usage(
                 ProviderSlotId::Local => "local",
             };
             let api_key = resolve_slot_api_key(slot);
+            let safe_prompt = redact_sensitive_for_llm(redacted_user_prompt);
             let (content, truncated, usage) = match slot.provider_type {
                 ProviderProtocol::Ollama => call_ollama_chat(
                     system_prompt,
-                    redacted_user_prompt,
+                    &safe_prompt,
                     &slot.base_url,
                     &slot.model,
                     max_tokens,
                 )?,
                 ProviderProtocol::Openai => call_openai_chat(
                     system_prompt,
-                    redacted_user_prompt,
+                    &safe_prompt,
                     &slot.base_url,
                     &slot.model,
                     api_key.as_deref(),
@@ -920,8 +926,7 @@ pub fn analyze_text_with_usage(
     let clean_chat: String = chat.trim().chars().take(200).collect();
 
     let cfg = load_provider_config(Some(settings));
-    let (chat_for_model, redacted_for_model) = if cfg.active == ProviderSlotId::Local
-        && cfg.providers.local.provider_type != ProviderProtocol::LocalAgent
+    let (chat_for_model, redacted_for_model) = if !crate::provider_config::slot_leaves_computer(&cfg)
     {
         (clean_chat.clone(), trimmed_text.to_string())
     } else {

@@ -49,15 +49,24 @@ const SCAN_WINDOW_SECS: i64 = 1800;
 const MAX_EVENTS_PER_TICK: usize = 50;
 
 /// 从白名单会话的新消息中识别业务事件，合并同类，生成待处理事件列表。
+/// 使用独立命名空间游标 `events:<session_id>`，绝不覆盖 `proactive.rs` 的会话主游标。
 pub fn scan_business_events(store: &HybridStore, now_ts: i64) -> Result<Vec<EventRecord>> {
     let sessions = store.list_sessions()?;
+    let owner_identities = crate::personal_brain::resolve_owner_identities(store);
     let mut events = Vec::new();
 
-    for session in sessions.iter().filter(|s| s.whitelisted && !s.blacklisted) {
+    for session in sessions.iter().filter(|s| {
+        s.whitelisted
+            && !s.blacklisted
+            && s.session_id != "filehelper"
+            && s.session_id != "paste-archive"
+            && s.circle != crate::models::CircleTier::CommunityRadar
+    }) {
         if events.len() >= MAX_EVENTS_PER_TICK {
             break;
         }
-        let cursor = store.get_ingestion_cursor(&session.session_id)?;
+        let cursor_key = format!("events:{}", session.session_id);
+        let cursor = store.get_ingestion_cursor(&cursor_key)?;
         let since_ts = cursor.as_ref().map(|(ts, _)| *ts).unwrap_or(now_ts - SCAN_WINDOW_SECS);
         let messages = store.get_session_messages_since(&session.session_id, since_ts, 200)?;
 
@@ -65,8 +74,6 @@ pub fn scan_business_events(store: &HybridStore, now_ts: i64) -> Result<Vec<Even
             continue;
         }
 
-        let settings = store.load_settings()?;
-        let user_aliases = &settings.current_user_aliases;
         let mut max_ts = since_ts;
         let mut max_id = cursor.map(|(_, id)| id).unwrap_or_default();
 
@@ -77,7 +84,7 @@ pub fn scan_business_events(store: &HybridStore, now_ts: i64) -> Result<Vec<Even
                 continue;
             }
             let text = msg.display_text.trim();
-            if text.is_empty() {
+            if text.is_empty() || crate::personal_brain::is_noise_or_closing_text(text) {
                 continue;
             }
             if now_ts - msg.timestamp > 86400 {
@@ -87,7 +94,11 @@ pub fn scan_business_events(store: &HybridStore, now_ts: i64) -> Result<Vec<Even
                 max_ts = msg.timestamp;
                 max_id = msg.message_id.clone();
             }
-            let is_self = is_self_message(msg, user_aliases);
+            let is_self = crate::personal_brain::is_owner_speaker(
+                &msg.sender_id,
+                &msg.sender_name,
+                &owner_identities,
+            );
 
             // 主题分类：承诺 / 截止 / 待回复 / 报价 / 文档 / 风险
             let (event_type, _priority) = classify_event(text, is_self);
@@ -147,23 +158,11 @@ pub fn scan_business_events(store: &HybridStore, now_ts: i64) -> Result<Vec<Even
         }
 
         if max_ts > since_ts {
-            store.set_ingestion_cursor(&session.session_id, "events", max_ts, &max_id)?;
+            store.set_ingestion_cursor(&cursor_key, "events", max_ts, &max_id)?;
         }
     }
 
     Ok(events)
-}
-
-fn is_self_message(msg: &crate::models::NormalizedMessage, aliases: &[String]) -> bool {
-    let sid_lower = msg.sender_id.trim().to_lowercase();
-    let name_trimmed = msg.sender_name.trim();
-    if sid_lower == "self" || sid_lower == "me" || name_trimmed == "我" || name_trimmed == "本人" {
-        return true;
-    }
-    aliases.iter().any(|alias| {
-        let clean = alias.trim().trim_start_matches('@');
-        !clean.is_empty() && clean != "我" && name_trimmed == clean
-    })
 }
 
 fn classify_event(text: &str, is_self: bool) -> (Option<&str>, ProactivePriority) {

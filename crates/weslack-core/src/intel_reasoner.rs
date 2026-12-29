@@ -213,23 +213,23 @@ fn is_owner_actor(sender_id: &str, sender_name: &str, owners: &HashSet<String>) 
     (!sid.is_empty() && owners.contains(&sid)) || (!sname.is_empty() && owners.contains(&sname))
 }
 
-fn has_chinese_negation_before(text: &str, match_byte_start: usize) -> bool {
+pub fn has_chinese_negation_before(text: &str, match_byte_start: usize) -> bool {
     let prefix = text.get(..match_byte_start).unwrap_or("");
     let tail: String = prefix
         .chars()
         .rev()
-        .take(4)
+        .take(5)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
         .collect();
     const NEGATIONS: &[&str] = &[
-        "不用", "别", "先不", "暂时不", "暂不", "取消", "已搞定", "不需要", "无需", "算了",
+        "不用", "别", "先不", "暂时不", "暂不", "取消", "已搞定", "不需要", "无需", "算了", "不用了",
     ];
     NEGATIONS.iter().any(|neg| tail.contains(neg))
 }
 
-fn scan_negation_guarded_intents(text: &str) -> Vec<(&'static str, String)> {
+pub fn scan_negation_guarded_intents(text: &str) -> Vec<(&'static str, String)> {
     static PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         let specs = [
@@ -419,7 +419,9 @@ fn load_commitments_rows(
     } else {
         return Ok((true, Vec::new()));
     };
-    let title_col = if cols.contains("title") {
+    let title_col = if cols.contains("text") {
+        "text"
+    } else if cols.contains("title") {
         "title"
     } else if cols.contains("summary") {
         "summary"
@@ -430,27 +432,43 @@ fn load_commitments_rows(
     };
     let sess_expr = if cols.contains("session_id") {
         "COALESCE(c.session_id, '')"
+    } else if cols.contains("scope_kind") && cols.contains("scope_id") {
+        "CASE WHEN c.scope_kind = 'session' THEN COALESCE(c.scope_id, '') ELSE '' END"
     } else {
         "''"
     };
     let status_expr = if cols.contains("status") {
-        "COALESCE(c.status, 'open')"
+        "COALESCE(c.status, 'active')"
     } else {
-        "'open'"
+        "'active'"
+    };
+    let waiting_expr = if cols.contains("waiting_on") {
+        "COALESCE(c.waiting_on, 'owner')"
+    } else {
+        "'owner'"
     };
     let circle_expr = if cols.contains("circle") {
         "COALESCE(c.circle, 'customer_delivery')"
     } else {
         "'customer_delivery'"
     };
-    let ts_expr = if cols.contains("due_at_ts") {
+    let ts_expr = if cols.contains("due_at_ts") && cols.contains("updated_at_ts") {
+        "COALESCE(c.due_at_ts, c.updated_at_ts, c.created_at_ts, 0)"
+    } else if cols.contains("due_at_ts") {
         "COALESCE(c.due_at_ts, 0)"
+    } else if cols.contains("updated_at_ts") {
+        "COALESCE(c.updated_at_ts, 0)"
     } else if cols.contains("created_ts") {
         "COALESCE(c.created_ts, 0)"
     } else if cols.contains("created_at_ts") {
         "COALESCE(c.created_at_ts, 0)"
     } else {
         "0"
+    };
+    let due_expr = if cols.contains("due_at_ts") {
+        "c.due_at_ts"
+    } else {
+        "NULL"
     };
     let fam_clause = if include_family {
         "1 = 1".to_string()
@@ -462,8 +480,10 @@ fn load_commitments_rows(
                 CAST(c.{title_col} AS TEXT) AS ctitle,
                 {sess_expr} AS csid,
                 {status_expr} AS cstatus,
+                {waiting_expr} AS cwaiting,
                 {circle_expr} AS c_circle,
                 {ts_expr} AS cts,
+                {due_expr} AS cdue,
                 COALESCE(s.whitelisted, 0) AS s_wl,
                 COALESCE(s.blacklisted, 0) AS s_bl
          FROM commitments c
@@ -481,12 +501,14 @@ fn load_commitments_rows(
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
-            r.get::<_, i64>(5)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, Option<i64>>(7)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (cid, title, sid, status, circle, ts) = row?;
+        let (cid, title, sid, status, waiting_on, circle, ts, due_at_ts) = row?;
         if let Some(filter) = session_filter {
             if !sid.is_empty() && !filter.contains(&sid) {
                 continue;
@@ -500,8 +522,10 @@ fn load_commitments_rows(
             "title": title,
             "session_id": sid,
             "status": status,
+            "waiting_on": waiting_on,
             "circle": circle,
-            "timestamp": ts
+            "timestamp": ts,
+            "due_at_ts": due_at_ts
         }));
     }
     Ok((true, out))
@@ -901,9 +925,15 @@ pub fn build_entity_journey(
         for c in commitments {
             let cid = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
             let title = c.get("title").and_then(Value::as_str).unwrap_or("").to_string();
-            let status = c.get("status").and_then(Value::as_str).unwrap_or("open");
+            let status = c.get("status").and_then(Value::as_str).unwrap_or("active");
+            let waiting_on = c.get("waiting_on").and_then(Value::as_str).unwrap_or("owner");
             let sid = c.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
             let ts = c.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+            let wait_zh = match waiting_on {
+                "counterparty" => "等对方",
+                "external" => "等外部",
+                _ => "我答应",
+            };
             events.push(JourneyEventItem {
                 kind: format!("commitment_{status}"),
                 timestamp: ts,
@@ -911,9 +941,9 @@ pub fn build_entity_journey(
                 source_id: cid,
                 session_id: sid,
                 title,
-                detail: format!("状态：{status}"),
+                detail: format!("{wait_zh} · 状态：{status}"),
                 actor: "承诺账本".to_string(),
-                is_owner: false,
+                is_owner: waiting_on == "owner",
             });
         }
     }
@@ -1453,8 +1483,13 @@ pub fn investigate_query(
                         layers.calculated.push(format!("命中 {} 条可见承诺记录", rows.len()));
                         for r in rows.iter().take(4) {
                             let t = r.get("title").and_then(Value::as_str).unwrap_or("");
-                            let st = r.get("status").and_then(Value::as_str).unwrap_or("open");
-                            layers.found.push(format!("[承诺·{st}] {}", truncate_chars(t, 80)));
+                            let st = r.get("status").and_then(Value::as_str).unwrap_or("active");
+                            let wait = match r.get("waiting_on").and_then(Value::as_str).unwrap_or("owner") {
+                                "counterparty" => "等对方",
+                                "external" => "等外部",
+                                _ => "我答应",
+                            };
+                            layers.found.push(format!("[承诺·{wait}·{st}] {}", truncate_chars(t, 80)));
                         }
                     }
                 }

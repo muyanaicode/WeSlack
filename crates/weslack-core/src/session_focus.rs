@@ -281,6 +281,234 @@ pub fn ground_turn_focus(
     }
 }
 
+fn db_table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        rusqlite::params![table],
+        |_| Ok(true),
+    )
+    .ok()
+    .unwrap_or(false)
+}
+
+/// 从自然中文提问中自动识别命中本机长期记忆或白名单会话的实体与会话锚点（无需强制输入 `@`）。
+/// 严格执行 `include_family` 与 `whitelisted = 1 AND blacklisted = 0` 隐私硬闸。
+fn auto_resolve_query_anchors(
+    conn: &rusqlite::Connection,
+    query: &str,
+    include_family: bool,
+) -> (Vec<String>, Vec<String>, Option<String>) {
+    let q_lower = query.trim().to_lowercase();
+    if q_lower.chars().count() < 2 {
+        return (Vec::new(), Vec::new(), None);
+    }
+
+    let mut entities: Vec<String> = Vec::new();
+    let mut sessions: Vec<String> = Vec::new();
+    let mut active_kind: Option<String> = None;
+
+    // 1. 优先匹配可见长期记忆档案标题（按长度降序优先长名，避免短词误撞）
+    if db_table_exists(conn, "memory_profiles") {
+        let fam_clause = if include_family {
+            "1 = 1"
+        } else {
+            "circle != 'family_inner'"
+        };
+        let sql = format!(
+            "SELECT kind, title, linked_session_ids_json
+             FROM memory_profiles
+             WHERE {fam_clause}
+             ORDER BY pinned DESC, LENGTH(title) DESC, updated_ts DESC
+             LIMIT 250"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (kind, title, linked_json) = row;
+                    let t_clean = title.trim();
+                    if t_clean.chars().count() < 2 {
+                        continue;
+                    }
+                    if q_lower.contains(&t_clean.to_lowercase()) {
+                        if !entities.iter().any(|e| e == t_clean) && entities.len() < 3 {
+                            entities.push(t_clean.to_string());
+                        }
+                        if active_kind.is_none() {
+                            active_kind = Some(kind);
+                        }
+                        if let Ok(sids) = serde_json::from_str::<Vec<String>>(&linked_json) {
+                            for sid in sids {
+                                if !sid.trim().is_empty()
+                                    && !sessions.iter().any(|s| s == &sid)
+                                    && sessions.len() < 6
+                                {
+                                    sessions.push(sid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 补充匹配白名单会话标题
+    if db_table_exists(conn, "sessions") {
+        let fam_clause = if include_family {
+            "1 = 1"
+        } else {
+            "circle != 'family_inner'"
+        };
+        let sql = format!(
+            "SELECT session_id, title
+             FROM sessions
+             WHERE whitelisted = 1 AND blacklisted = 0 AND ({fam_clause})
+             ORDER BY LENGTH(title) DESC, last_active_ts DESC
+             LIMIT 250"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    let (sid, title) = row;
+                    let t_clean = title.trim();
+                    if t_clean.chars().count() < 2 {
+                        continue;
+                    }
+                    if q_lower.contains(&t_clean.to_lowercase()) {
+                        if !entities.iter().any(|e| e == t_clean) && entities.len() < 3 {
+                            entities.push(t_clean.to_string());
+                        }
+                        if !sessions.iter().any(|s| s == &sid) && sessions.len() < 6 {
+                            sessions.push(sid);
+                        }
+                        if active_kind.is_none() {
+                            active_kind = Some("session".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 二次兜底：若标题未直接子串命中，用中文切段词调 resolve_entity 精确消歧
+    if entities.is_empty() {
+        for raw_seg in query.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '，' | '。' | '、' | '？' | '?' | '！' | '!' | '：' | ':' | ',' | ';' | '；' | '的' | '和' | '跟'
+                )
+        }) {
+            let seg = raw_seg.trim();
+            if !(2..=12).contains(&seg.chars().count()) {
+                continue;
+            }
+            if let Ok(resolved) = crate::intel_reasoner::resolve_entity(conn, seg, include_family) {
+                let status = resolved
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                if status != "unknown" && status != "ambiguous" {
+                    if let Some(lbl) = resolved
+                        .pointer("/selected/label")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        if !entities.iter().any(|e| e == lbl) && entities.len() < 3 {
+                            entities.push(lbl.to_string());
+                        }
+                    }
+                    if let Some(arr) = resolved
+                        .pointer("/selected/session_ids")
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        for sid in arr.iter().filter_map(serde_json::Value::as_str) {
+                            if !sid.trim().is_empty()
+                                && !sessions.iter().any(|s| s == sid)
+                                && sessions.len() < 6
+                            {
+                                sessions.push(sid.to_string());
+                            }
+                        }
+                    }
+                    if active_kind.is_none() {
+                        active_kind = Some(status.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 仅保留确实已授权白名单且满足 include_family 的 session_ids
+    if !sessions.is_empty() && db_table_exists(conn, "sessions") {
+        let fam_clause = if include_family {
+            "1 = 1"
+        } else {
+            "circle != 'family_inner'"
+        };
+        let mut verified = Vec::new();
+        for sid in sessions {
+            let sql = format!(
+                "SELECT 1 FROM sessions WHERE session_id = ?1 AND whitelisted = 1 AND blacklisted = 0 AND ({fam_clause}) LIMIT 1"
+            );
+            let ok = conn
+                .query_row(&sql, rusqlite::params![sid], |_| Ok(true))
+                .ok()
+                .unwrap_or(false);
+            if ok {
+                verified.push(sid);
+            }
+        }
+        sessions = verified;
+    }
+
+    (entities, sessions, active_kind)
+}
+
+/// 带真实库实体消歧的多轮对话焦点接地：
+/// - 保留 `ground_turn_focus` 全部受众指纹/TTL/显式 `@` `#` 规则；
+/// - 普通中文新问题（无需 `@` 符号）也能自动回填 `entity_ids` 与白名单 `session_ids`，
+///   确保下一轮「他上次报价多少」精准延续真实实体而非粗暴拼句。
+pub fn ground_turn_focus_with_db(
+    conn: &rusqlite::Connection,
+    prev: &ConversationFocus,
+    query: &str,
+    audience_fp: &str,
+    include_family: bool,
+    now_ts: i64,
+) -> GroundedQuery {
+    let mut grounded = ground_turn_focus(prev, query, audience_fp, now_ts);
+    let explicit_reset = grounded.focus_reset_reason.as_deref() == Some("explicit_reset");
+    if !explicit_reset && grounded.focus.entity_ids.is_empty() && grounded.mode != FocusMode::FollowUp {
+        let (entities, sessions, kind_opt) = auto_resolve_query_anchors(conn, query, include_family);
+        if !entities.is_empty() {
+            grounded.focus.entity_ids = entities;
+            grounded.focus.session_ids = sessions;
+            if kind_opt.is_some() {
+                grounded.focus.active_kind = kind_opt;
+            }
+        }
+    } else if grounded.mode == FocusMode::ExplicitPin && grounded.focus.session_ids.is_empty() {
+        let (_, sessions, _) = auto_resolve_query_anchors(
+            conn,
+            &grounded.focus.entity_ids.join(" "),
+            include_family,
+        );
+        if !sessions.is_empty() {
+            grounded.focus.session_ids = sessions;
+        }
+    }
+    grounded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

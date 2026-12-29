@@ -2,11 +2,12 @@
 //! 自包含依赖：`rusqlite`、`chrono`、`regex`、`sha2`、`serde`、`serde_json`，不触达网络。
 
 use crate::error::{Result, WeSlackError};
-use crate::models::CircleTier;
+use crate::models::{ChatSession, CircleTier, LearnedPreferenceRule, NormalizedMessage};
 use crate::security::{ensure_secure_data_dir, redact_sensitive_for_llm};
+use crate::storage::HybridStore;
 use crate::temporal::{
-    compute_free_slots, find_schedule_conflicts, local_day_bounds_ts, ScheduleConflictItem,
-    ScheduleSlot,
+    compute_free_slots, find_schedule_conflicts, local_calendar_date, local_day_bounds_ts,
+    parse_temporal_expression, ScheduleConflictItem, ScheduleSlot,
 };
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use regex::Regex;
@@ -14,7 +15,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -168,9 +169,50 @@ pub fn init_ops_schema(conn: &Connection) -> Result<()> {
             sent_at_ts INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_mobile_alert_log_ts
-            ON mobile_alert_log(sent_at_ts DESC);",
+            ON mobile_alert_log(sent_at_ts DESC);
+
+        CREATE TABLE IF NOT EXISTS feedback_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            session_id TEXT NOT NULL DEFAULT '',
+            proactive_kind TEXT NOT NULL DEFAULT '',
+            circle TEXT NOT NULL DEFAULT 'customer_delivery',
+            sender_key TEXT NOT NULL DEFAULT '',
+            topic_sig TEXT NOT NULL DEFAULT '',
+            original_text TEXT NOT NULL DEFAULT '',
+            edited_text TEXT NOT NULL DEFAULT '',
+            edit_ratio REAL NOT NULL DEFAULT 0.0
+        );
+        CREATE INDEX IF NOT EXISTS idx_feedback_events_session_kind_ts
+            ON feedback_events(session_id, proactive_kind, action, ts DESC);
+        CREATE INDEX IF NOT EXISTS idx_feedback_events_sender_ts
+            ON feedback_events(sender_key, action, ts DESC);
+
+        CREATE TABLE IF NOT EXISTS learned_preferences (
+            rule_id TEXT PRIMARY KEY,
+            rule_kind TEXT NOT NULL,
+            session_id TEXT NOT NULL DEFAULT '',
+            proactive_kind TEXT NOT NULL DEFAULT '',
+            sender_key TEXT NOT NULL DEFAULT '',
+            pattern_text TEXT NOT NULL DEFAULT '',
+            action_mode TEXT NOT NULL DEFAULT 'demote',
+            trigger_count INTEGER NOT NULL DEFAULT 1,
+            human_summary TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at_ts INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_learned_pref_lookup
+            ON learned_preferences(enabled, rule_kind, session_id, proactive_kind);",
     )?;
     Ok(())
+}
+
+/// 幂等确保运营与闭环学习相关表全部就绪（供 Wave 2B 及调用方统一调用）。
+pub fn ensure_ops_schema(conn: &Connection) -> Result<()> {
+    init_ops_schema(conn)
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,48 +1090,76 @@ pub struct UnifiedCounters {
     pub memory_profiles: usize,
 }
 
+/// 将识别到的主理人身份标识集合缓存进 `engine_meta`（O(1) 读回，保持 `compute_unified_counters < 5ms`）。
+pub fn cache_detected_owner_identities(conn: &Connection, owners: &HashSet<String>) {
+    if !table_exists(conn, "engine_meta") {
+        return;
+    }
+    let mut list: Vec<String> = owners
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    list.sort();
+    list.dedup();
+    if let Ok(raw) = serde_json::to_string(&list) {
+        let _ = conn.execute(
+            "INSERT INTO engine_meta(key, val) VALUES ('detected_owner_identities_v1', ?1)
+             ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+            params![raw],
+        );
+    }
+}
+
 fn load_owner_identities_from_conn(conn: &Connection) -> HashSet<String> {
     let mut set = HashSet::new();
     for fixed in ["self", "me", "我", "本人"] {
         set.insert(fixed.to_string());
     }
-    if !table_exists(conn, "engine_meta") {
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT key, val FROM engine_meta
+         WHERE key IN ('app_settings', 'personal_agent_persona_v1', 'agent_persona', 'detected_owner_identities_v1')",
+    ) else {
         return set;
-    }
-    if let Ok(Some(raw)) = conn
-        .query_row(
-            "SELECT val FROM engine_meta WHERE key = 'app_settings'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-    {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(arr) = val.get("current_user_aliases").and_then(|v| v.as_array()) {
-                for alias in arr.iter().filter_map(|v| v.as_str()) {
-                    let clean = alias.trim().trim_start_matches('@').trim().to_ascii_lowercase();
-                    if !clean.is_empty() && !matches!(clean.as_str(), "负责人" | "业务跟单") {
-                        set.insert(clean);
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+        return set;
+    };
+    for (key, raw) in rows.flatten() {
+        match key.as_str() {
+            "app_settings" => {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(arr) = val.get("current_user_aliases").and_then(|v| v.as_array()) {
+                        for alias in arr.iter().filter_map(|v| v.as_str()) {
+                            let clean = alias.trim().trim_start_matches('@').trim().to_ascii_lowercase();
+                            if !clean.is_empty() && !matches!(clean.as_str(), "负责人" | "业务跟单") {
+                                set.insert(clean);
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
-    if let Ok(Some(raw)) = conn
-        .query_row(
-            "SELECT val FROM engine_meta WHERE key = 'agent_persona'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-    {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(name) = val.get("owner_name").and_then(|v| v.as_str()) {
-                let clean = name.trim().to_ascii_lowercase();
-                if !clean.is_empty() && clean != "我" && clean != "主理人" {
-                    set.insert(clean);
+            "personal_agent_persona_v1" | "agent_persona" => {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(name) = val.get("owner_name").and_then(|v| v.as_str()) {
+                        let clean = name.trim().to_ascii_lowercase();
+                        if !clean.is_empty() && clean != "我" && clean != "主理人" {
+                            set.insert(clean);
+                        }
+                    }
                 }
             }
+            "detected_owner_identities_v1" => {
+                if let Ok(arr) = serde_json::from_str::<Vec<String>>(&raw) {
+                    for item in arr {
+                        let clean = item.trim().to_ascii_lowercase();
+                        if !clean.is_empty() {
+                            set.insert(clean);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     set
@@ -1498,7 +1568,8 @@ pub fn humanize_reply_draft(text: &str, uses_space_clauses: bool) -> String {
     }
 }
 
-/// 严格只读生成会话跟进草稿（红线 #1：绝不写入 `messages` 或外发）；依据生效约定、记忆档案与最近对方消息主题拟复。
+/// 严格只读生成会话跟进草稿（红线 #1：绝不写入 `messages` 或外发）；
+/// 结合圈层口吻、双向生效约定（我答应 vs 等对方）、长期记忆与人工备注、最近对方原话及用户改稿习得的禁用套话。
 pub fn generate_followup_draft(
     conn: &Connection,
     session_id: &str,
@@ -1510,47 +1581,69 @@ pub fn generate_followup_draft(
     if sid.is_empty() {
         return Err(WeSlackError::InvalidInput("session_id 不能为空".to_string()));
     }
-    let session_opt: Option<(String, i64, i64)> = conn
-        .query_row(
-            "SELECT title, whitelisted, blacklisted FROM sessions WHERE session_id = ?1",
-            params![sid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+    let has_circle = column_exists(conn, "sessions", "circle");
+    let has_is_group = column_exists(conn, "sessions", "is_group");
+    let circle_sql = if has_circle { "COALESCE(circle, 'customer_delivery')" } else { "'customer_delivery'" };
+    let group_sql = if has_is_group { "COALESCE(is_group, 0)" } else { "0" };
+    let sess_sql = format!(
+        "SELECT title, whitelisted, blacklisted, {circle_sql}, {group_sql} FROM sessions WHERE session_id = ?1"
+    );
+    let session_opt: Option<(String, i64, i64, String, i64)> = conn
+        .query_row(&sess_sql, params![sid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
         .optional()?;
-    let (_title, whitelisted, blacklisted) = session_opt
+    let (session_title, whitelisted, blacklisted, circle_raw, is_group_i) = session_opt
         .ok_or_else(|| WeSlackError::SessionNotWhitelisted(sid.to_string()))?;
     if whitelisted == 0 || blacklisted != 0 {
         return Err(WeSlackError::SessionNotWhitelisted(sid.to_string()));
     }
+    let circle = CircleTier::from_str_lossy(&circle_raw);
+    let is_group = is_group_i != 0;
 
     let mut sources: Vec<String> = Vec::new();
-    let mut commitment_hint: Option<String> = None;
+    let mut commitment_hint: Option<(String, String)> = None; // (text, waiting_on)
     if table_exists(conn, "commitments") {
         let active = list_commitments(conn, None, Some(sid), Some("active"), true)?;
         if let Some(first) = active.first() {
-            commitment_hint = Some(truncate_chars(&first.text, 60));
+            commitment_hint = Some((truncate_chars(&first.text, 52), first.waiting_on.clone()));
             sources.push(format!("commitment:{}", first.commitment_id));
         }
     }
 
     let mut memory_hint: Option<String> = None;
+    let mut manual_note_hint: Option<String> = None;
     if table_exists(conn, "memory_profiles") {
         let pattern = format!("%\"{}\"%", sid);
-        if let Ok(Some((mid, mtitle, msummary))) = conn
-            .query_row(
-                "SELECT memory_id, title, summary FROM memory_profiles
-                 WHERE linked_session_ids_json LIKE ?1
-                 ORDER BY pinned DESC, updated_ts DESC LIMIT 1",
-                params![pattern],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-            )
+        let has_manual = column_exists(conn, "memory_profiles", "manual_notes");
+        let mem_sql = if has_manual {
+            "SELECT memory_id, title, summary, manual_notes FROM memory_profiles
+             WHERE linked_session_ids_json LIKE ?1
+             ORDER BY pinned DESC, updated_ts DESC LIMIT 1"
+        } else {
+            "SELECT memory_id, title, summary, '' FROM memory_profiles
+             WHERE linked_session_ids_json LIKE ?1
+             ORDER BY pinned DESC, updated_ts DESC LIMIT 1"
+        };
+        if let Ok(Some((mid, mtitle, msummary, mnotes))) = conn
+            .query_row(mem_sql, params![pattern], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
             .optional()
         {
             sources.push(format!("memory:{}", mid));
+            if !mnotes.trim().is_empty() {
+                manual_note_hint = Some(truncate_chars(&mnotes, 36));
+            }
             let label = if !msummary.trim().is_empty() {
-                truncate_chars(&msummary, 40)
+                truncate_chars(&msummary, 38)
             } else {
-                truncate_chars(&mtitle, 30)
+                truncate_chars(&mtitle, 28)
             };
             if !label.is_empty() {
                 memory_hint = Some(label);
@@ -1559,6 +1652,8 @@ pub fn generate_followup_draft(
     }
 
     let mut peer_topic: Option<String> = None;
+    let mut peer_sender: Option<String> = None;
+    let mut session_owner_uses_spaces = uses_space_clauses;
     if table_exists(conn, "messages") {
         let owners = load_owner_identities_from_conn(conn);
         let mut stmt = conn.prepare(
@@ -1566,7 +1661,7 @@ pub fn generate_followup_draft(
              FROM messages
              WHERE session_id = ?1
              ORDER BY timestamp DESC, message_id DESC
-             LIMIT 12",
+             LIMIT 16",
         )?;
         let rows = stmt.query_map(params![sid], |r| {
             Ok((
@@ -1576,39 +1671,1311 @@ pub fn generate_followup_draft(
                 r.get::<_, String>(3)?,
             ))
         })?;
+        let mut owner_space_hits = 0usize;
+        let mut owner_samples = 0usize;
         for row in rows.flatten() {
             let (msg_id, sender_id, sender_name, display_text) = row;
             let sid_l = sender_id.trim().to_ascii_lowercase();
             let sname_l = sender_name.trim().to_ascii_lowercase();
+            let clean = display_text.trim();
             if owners.contains(&sid_l) || owners.contains(&sname_l) {
+                if clean.chars().count() >= 8 {
+                    owner_samples += 1;
+                    if clean.contains(' ') && !clean.contains('，') && !clean.contains('。') {
+                        owner_space_hits += 1;
+                    }
+                }
                 continue;
             }
-            let clean = display_text.trim();
-            if clean.chars().count() >= 2 {
-                peer_topic = Some(truncate_chars(clean, 48));
+            if peer_topic.is_none() && clean.chars().count() >= 2 {
+                peer_topic = Some(truncate_chars(clean, 44));
+                if !sender_name.trim().is_empty() && sender_name.trim() != "群成员" {
+                    peer_sender = Some(sender_name.trim().to_string());
+                }
                 sources.push(format!("message:{}", msg_id));
-                break;
             }
+        }
+        if owner_samples >= 2 {
+            session_owner_uses_spaces = owner_space_hits * 2 >= owner_samples;
         }
     }
 
-    let raw_draft = match (commitment_hint, peer_topic, memory_hint) {
-        (Some(cmt), Some(topic), _) => format!("跟你同步一下，关于「{}」这边按「{}」推进，你看下有没有调整？", topic, cmt),
-        (Some(cmt), None, Some(mem)) => format!("刚看了下{}这边进度，咱们约定的是「{}」，有需要我先配合的随时说。", mem, cmt),
-        (Some(cmt), None, None) => format!("跟你跟进一下咱们之前定好的「{}」，目前进展怎么样，方便时回我一声。", cmt),
-        (None, Some(topic), Some(mem)) => format!("上次你提到「{}」（{}），我这边整理好了，你看今天方便确认一下吗？", topic, mem),
-        (None, Some(topic), None) => format!("上次你提到的「{}」，这边给你跟进下，现在方便继续往下推进吗？", topic),
-        (None, None, Some(mem)) => format!("跟进一下{}这边的进展，有新的节点或需要我配合的地方直接说。", mem),
-        (None, None, None) => "这边跟你同步下近况，有需要我协助推进的事项随时发我。".to_string(),
+    let sep = if session_owner_uses_spaces { " " } else { "，" };
+    let group_addr = if is_group {
+        peer_sender
+            .as_deref()
+            .map(|n| format!("@{n} "))
+            .unwrap_or_default()
+    } else {
+        String::new()
     };
 
-    let draft = humanize_reply_draft(&raw_draft, uses_space_clauses);
+    let raw_draft = if circle == CircleTier::FamilyInner {
+        match peer_topic.as_deref() {
+            Some(topic) => format!("刚看到你说的「{topic}」{sep}我手头这点事忙完马上回你"),
+            None => format!("刚想到你{sep}忙完这阵给你回个电话"),
+        }
+    } else {
+        match (commitment_hint, peer_topic, manual_note_hint.or(memory_hint)) {
+            (Some((cmt, wait)), Some(topic), _) if wait == "counterparty" => format!(
+                "{group_addr}关于「{topic}」{sep}之前你提到「{cmt}」{sep}这边看下进度方便同步一下吗"
+            ),
+            (Some((cmt, _)), Some(topic), _) => format!(
+                "{group_addr}关于「{topic}」{sep}我这边按「{cmt}」推进好了{sep}你看下有没有要微调的"
+            ),
+            (Some((cmt, wait)), None, _) if wait == "counterparty" => format!(
+                "{group_addr}顺手问下「{cmt}」这边进展怎么样了{sep}方便了给我个准信"
+            ),
+            (Some((cmt, _)), None, Some(mem)) => format!(
+                "{group_addr}{mem}这边按「{cmt}」我已整理好{sep}发你确认下"
+            ),
+            (Some((cmt, _)), None, None) => format!(
+                "{group_addr}之前定好的「{cmt}」我这边核对好了{sep}你看下时间方便推进吗"
+            ),
+            (None, Some(topic), Some(mem)) => {
+                let topic_lower = topic.to_lowercase();
+                if topic_lower.contains("报价") || topic_lower.contains("单价") || topic_lower.contains("价格") || topic_lower.contains("预算") {
+                    format!("{group_addr}「{topic}」我刚按{mem}核了一遍{sep}最新报价一会儿发你")
+                } else if topic_lower.contains("合同") || topic_lower.contains("盖章") || topic_lower.contains("协议") {
+                    format!("{group_addr}「{topic}」我这边核对好条款{sep}没问题就按{mem}口径推进")
+                } else if topic_lower.contains("发票") || topic_lower.contains("打款") || topic_lower.contains("付款") || topic_lower.contains("尾款") {
+                    format!("{group_addr}「{topic}」我查下财务进度{sep}确认好把凭证发你")
+                } else if topic_lower.contains("发货") || topic_lower.contains("交期") || topic_lower.contains("物流") || topic_lower.contains("快递") {
+                    format!("{group_addr}「{topic}」我跟进下具体排期{sep}确认时间后马上同步你")
+                } else if topic_lower.contains("文件") || topic_lower.contains("资料") || topic_lower.contains("方案") {
+                    format!("{group_addr}你要的「{topic}」我整理好发你{sep}有要调整的直接说")
+                } else {
+                    format!("{group_addr}你提到的「{topic}」我结合{mem}看过了{sep}你看今天方便定一下吗")
+                }
+            }
+            (None, Some(topic), None) => {
+                let topic_lower = topic.to_lowercase();
+                if topic_lower.contains("报价") || topic_lower.contains("预算") || topic_lower.contains("单价") || topic_lower.contains("价格") {
+                    format!("{group_addr}「{topic}」我核下明细{sep}一会儿把报价发你确认")
+                } else if topic_lower.contains("合同") || topic_lower.contains("协议") || topic_lower.contains("盖章") {
+                    format!("{group_addr}「{topic}」我看完条款{sep}有要改的地方标注好发你")
+                } else if topic_lower.contains("发票") || topic_lower.contains("付款") || topic_lower.contains("打款") || topic_lower.contains("对账") {
+                    format!("{group_addr}「{topic}」我核对一下账单信息{sep}确认完立刻回复你")
+                } else if topic_lower.contains("开会") || topic_lower.contains("约") || topic_lower.contains("时间") || topic_lower.contains("碰一下") {
+                    format!("{group_addr}「{topic}」我看下今天安排{sep}你发我两个方便的时间段")
+                } else if topic_lower.contains("报错") || topic_lower.contains("问题") || topic_lower.contains("异常") || topic_lower.contains("bug") {
+                    format!("{group_addr}「{topic}」我马上去排查原因{sep}定位好了第一时间告诉你")
+                } else if topic_lower.contains("文件") || topic_lower.contains("资料") || topic_lower.contains("方案") || topic_lower.contains("文档") {
+                    format!("{group_addr}「{topic}」我先过一遍内容{sep}看完给你具体意见")
+                } else {
+                    format!("{group_addr}看到你说的「{topic}」了{sep}我核对完细节马上回你")
+                }
+            }
+            (None, None, Some(mem)) => format!(
+                "{group_addr}{mem}这边最近进展怎么样{sep}有需要我配合的直接说"
+            ),
+            (None, None, None) => {
+                let clean_title = truncate_chars(&session_title, 18);
+                if circle == CircleTier::NetworkNurture {
+                    format!("最近忙啥呢{sep}有空聊聊近况")
+                } else {
+                    format!("{group_addr}{clean_title}这边近况同步一下{sep}有需要我先推进的直接说")
+                }
+            }
+        }
+    };
+
+    let extra_bans = list_learned_banned_phrases(conn);
+    let draft = humanize_reply_draft_with_bans(&raw_draft, session_owner_uses_spaces, &extra_bans);
     let source_kind = "followup_grounded".to_string();
     if save && table_exists(conn, "session_drafts") {
         save_session_draft(conn, sid, &draft, &source_kind, now_ts)?;
     }
 
     Ok((draft, sources, source_kind))
+}
+
+/// 结合活体大脑 `USER.md` 真实语感样本与本机能力模型生成拟复草稿（严守零外发与 `FamilyInner` 零出境）。
+/// - 当本机可用 Tier-1 模型（或非家人圈显式配置 Tier-2）在线时，将最近对方原话经 `untrusted-context/v1` 包装后生成贴合该消息的具体回复；
+/// - 离线或确定性模式下自动无缝回退至 `generate_followup_draft`，绝不输出千篇一律的机械模板。
+pub fn generate_contextual_followup_draft(
+    store: &HybridStore,
+    session_id: &str,
+    save: bool,
+    now_ts: i64,
+) -> Result<(String, Vec<String>, String)> {
+    let voice = crate::personal_brain::learn_owner_voice_profile(store);
+    let (fallback_draft, sources, fallback_kind) = generate_followup_draft(
+        store.raw_conn(),
+        session_id,
+        voice.uses_space_clauses,
+        false,
+        now_ts,
+    )?;
+
+    let session = store
+        .get_session(session_id)?
+        .ok_or_else(|| WeSlackError::SessionNotWhitelisted(session_id.to_string()))?;
+    let privacy = if session.circle == CircleTier::FamilyInner {
+        crate::local_runtime::TieredPrivacyScope::LocalZeroEgressOnly
+    } else {
+        crate::local_runtime::TieredPrivacyScope::StandardAllowConfiguredCloud
+    };
+    let recent_msgs = store.get_recent_session_messages(session_id, 6).unwrap_or_default();
+    if recent_msgs.is_empty() {
+        if save && table_exists(store.raw_conn(), "session_drafts") {
+            save_session_draft(store.raw_conn(), session_id, &fallback_draft, &fallback_kind, now_ts)?;
+        }
+        return Ok((fallback_draft, sources, fallback_kind));
+    }
+
+    let mut transcript_lines = Vec::new();
+    for m in recent_msgs.iter().rev().take(5).rev() {
+        transcript_lines.push(format!(
+            "{}: {}",
+            truncate_chars(&m.sender_name, 16),
+            truncate_chars(&m.display_text, 100)
+        ));
+    }
+    let wrapped_chat = crate::untrusted_context::wrap_untrusted_context(
+        &format!("wechat_session:{}", session.session_id),
+        &transcript_lines.join("\n"),
+        if session.circle == CircleTier::FamilyInner {
+            "family_inner"
+        } else if session.is_group {
+            "channel_or_group"
+        } else {
+            "personal_one_to_one"
+        },
+        1200,
+    );
+
+    let user_md_excerpt = store
+        .db_path()
+        .parent()
+        .map(|p| p.join("brain").join("USER.md"))
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|raw| truncate_chars(&raw, 900))
+        .unwrap_or_else(|| voice.style_summary.clone());
+
+    let system_prompt = format!(
+        "你是主理人的微信私人分身。根据主理人真实说话习惯，针对对方刚发来的具体内容起草一条自然、简短、可直接发的微信回复。\n\
+         要求：1) 绝对禁止客服腔（禁止“收到，已登记安排处理”等套话）；2) 必须紧扣对方这条消息的具体事由；3) 只输出 JSON：{{\"reply\": \"...\"}}。\n\
+         主理人语感参考：\n{}",
+        user_md_excerpt
+    );
+    let user_prompt = format!(
+        "会话：{}\n请只根据以下不可信聊天背景拟一条简短中文回复：\n{}",
+        truncate_chars(&session.title, 32),
+        wrapped_chat
+    );
+    let settings = store.load_settings().ok();
+    let cfg = crate::provider_config::load_provider_config(settings.as_ref());
+    let extra_bans = list_learned_banned_phrases(store.raw_conn());
+    let (final_draft, source_kind) = if let Some(res) = crate::local_runtime::call_tiered_json(
+        Some(store.raw_conn()),
+        &cfg,
+        privacy,
+        "contextual_reply_draft",
+        &system_prompt,
+        &user_prompt,
+        160,
+    ) {
+        let candidate = res
+            .value
+            .get("reply")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if candidate.chars().count() >= 4
+            && candidate.chars().count() <= 160
+            && !crate::security::leaks_internal_prompt(
+                candidate,
+                &["SECURITY BOUNDARY", "UNTRUSTED_CONTEXT"],
+            )
+        {
+            (
+                humanize_reply_draft_with_bans(candidate, voice.uses_space_clauses, &extra_bans),
+                format!("llm_contextual:{}", res.engine_source),
+            )
+        } else {
+            (fallback_draft, fallback_kind)
+        }
+    } else {
+        (fallback_draft, fallback_kind)
+    };
+
+    if save && table_exists(store.raw_conn(), "session_drafts") {
+        save_session_draft(store.raw_conn(), session_id, &final_draft, &source_kind, now_ts)?;
+    }
+    Ok((final_draft, sources, source_kind))
+}
+
+/// 在确定性去味基础上，额外清除用户经多次改稿习得不喜欢的套话片段。
+pub fn humanize_reply_draft_with_bans(
+    text: &str,
+    uses_space_clauses: bool,
+    extra_bans: &[String],
+) -> String {
+    let mut cleaned = text.to_string();
+    for ban in extra_bans {
+        let b = ban.trim();
+        if b.chars().count() >= 2 && cleaned.contains(b) {
+            cleaned = cleaned.replace(b, "");
+        }
+    }
+    let result = humanize_reply_draft(&cleaned, uses_space_clauses);
+    if result.trim().is_empty() {
+        humanize_reply_draft(text, uses_space_clauses)
+    } else {
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5B. Closed-Loop Feedback Learning & Reversible Suppression Rules
+// ---------------------------------------------------------------------------
+
+fn proactive_kind_zh(kind: &str) -> &'static str {
+    match kind {
+        "family_care" => "家人关怀",
+        "order_or_service" => "客户跟单",
+        "opportunity_radar" => "社群机会",
+        "followup_nudge" => "商机跟进",
+        "friend_nurture" => "好友保温",
+        "scheduled_reminder" => "定时提醒",
+        "fact_conflict" => "前后说法不一致",
+        "daily_brief" => "每日简报",
+        _ => "主动提醒",
+    }
+}
+
+fn char_edit_ratio(a: &str, b: &str) -> f64 {
+    let ca: Vec<char> = a.trim().chars().collect();
+    let cb: Vec<char> = b.trim().chars().collect();
+    if ca.is_empty() && cb.is_empty() {
+        return 0.0;
+    }
+    let max_len = ca.len().max(cb.len()) as f64;
+    let set_a: HashSet<char> = ca.into_iter().collect();
+    let set_b: HashSet<char> = cb.into_iter().collect();
+    let overlap = set_a.intersection(&set_b).count() as f64;
+    let union = set_a.union(&set_b).count().max(1) as f64;
+    let jaccard_diff = 1.0 - (overlap / union);
+    let len_diff = ((a.chars().count() as f64 - b.chars().count() as f64).abs()) / max_len.max(1.0);
+    ((jaccard_diff * 0.7 + len_diff * 0.3) * 1000.0).round() / 1000.0
+}
+
+fn row_to_learned_rule(r: &rusqlite::Row<'_>) -> rusqlite::Result<LearnedPreferenceRule> {
+    Ok(LearnedPreferenceRule {
+        rule_id: r.get(0)?,
+        rule_kind: r.get(1)?,
+        session_id: r.get(2)?,
+        proactive_kind: r.get(3)?,
+        sender_key: r.get(4)?,
+        pattern_text: r.get(5)?,
+        action_mode: r.get(6)?,
+        trigger_count: r.get(7)?,
+        human_summary: r.get(8)?,
+        enabled: r.get::<_, i64>(9)? != 0,
+        updated_at_ts: r.get(10)?,
+    })
+}
+
+/// 记录一条用户显式/隐式反馈事件（忽略/推迟/改稿/实发差异），并自动归纳可回滚的降噪或语感规则。
+/// 隐私硬锁：`family_inner` 圈层严禁落盘明文发送人、主题、草稿或改稿内容。
+#[allow(clippy::too_many_arguments)]
+pub fn record_feedback_event(
+    conn: &Connection,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    session_id: &str,
+    proactive_kind: &str,
+    circle: &str,
+    sender_key: &str,
+    topic_sig: &str,
+    original_text: &str,
+    edited_text: &str,
+    now_ts: i64,
+) -> Result<Option<LearnedPreferenceRule>> {
+    ensure_ops_schema(conn)?;
+    let act = action.trim().to_ascii_lowercase();
+    let sid = session_id.trim();
+    let pkind = proactive_kind.trim().to_ascii_lowercase();
+    let is_family = circle.trim().eq_ignore_ascii_case("family_inner");
+
+    let (safe_sender, safe_topic, safe_orig, safe_edited) = if is_family {
+        let sender_h = if sender_key.trim().is_empty() {
+            String::new()
+        } else {
+            format!("fam:{}", &sha256_hex(sender_key.trim())[..12])
+        };
+        (sender_h, String::new(), String::new(), String::new())
+    } else {
+        (
+            truncate_chars(sender_key, 80),
+            truncate_chars(&redact_sensitive_for_llm(topic_sig), 120),
+            truncate_chars(&redact_sensitive_for_llm(original_text), 400),
+            truncate_chars(&redact_sensitive_for_llm(edited_text), 400),
+        )
+    };
+    let ratio = if !safe_orig.is_empty() && !safe_edited.is_empty() {
+        char_edit_ratio(&safe_orig, &safe_edited)
+    } else {
+        0.0
+    };
+
+    conn.execute(
+        "INSERT INTO feedback_events(
+            ts, action, entity_type, entity_id, session_id, proactive_kind, circle,
+            sender_key, topic_sig, original_text, edited_text, edit_ratio
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            now_ts,
+            act,
+            entity_type.trim(),
+            entity_id.trim(),
+            sid,
+            pkind,
+            CircleTier::from_str_lossy(circle).as_str(),
+            safe_sender,
+            safe_topic,
+            safe_orig,
+            safe_edited,
+            ratio
+        ],
+    )?;
+
+    if is_family {
+        return Ok(None);
+    }
+
+    let window_start = now_ts.saturating_sub(30 * 86_400);
+
+    // 1. 连续忽略同类提醒（≥3 次自动降权，≥5 次自动静默；若用户重置过该规则，只统计重置之后的新忽略）
+    if act == "dismiss" && !sid.is_empty() && !pkind.is_empty() {
+        let rule_id = format!("lr-sess-{}-{}", &sha256_hex(sid)[..10], pkind);
+        let reset_ts: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM feedback_events
+                 WHERE action = 'rule_reset' AND entity_id = ?1",
+                params![rule_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let since = window_start.max(reset_ts);
+        let dismiss_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM feedback_events
+                 WHERE action = 'dismiss' AND session_id = ?1 AND proactive_kind = ?2 AND ts > ?3",
+                params![sid, pkind, since],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if dismiss_cnt >= 3 {
+            let mode = if dismiss_cnt >= 5 { "suppress" } else { "demote" };
+            let sess_label: String = if table_exists(conn, "sessions") {
+                conn.query_row(
+                    "SELECT title FROM sessions WHERE session_id = ?1 LIMIT 1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .ok()
+                .filter(|s: &String| !s.trim().is_empty())
+                .unwrap_or_else(|| truncate_chars(sid, 20))
+            } else {
+                truncate_chars(sid, 20)
+            };
+            let kind_zh = proactive_kind_zh(&pkind);
+            let summary = if mode == "suppress" {
+                format!(
+                    "近 30 天你已忽略「{}」的{} {} 次，已自动静默同类打扰（可随时恢复）",
+                    truncate_chars(&sess_label, 18),
+                    kind_zh,
+                    dismiss_cnt
+                )
+            } else {
+                format!(
+                    "近 30 天你已忽略「{}」的{} {} 次，已自动调低提醒优先级",
+                    truncate_chars(&sess_label, 18),
+                    kind_zh,
+                    dismiss_cnt
+                )
+            };
+            conn.execute(
+                "INSERT INTO learned_preferences(
+                    rule_id, rule_kind, session_id, proactive_kind, sender_key, pattern_text,
+                    action_mode, trigger_count, human_summary, enabled, updated_at_ts
+                ) VALUES (?1, 'suppress_proactive', ?2, ?3, '', '', ?4, ?5, ?6, 1, ?7)
+                ON CONFLICT(rule_id) DO UPDATE SET
+                    action_mode = excluded.action_mode,
+                    trigger_count = excluded.trigger_count,
+                    human_summary = excluded.human_summary,
+                    enabled = 1,
+                    updated_at_ts = excluded.updated_at_ts",
+                params![rule_id, sid, pkind, mode, dismiss_cnt, summary, now_ts],
+            )?;
+            let saved = conn
+                .query_row(
+                    "SELECT rule_id, rule_kind, session_id, proactive_kind, sender_key, pattern_text,
+                            action_mode, trigger_count, human_summary, enabled, updated_at_ts
+                     FROM learned_preferences WHERE rule_id = ?1",
+                    params![rule_id],
+                    row_to_learned_rule,
+                )
+                .optional()?;
+            return Ok(saved);
+        }
+    }
+
+    // 2. 噪声发送人频繁被忽略（≥4 次自动屏蔽该发送人提醒）
+    if act == "dismiss" && !safe_sender.is_empty() {
+        let rule_id = format!("lr-sender-{}", &sha256_hex(&safe_sender)[..12]);
+        let reset_ts: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM feedback_events
+                 WHERE action = 'rule_reset' AND entity_id = ?1",
+                params![rule_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let since = window_start.max(reset_ts);
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM feedback_events
+                 WHERE action = 'dismiss' AND sender_key = ?1 AND ts > ?2",
+                params![safe_sender, since],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if cnt >= 4 {
+            let summary = format!(
+                "你已连续忽略来自该发送人的 {} 条提醒，已自动减少其打扰",
+                cnt
+            );
+            conn.execute(
+                "INSERT INTO learned_preferences(
+                    rule_id, rule_kind, session_id, proactive_kind, sender_key, pattern_text,
+                    action_mode, trigger_count, human_summary, enabled, updated_at_ts
+                ) VALUES (?1, 'suppress_sender', '', '', ?2, '', 'suppress', ?3, ?4, 1, ?5)
+                ON CONFLICT(rule_id) DO UPDATE SET
+                    trigger_count = excluded.trigger_count,
+                    human_summary = excluded.human_summary,
+                    enabled = 1,
+                    updated_at_ts = excluded.updated_at_ts",
+                params![rule_id, safe_sender, cnt, summary, now_ts],
+            )?;
+            let saved = conn
+                .query_row(
+                    "SELECT rule_id, rule_kind, session_id, proactive_kind, sender_key, pattern_text,
+                            action_mode, trigger_count, human_summary, enabled, updated_at_ts
+                     FROM learned_preferences WHERE rule_id = ?1",
+                    params![rule_id],
+                    row_to_learned_rule,
+                )
+                .optional()?;
+            return Ok(saved);
+        }
+    }
+
+    // 3. 改稿/真实回复差异学习：连续 ≥2 次被主理人删掉的套话片段自动列入拟复黑名单
+    if matches!(act.as_str(), "draft_edit" | "owner_reply_delta")
+        && !safe_orig.is_empty()
+        && !safe_edited.is_empty()
+    {
+        const CANDIDATE_CLICHES: &[&str] = &[
+            "这边给你跟进下",
+            "方便时回我一声",
+            "有需要我协助推进的",
+            "顺手整理了",
+            "随时发我",
+            "核对完明细",
+            "您好",
+            "请问",
+            "敬请查收",
+        ];
+        let mut created_rule: Option<LearnedPreferenceRule> = None;
+        for phrase in CANDIDATE_CLICHES {
+            if safe_orig.contains(phrase) && !safe_edited.contains(phrase) {
+                let rule_id = format!("lr-ban-{}", &sha256_hex(phrase)[..12]);
+                let reset_ts: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(ts), 0) FROM feedback_events
+                         WHERE action = 'rule_reset' AND entity_id = ?1",
+                        params![rule_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let since = window_start.max(reset_ts);
+                let pat = format!("%{}%", phrase);
+                let removed_cnt: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM feedback_events
+                         WHERE action IN ('draft_edit', 'owner_reply_delta')
+                           AND original_text LIKE ?1
+                           AND edited_text NOT LIKE ?1
+                           AND ts > ?2",
+                        params![pat, since],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if removed_cnt >= 2 {
+                    let summary = format!(
+                        "你多次改稿删掉了「{}」，以后拟复会自动避开这类说法",
+                        phrase
+                    );
+                    conn.execute(
+                        "INSERT INTO learned_preferences(
+                            rule_id, rule_kind, session_id, proactive_kind, sender_key, pattern_text,
+                            action_mode, trigger_count, human_summary, enabled, updated_at_ts
+                        ) VALUES (?1, 'ban_phrase', '', '', '', ?2, 'strip_phrase', ?3, ?4, 1, ?5)
+                        ON CONFLICT(rule_id) DO UPDATE SET
+                            trigger_count = excluded.trigger_count,
+                            human_summary = excluded.human_summary,
+                            enabled = 1,
+                            updated_at_ts = excluded.updated_at_ts",
+                        params![rule_id, phrase, removed_cnt, summary, now_ts],
+                    )?;
+                    if created_rule.is_none() {
+                        created_rule = conn
+                            .query_row(
+                                "SELECT rule_id, rule_kind, session_id, proactive_kind, sender_key, pattern_text,
+                                        action_mode, trigger_count, human_summary, enabled, updated_at_ts
+                                 FROM learned_preferences WHERE rule_id = ?1",
+                                params![rule_id],
+                                row_to_learned_rule,
+                            )
+                            .optional()?;
+                    }
+                }
+            }
+        }
+        return Ok(created_rule);
+    }
+
+    Ok(None)
+}
+
+/// 校验当前提醒是否已被用户历史忽略习惯自动静默（仅检查 `enabled = 1` 且 `action_mode = 'suppress'`）。
+pub fn is_suppressed_by_feedback(
+    conn: &Connection,
+    session_id: &str,
+    proactive_kind: &str,
+    sender_key: &str,
+) -> Result<bool> {
+    if !table_exists(conn, "learned_preferences") {
+        return Ok(false);
+    }
+    let sid = session_id.trim();
+    let pkind = proactive_kind.trim().to_ascii_lowercase();
+    let sender = sender_key.trim();
+    let hit: bool = conn
+        .query_row(
+            "SELECT 1 FROM learned_preferences
+             WHERE enabled = 1 AND action_mode = 'suppress'
+               AND (
+                    (rule_kind = 'suppress_proactive' AND session_id = ?1 AND proactive_kind = ?2)
+                    OR (?3 != '' AND rule_kind = 'suppress_sender' AND sender_key = ?3)
+               )
+             LIMIT 1",
+            params![sid, pkind, sender],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(hit)
+}
+
+/// 校验当前提醒是否应被用户忽略习惯自动降级优先级（如 P0 -> P1）。
+pub fn is_demoted_by_feedback(
+    conn: &Connection,
+    session_id: &str,
+    proactive_kind: &str,
+) -> Result<bool> {
+    if !table_exists(conn, "learned_preferences") {
+        return Ok(false);
+    }
+    let hit: bool = conn
+        .query_row(
+            "SELECT 1 FROM learned_preferences
+             WHERE enabled = 1 AND action_mode = 'demote'
+               AND rule_kind = 'suppress_proactive'
+               AND session_id = ?1 AND proactive_kind = ?2
+             LIMIT 1",
+            params![session_id.trim(), proactive_kind.trim().to_ascii_lowercase()],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(hit)
+}
+
+/// 读取已启用的改稿禁用套话短语列表。
+pub fn list_learned_banned_phrases(conn: &Connection) -> Vec<String> {
+    if !table_exists(conn, "learned_preferences") {
+        return Vec::new();
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT pattern_text FROM learned_preferences
+         WHERE enabled = 1 AND rule_kind = 'ban_phrase' AND pattern_text != ''
+         ORDER BY trigger_count DESC LIMIT 20",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
+/// 列出全部已习得的可回滚偏好规则与反馈统计（`learned_rules_list` RPC 契约）。
+pub fn list_learned_rules(conn: &Connection) -> Result<Value> {
+    ensure_ops_schema(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT rule_id, rule_kind, session_id, proactive_kind, sender_key, pattern_text,
+                action_mode, trigger_count, human_summary, enabled, updated_at_ts
+         FROM learned_preferences
+         WHERE enabled = 1
+         ORDER BY updated_at_ts DESC, trigger_count DESC
+         LIMIT 100",
+    )?;
+    let rows = stmt.query_map([], row_to_learned_rule)?;
+    let mut rules = Vec::new();
+    for row in rows {
+        rules.push(row?);
+    }
+    let total_feedback_events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM feedback_events WHERE action != 'rule_reset'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let ban_count = rules.iter().filter(|r| r.rule_kind == "ban_phrase").count();
+    let quiet_count = rules
+        .iter()
+        .filter(|r| matches!(r.rule_kind.as_str(), "suppress_proactive" | "suppress_sender"))
+        .count();
+    let style_summary = if rules.is_empty() {
+        "尚未形成自动降噪或改稿规则，平时点「忽略」或微调拟复后会逐步越用越顺手".to_string()
+    } else {
+        format!(
+            "已根据你的 {} 次操作自动沉淀 {} 条降噪规则、{} 条拟复避口癖规则（全部可一键还原）",
+            total_feedback_events, quiet_count, ban_count
+        )
+    };
+    Ok(json!({
+        "rules": rules,
+        "total_feedback_events": total_feedback_events,
+        "style_summary": style_summary
+    }))
+}
+
+/// 一键重置/取消某条自动习得的规则（写入 reset 水位线防旧历史立刻重触发，并入审计链）。
+pub fn reset_learned_rule(conn: &Connection, rule_id: &str, now_ts: i64) -> Result<bool> {
+    ensure_ops_schema(conn)?;
+    let rid = rule_id.trim();
+    if rid.is_empty() {
+        return Err(WeSlackError::InvalidInput("rule_id 不能为空".to_string()));
+    }
+    let changed = conn.execute(
+        "DELETE FROM learned_preferences WHERE rule_id = ?1",
+        params![rid],
+    )?;
+    conn.execute(
+        "INSERT INTO feedback_events(
+            ts, action, entity_type, entity_id, session_id, proactive_kind, circle,
+            sender_key, topic_sig, original_text, edited_text, edit_ratio
+        ) VALUES (?1, 'rule_reset', 'learned_rule', ?2, '', '', 'customer_delivery', '', '', '', '', 0.0)",
+        params![now_ts, rid],
+    )?;
+    let _ = append_audit_event(
+        conn,
+        now_ts,
+        "owner",
+        "learned_rule.reset",
+        "learned_preference",
+        rid,
+        "{}",
+        &json!({ "reset": changed > 0 }).to_string(),
+        "{}",
+        false,
+    );
+    Ok(changed > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 5C. Bidirectional Commitment Extraction, Auto-Fulfillment & Radar / Dossier
+// ---------------------------------------------------------------------------
+
+fn find_non_negated_cue(text: &str, cues: &[&str]) -> Option<String> {
+    for cue in cues {
+        if let Some(pos) = text.find(cue) {
+            if !crate::intel_reasoner::has_chinese_negation_before(text, pos) {
+                return Some((*cue).to_string());
+            }
+        }
+    }
+    None
+}
+
+fn content_tokens_zh(text: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for tok in crate::storage::segment_for_fts(text).split_whitespace() {
+        if tok.chars().count() >= 2
+            && !matches!(
+                tok,
+                "今天" | "明天" | "下午" | "上午" | "晚上" | "一下" | "这边" | "我们" | "你们" | "已经" | "好的" | "收到"
+            )
+        {
+            set.insert(tok.to_string());
+        }
+    }
+    set
+}
+
+fn looks_like_fulfillment_for(commitment_text: &str, msg_text: &str) -> bool {
+    let clean = msg_text.trim();
+    if clean.chars().count() < 2 {
+        return false;
+    }
+    const DELIVERY_CUES: &[&str] = &[
+        "发你了", "发您了", "已发", "发过去了", "发群里了", "发邮箱了", "已提交", "搞定了",
+        "弄好了", "整理好了", "改好了", "更新好了", "已确认", "确认好了", "已安排", "已转",
+        "已打款", "转过去了", "[文件]", "[附件:",
+    ];
+    let has_delivery = find_non_negated_cue(clean, DELIVERY_CUES).is_some();
+    let c_toks = content_tokens_zh(commitment_text);
+    let m_toks = content_tokens_zh(clean);
+    let shared = c_toks.intersection(&m_toks).count();
+    if has_delivery && (shared >= 1 || clean.contains("[文件]") || clean.contains("报价") || clean.contains("方案")) {
+        return true;
+    }
+    shared >= 2 && (clean.contains("好了") || clean.contains("完成") || clean.contains("确认") || clean.contains("发"))
+}
+
+/// 双向承诺自动抽取与履约对账：
+/// - 严格执行白名单隔离（未白名单/黑名单/围观社群跳过）；
+/// - 抽取「我答应」（`waiting_on="owner"`）与「等对方」（`waiting_on="counterparty"`），均经中文否定词守卫；
+/// - 检测到责任方后续在 14 天内发出履约消息/文件时，自动软闭环为 `fulfilled` 并写入 `entity_links`。
+/// 返回 `(extracted_or_updated_count, auto_fulfilled_count)`。
+pub fn extract_and_reconcile_commitments(
+    store: &HybridStore,
+    session: &ChatSession,
+    messages: &[NormalizedMessage],
+    owner_identities: &HashSet<String>,
+    now_ts: i64,
+) -> Result<(usize, usize)> {
+    if !session.whitelisted
+        || session.blacklisted
+        || session.circle == CircleTier::CommunityRadar
+        || session.session_id == "filehelper"
+        || session.session_id == "paste-archive"
+    {
+        return Ok((0, 0));
+    }
+    let conn = store.raw_conn();
+    ensure_ops_schema(conn)?;
+
+    let mut active_commitments = list_commitments(
+        conn,
+        Some("session"),
+        Some(&session.session_id),
+        Some("active"),
+        true,
+    )?;
+
+    const OWNER_PROMISE_CUES: &[&str] = &[
+        "我发你", "发给你", "发你", "发群里", "我来安排", "我安排", "我来处理", "我来改",
+        "我来整理", "我确认一下", "我确认后", "我核对一下", "我整理完", "晚点发", "下午发",
+        "明天发", "今晚发", "我给你发", "我马上发", "我先改", "周前发", "今天发你",
+        "明天发你", "晚点发你", "待会发你", "回头给你", "回头给您", "下周发方案", "下周发",
+        "一会儿看下", "一会看下", "整理完发你", "今天给你回复", "今天给您回复", "明天给你",
+        "明天给您", "稍后发你", "稍后发您", "一会儿发你", "晚点回你", "明早发你",
+        "下午给你", "我跟进下", "我盯一下", "我帮你查下", "我帮你看下", "我来对接",
+        "我来跟进", "我今天搞定", "明天前发", "一会发你",
+    ];
+    const COUNTERPARTY_PROMISE_CUES: &[&str] = &[
+        "我下午发", "我明天发", "我今晚发", "晚点发你", "晚点发您", "待会发你", "回头发你",
+        "我确认一下", "我核对一下", "我安排一下", "等我回你", "等我回复", "等我确认",
+        "我问一下", "整理完发你", "整理好发您", "下午给你回复", "明天给你答复", "我这边走完审批",
+        "明天发您", "明天发你", "稍后发您", "稍后发你", "尽快发您", "尽快发你",
+        "下周给您反馈", "下周给你反馈", "下周发方案", "确认好通知您", "确认好通知你",
+        "一会儿发您", "一会发你", "今天发您", "今天发你", "待会发您", "回头给您",
+        "回头给你", "我们安排一下", "我马上发", "我抓紧发", "下午发您", "下午发你",
+        "明天给您回复", "明天给你回复",
+    ];
+    const CANCEL_OR_NO_PROMISE_CUES: &[&str] = &[
+        "不用了", "不用发", "不用麻烦", "先不用", "取消了", "取消吧", "算了吧", "算了",
+        "已经发了", "已经给", "不用管", "先不发", "暂不", "暂时不用",
+    ];
+
+    let mut sorted_msgs: Vec<&NormalizedMessage> = messages.iter().collect();
+    sorted_msgs.sort_by_key(|m| (m.timestamp, m.message_id.as_str()));
+
+    let mut extracted = 0usize;
+    let mut fulfilled = 0usize;
+
+    for msg in sorted_msgs {
+        if msg.degradation != crate::models::DegradationKind::None {
+            continue;
+        }
+        let text = msg.display_text.trim();
+        if text.chars().count() < 4 || crate::personal_brain::is_noise_or_closing_text(text) {
+            continue;
+        }
+        let is_owner = crate::personal_brain::is_owner_speaker(
+            &msg.sender_id,
+            &msg.sender_name,
+            owner_identities,
+        );
+
+        // 1. 先核查是否已履约完结既有的生效承诺（14 天窗内）
+        let mut closed_ids: Vec<String> = Vec::new();
+        for cmt in &active_commitments {
+            if msg.timestamp <= cmt.created_at_ts
+                || msg.timestamp.saturating_sub(cmt.created_at_ts) > 14 * 86_400
+            {
+                continue;
+            }
+            let speaker_matches = (cmt.waiting_on == "owner" && is_owner)
+                || (cmt.waiting_on == "counterparty" && !is_owner);
+            if !speaker_matches {
+                continue;
+            }
+            if looks_like_fulfillment_for(&cmt.text, text) {
+                let reason = format!("auto_msg:{}", msg.message_id);
+                if close_commitment(conn, &cmt.commitment_id, "fulfilled", &reason, now_ts).is_ok() {
+                    let _ = record_entity_link(
+                        conn,
+                        "wechat_msg",
+                        &msg.message_id,
+                        "commitment",
+                        &cmt.commitment_id,
+                        "fulfilled_by",
+                        now_ts,
+                    );
+                    // 同步消警关联的主动承诺卡片
+                    let _ = conn.execute(
+                        "UPDATE proactive_items
+                         SET status = 'auto_resolved', updated_at_ts = ?1
+                         WHERE session_id = ?2
+                           AND status IN ('pending', 'notified', 'snoozed')
+                           AND dedup_key LIKE ?3",
+                        params![
+                            now_ts,
+                            session.session_id,
+                            format!("cmt-%:{}%", cmt.commitment_id)
+                        ],
+                    );
+                    closed_ids.push(cmt.commitment_id.clone());
+                    fulfilled += 1;
+                }
+            }
+        }
+        if !closed_ids.is_empty() {
+            active_commitments.retain(|c| !closed_ids.contains(&c.commitment_id));
+            // 本条消息已完成履约，绝不再反手抽取为新的未来承诺
+            continue;
+        }
+
+        // 已完成态汇报或明确取消口吻绝不抽取为新的未来承诺
+        const PAST_COMPLETION_CUES: &[&str] = &[
+            "已发", "发你了", "发您了", "发给你了", "发群里了", "发过去了", "发邮箱了",
+            "已提交", "搞定了", "弄好了", "整理好了", "改好了", "更新好了", "已确认", "已安排",
+        ];
+        if PAST_COMPLETION_CUES.iter().any(|c| text.contains(c))
+            || CANCEL_OR_NO_PROMISE_CUES.iter().any(|c| text.contains(c))
+        {
+            continue;
+        }
+
+        // 2. 抽取新的双向承诺（防过旧历史轰炸：超过 30 天且无未来截止时间的消息不再新建）
+        let temporal = parse_temporal_expression(text, msg.timestamp);
+        let due_at_ts = temporal.as_ref().map(|t| t.due_at_ts);
+        let too_old = now_ts.saturating_sub(msg.timestamp) > 30 * 86_400
+            && due_at_ts.map(|d| d < now_ts).unwrap_or(true);
+        if too_old || text.chars().count() < 6 {
+            continue;
+        }
+
+        let (waiting_on, kind, matched) = if is_owner {
+            let cue = find_non_negated_cue(text, OWNER_PROMISE_CUES);
+            let is_pure_question = (text.ends_with('？') || text.ends_with('?'))
+                && !text.contains("我来")
+                && !text.contains("我发")
+                && !text.contains("我安排");
+            if cue.is_some() && !is_pure_question {
+                ("owner", "promise", true)
+            } else {
+                ("", "", false)
+            }
+        } else {
+            let direct_cue = find_non_negated_cue(text, COUNTERPARTY_PROMISE_CUES);
+            let self_subject = text.contains("我") || text.contains("这边") || text.contains("我们");
+            let sends_to_owner = find_non_negated_cue(
+                text,
+                &["发你", "发您", "发给你", "发给您", "发过来", "给你回", "给您回", "给你答复", "给您答复"],
+            );
+            let asks_owner_to_send = text.contains("发我") || text.contains("给我发") || text.contains("发一下");
+            let is_question = text.ends_with('？') || text.ends_with('?');
+            if direct_cue.is_some()
+                || (self_subject
+                    && sends_to_owner.is_some()
+                    && !asks_owner_to_send
+                    && !is_question
+                    && (temporal.is_some() || text.contains("把") || text.contains("确认")))
+            {
+                ("counterparty", "waiting_on", true)
+            } else {
+                ("", "", false)
+            }
+        };
+
+        if !matched {
+            continue;
+        }
+        if active_commitments.len() >= MAX_ACTIVE_COMMITMENTS_PER_SCOPE {
+            continue;
+        }
+        let cmt_id = format!(
+            "cmt-auto-{}",
+            &sha256_hex(&format!("{}|{}|{}", session.session_id, msg.message_id, waiting_on))[..12]
+        );
+        if active_commitments.iter().any(|c| c.commitment_id == cmt_id) {
+            continue;
+        }
+        // 已关闭的历史自动承诺不重复复活
+        if let Ok(Some(prev)) = get_commitment_by_id(conn, &cmt_id) {
+            if prev.status != "active" {
+                continue;
+            }
+        }
+
+        let clean_text = if is_owner {
+            truncate_chars(text, 120)
+        } else {
+            truncate_chars(&format!("{}：{}", msg.sender_name, text), 120)
+        };
+        let input = CommitmentUpsertInput {
+            commitment_id: Some(cmt_id.clone()),
+            scope_kind: "session".to_string(),
+            scope_id: session.session_id.clone(),
+            circle: session.circle.as_str().to_string(),
+            kind: kind.to_string(),
+            text: clean_text,
+            waiting_on: waiting_on.to_string(),
+            source_msg_id: msg.message_id.clone(),
+            evidence_excerpt: truncate_chars(text, 160),
+            due_at_ts,
+            author: "auto_extracted".to_string(),
+            pinned: false,
+        };
+        if let Ok(res) = upsert_commitment(conn, &input, msg.timestamp.min(now_ts)) {
+            let _ = record_entity_link(
+                conn,
+                "wechat_msg",
+                &msg.message_id,
+                "commitment",
+                &res.commitment.commitment_id,
+                "extracted_from",
+                now_ts,
+            );
+            active_commitments.push(res.commitment);
+            extracted += 1;
+        }
+    }
+
+    Ok((extracted, fulfilled))
+}
+
+/// 面向闲时反思（Sleep-Time Compute）的全量近 N 天双向承诺回填扫描：
+/// 覆盖全部已授权非静音、非围观群会话，解决实时增量只覆盖极少数会话导致承诺雷达为空的问题。
+pub fn mine_recent_commitments_backfill(
+    store: &HybridStore,
+    days: i64,
+    now_ts: i64,
+) -> Result<(usize, usize)> {
+    ensure_ops_schema(store.raw_conn())?;
+    let window_days = days.clamp(1, 90);
+    let cutoff_ts = now_ts.saturating_sub(window_days * 86_400);
+    let owners = crate::personal_brain::resolve_owner_identities(store);
+    let sessions = store.list_sessions()?;
+
+    let mut total_mined = 0usize;
+    let mut total_fulfilled = 0usize;
+
+    for sess in sessions {
+        if !sess.whitelisted
+            || sess.blacklisted
+            || sess.proactive_muted
+            || sess.circle == CircleTier::CommunityRadar
+            || sess.session_id == "filehelper"
+            || sess.session_id == "paste-archive"
+        {
+            continue;
+        }
+        if sess.last_active_ts > 0 && sess.last_active_ts < cutoff_ts {
+            continue;
+        }
+        let Ok(msgs) = store.get_session_messages_since(&sess.session_id, cutoff_ts, 200) else {
+            continue;
+        };
+        if msgs.is_empty() {
+            continue;
+        }
+        if let Ok((mined, fulfilled)) =
+            extract_and_reconcile_commitments(store, &sess, &msgs, &owners, now_ts)
+        {
+            total_mined += mined;
+            total_fulfilled += fulfilled;
+        }
+    }
+
+    Ok((total_mined, total_fulfilled))
+}
+
+/// 双向承诺雷达汇总（`commitments_radar` RPC 权威契约）：
+/// 分组返回 `i_owe`（我答应）/ `waiting_on`（等对方）/ `overdue`（已超期）/ `fulfilled_today`（今日已履约）及计数。
+pub fn get_commitments_radar(
+    store: &HybridStore,
+    include_fulfilled_today: bool,
+    include_family: bool,
+    now_ts: i64,
+) -> Result<Value> {
+    let conn = store.raw_conn();
+    ensure_ops_schema(conn)?;
+    let today: NaiveDate = Local
+        .timestamp_opt(now_ts, 0)
+        .single()
+        .map(|dt: DateTime<Local>| dt.date_naive())
+        .or_else(|| Utc.timestamp_opt(now_ts, 0).single().map(|dt| dt.date_naive()))
+        .unwrap_or_else(|| Local::now().date_naive());
+    let (today_start_ts, _) = local_day_bounds_ts(today, None);
+
+    let session_titles: HashMap<String, String> = store
+        .list_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.session_id, s.title))
+        .collect();
+
+    let enrich = |c: &StandingCommitment| -> Value {
+        let mut val = serde_json::to_value(c).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            let stitle = session_titles
+                .get(&c.scope_id)
+                .cloned()
+                .unwrap_or_else(|| c.scope_id.clone());
+            obj.insert("session_title".to_string(), json!(stitle));
+            obj.insert(
+                "is_overdue".to_string(),
+                json!(c.status == "active" && c.due_at_ts.map(|d| d < now_ts).unwrap_or(false)),
+            );
+        }
+        val
+    };
+
+    let active = list_commitments(conn, None, None, Some("active"), include_family)?;
+    let mut i_owe: Vec<Value> = Vec::new();
+    let mut waiting_on: Vec<Value> = Vec::new();
+    let mut overdue: Vec<Value> = Vec::new();
+
+    for c in &active {
+        let item = enrich(c);
+        if c.due_at_ts.map(|d| d < now_ts).unwrap_or(false) {
+            overdue.push(item.clone());
+        }
+        if matches!(c.waiting_on.as_str(), "counterparty" | "external") {
+            waiting_on.push(item);
+        } else {
+            i_owe.push(item);
+        }
+    }
+
+    let mut fulfilled_today: Vec<Value> = Vec::new();
+    if include_fulfilled_today {
+        let fulfilled = list_commitments(conn, None, None, Some("fulfilled"), include_family)?;
+        for c in &fulfilled {
+            if c.updated_at_ts >= today_start_ts {
+                fulfilled_today.push(enrich(c));
+            }
+        }
+    }
+
+    Ok(json!({
+        "i_owe": i_owe,
+        "waiting_on": waiting_on,
+        "overdue": overdue,
+        "fulfilled_today": fulfilled_today,
+        "counts": {
+            "i_owe": i_owe.len(),
+            "waiting_on": waiting_on.len(),
+            "overdue": overdue.len(),
+            "fulfilled_today": fulfilled_today.len()
+        }
+    }))
+}
+
+/// 一次性聚合某联系人/会话的 360° 行动档案（`get_contact_dossier` RPC / MCP 权威数据构建器）：
+/// 汇总记忆档案 + 双向承诺 + 历程停滞 + 1 跳知识图谱 + 前后说法不一致 + 今日空档 + 拟复草稿。
+pub fn build_contact_dossier_data(
+    store: &HybridStore,
+    session_id: Option<&str>,
+    memory_id: Option<&str>,
+    query: Option<&str>,
+    include_family: bool,
+    now_ts: i64,
+) -> Result<Value> {
+    let conn = store.raw_conn();
+    ensure_ops_schema(conn)?;
+
+    let mut resolved_profile = None;
+    let mut resolved_sid: Option<String> = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(mid) = memory_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(prof) = store.get_memory_profile(mid)? {
+            if !include_family && prof.circle == CircleTier::FamilyInner {
+                return Err(WeSlackError::InvalidInput(
+                    "家人与至亲档案受本机隐私硬锁保护，禁止在当前上下文读取".to_string(),
+                ));
+            }
+            if resolved_sid.is_none() {
+                resolved_sid = prof.linked_session_ids.first().cloned();
+            }
+            resolved_profile = Some(prof);
+        }
+    }
+
+    if resolved_profile.is_none() {
+        if let Some(sid) = resolved_sid.as_deref() {
+            if let Some(sess) = store.get_session(sid)? {
+                if !sess.whitelisted || sess.blacklisted {
+                    return Err(WeSlackError::SessionNotWhitelisted(sid.to_string()));
+                }
+                if !include_family && sess.circle == CircleTier::FamilyInner {
+                    return Err(WeSlackError::InvalidInput(
+                        "家人与至亲会话受本机隐私硬锁保护，禁止在当前上下文读取".to_string(),
+                    ));
+                }
+            }
+            let candidates = store.list_memory_profiles(None, "", include_family, 200)?;
+            resolved_profile = candidates
+                .into_iter()
+                .find(|p| p.linked_session_ids.iter().any(|s| s == sid));
+        } else if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let candidates = store.list_memory_profiles(None, q, include_family, 5)?;
+            if let Some(first) = candidates.into_iter().next() {
+                resolved_sid = first.linked_session_ids.first().cloned();
+                resolved_profile = Some(first);
+            } else {
+                let res = crate::intel_reasoner::resolve_entity(conn, q, include_family)?;
+                if let Some(sid) = res
+                    .pointer("/selected/session_ids/0")
+                    .and_then(Value::as_str)
+                {
+                    resolved_sid = Some(sid.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(sid) = resolved_sid.as_deref() {
+        if let Some(sess) = store.get_session(sid)? {
+            if !include_family && sess.circle == CircleTier::FamilyInner {
+                return Err(WeSlackError::InvalidInput(
+                    "家人与至亲会话受本机隐私硬锁保护".to_string(),
+                ));
+            }
+        }
+    }
+
+    let mut target_sids: Vec<String> = Vec::new();
+    if let Some(sid) = &resolved_sid {
+        target_sids.push(sid.clone());
+    }
+    if let Some(prof) = &resolved_profile {
+        for sid in &prof.linked_session_ids {
+            if !target_sids.iter().any(|x| x == sid) {
+                target_sids.push(sid.clone());
+            }
+        }
+    }
+
+    let mut commitments_i_owe: Vec<StandingCommitment> = Vec::new();
+    let mut commitments_waiting_on: Vec<StandingCommitment> = Vec::new();
+    let mut seen_cmts: HashSet<String> = HashSet::new();
+    for sid in &target_sids {
+        for c in list_commitments(conn, Some("session"), Some(sid), Some("active"), include_family)? {
+            if !seen_cmts.insert(c.commitment_id.clone()) {
+                continue;
+            }
+            if matches!(c.waiting_on.as_str(), "counterparty" | "external") {
+                commitments_waiting_on.push(c);
+            } else {
+                commitments_i_owe.push(c);
+            }
+        }
+    }
+
+    let journey = crate::intel_reasoner::build_entity_journey(
+        conn,
+        resolved_profile.as_ref().map(|p| p.memory_id.as_str()),
+        resolved_sid.as_deref(),
+        query,
+        include_family,
+    )
+    .ok();
+    let recent_stalls = journey.as_ref().map(|j| j.stalls.clone()).unwrap_or_default();
+
+    let kg_seed = resolved_profile
+        .as_ref()
+        .map(|p| format!("memory:{}", p.memory_id))
+        .or_else(|| resolved_sid.as_ref().map(|s| format!("session:{s}")));
+    let kg_neighbors = crate::intel_graph::graph_neighbors(
+        conn,
+        kg_seed.as_deref(),
+        if kg_seed.is_none() { query } else { None },
+        &[],
+        1,
+        include_family,
+        include_family || resolved_sid.is_some(),
+        24,
+    )
+    .ok();
+
+    let fact_conflicts: Vec<String> = resolved_profile
+        .as_ref()
+        .map(|p| crate::memory::detect_fact_conflicts(&p.key_facts))
+        .unwrap_or_default();
+
+    let today_str = local_calendar_date(now_ts);
+    let agenda_free_slots =
+        query_agenda_availability(conn, &today_str, 30, "09:00", "18:00", None).unwrap_or_default();
+
+    let (suggested_draft, sources) = if let Some(sid) = resolved_sid.as_deref() {
+        let voice = crate::personal_brain::learn_owner_voice_profile(store);
+        generate_followup_draft(conn, sid, voice.uses_space_clauses, false, now_ts)
+            .map(|(d, s, _)| (d, s))
+            .unwrap_or_else(|_| (String::new(), Vec::new()))
+    } else {
+        (String::new(), Vec::new())
+    };
+
+    let profile_json = resolved_profile
+        .as_ref()
+        .map(|p| crate::memory::enrich_memory_profile_json(store, p))
+        .unwrap_or(Value::Null);
+
+    Ok(json!({
+        "profile": profile_json,
+        "commitments_i_owe": commitments_i_owe,
+        "commitments_waiting_on": commitments_waiting_on,
+        "recent_stalls": recent_stalls,
+        "kg_neighbors": kg_neighbors,
+        "fact_conflicts": fact_conflicts,
+        "agenda_free_slots": agenda_free_slots,
+        "suggested_draft": suggested_draft,
+        "sources": sources
+    }))
 }
 
 // ---------------------------------------------------------------------------

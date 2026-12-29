@@ -200,7 +200,7 @@ fn discover_local_skills_uncached() -> Vec<AgentSkillSummary> {
             let description = fm_desc
                 .unwrap_or_else(|| format!("本机技能 {}", name))
                 .chars()
-                .take(140)
+                .take(220)
                 .collect::<String>();
             let category = classify_skill_category(&name, &description);
             out.push(AgentSkillSummary {
@@ -215,7 +215,73 @@ fn discover_local_skills_uncached() -> Vec<AgentSkillSummary> {
     out
 }
 
-/// 按任务/对话文本匹配最相关的本机技能（供智能体提示词精准注入 `SKILL.md` 路径）。
+fn is_cjk_char(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+fn extract_cjk_ngrams(text: &str) -> Vec<String> {
+    const STOP_BIGRAMS: &[&str] = &[
+        "帮我", "一下", "看看", "这个", "那个", "可以", "怎么", "什么", "进行", "相关", "支持",
+        "使用", "需要", "处理", "一个", "我们", "你们", "他们", "今天", "明天", "现在", "目前",
+        "如何", "是否", "已经", "没有", "不要", "可以", "请帮", "麻烦", "给我",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut run: Vec<char> = Vec::new();
+
+    let flush = |run: &mut Vec<char>, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if run.len() >= 2 {
+            for win in run.windows(2) {
+                let bg: String = win.iter().collect();
+                if !STOP_BIGRAMS.contains(&bg.as_str()) && seen.insert(bg.clone()) {
+                    out.push(bg);
+                }
+            }
+            if run.len() >= 3 {
+                for win in run.windows(3) {
+                    let tg: String = win.iter().collect();
+                    if seen.insert(tg.clone()) {
+                        out.push(tg);
+                    }
+                }
+            }
+        }
+        run.clear();
+    };
+
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            run.push(ch);
+        } else {
+            flush(&mut run, &mut out, &mut seen);
+        }
+    }
+    flush(&mut run, &mut out, &mut seen);
+    out
+}
+
+fn extract_ascii_tokens(text: &str) -> Vec<String> {
+    const STOP_ASCII: &[&str] = &["the", "and", "for", "with", "from", "this", "that", "have"];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            cur.push(ch.to_ascii_lowercase());
+        } else {
+            if cur.len() >= 2 && !STOP_ASCII.contains(&cur.as_str()) && seen.insert(cur.clone()) {
+                out.push(cur.clone());
+            }
+            cur.clear();
+        }
+    }
+    if cur.len() >= 2 && !STOP_ASCII.contains(&cur.as_str()) && seen.insert(cur.clone()) {
+        out.push(cur);
+    }
+    out
+}
+
+/// 按任务/对话文本匹配最相关的本机技能（支持无空格中文长句 n-gram 与 ASCII 词元混合打分）。
 pub fn match_skills_for_text(query: &str, limit: usize) -> Vec<AgentSkillSummary> {
     let skills = discover_local_skills();
     let q = query.trim().to_lowercase();
@@ -223,16 +289,30 @@ pub fn match_skills_for_text(query: &str, limit: usize) -> Vec<AgentSkillSummary
         return Vec::new();
     }
     let tokens: Vec<&str> = q
-        .split(|c: char| c.is_whitespace() || matches!(c, '，' | '。' | ',' | '.' | '、' | ':' | '：' | '/' | '-'))
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '，' | '。' | ',' | '.' | '、' | ':' | '：' | '/' | '-' | '？' | '?' | '！' | '!'
+                )
+        })
         .filter(|t| t.chars().count() >= 2)
         .collect();
+    let ascii_tokens = extract_ascii_tokens(&q);
+    let cjk_ngrams = extract_cjk_ngrams(&q);
 
     let domain_hints: &[(&[&str], &str)] = &[
         (&["报税", "申报", "税", "发票", "账套", "财务"], "财税与账套"),
         (&["合同", "协议", "法务", "docx", "word", "pdf", "审阅"], "合同与文档"),
         (&["日程", "会议", "录音", "纪要", "提醒", "腾房"], "日程与会议"),
-        (&["官网", "独立站", "seo", "geo", "建站", "页面", "域名", "设计", "交付"], "交付与建站"),
-        (&["竞对", "调研", "浏览器", "网页", "搜索", "抓取"], "调研与浏览器"),
+        (
+            &["官网", "独立站", "seo", "geo", "建站", "页面", "域名", "设计", "交付", "落地页"],
+            "交付与建站",
+        ),
+        (
+            &["竞对", "调研", "浏览器", "网页", "搜索", "抓取", "审计", "排障", "报错", "诊断"],
+            "调研与浏览器",
+        ),
     ];
     let mut matched_categories: HashSet<&str> = HashSet::new();
     for (keys, cat) in domain_hints {
@@ -244,18 +324,39 @@ pub fn match_skills_for_text(query: &str, limit: usize) -> Vec<AgentSkillSummary
     let mut scored: Vec<(i32, AgentSkillSummary)> = Vec::new();
     for s in skills {
         let mut score = 0i32;
-        let hay = format!("{} {} {}", s.name, s.category, s.description).to_lowercase();
+        let name_l = s.name.to_lowercase();
+        let id_l = s.skill_id.to_lowercase();
+        let hay = format!("{} {} {} {}", name_l, id_l, s.category, s.description).to_lowercase();
         if matched_categories.contains(s.category.as_str()) {
-            score += 30;
+            score += 24;
         }
-        if q.contains(&s.name.to_lowercase()) || q.contains(&s.skill_id.to_lowercase()) {
+        if q.contains(&name_l) || q.contains(&id_l) {
             score += 80;
         }
+        // 常规空格/标点分词命中
         for tok in &tokens {
-            if hay.contains(tok) {
-                score += 12;
+            if tok.chars().count() <= 16 && hay.contains(tok) {
+                score += 14;
             }
         }
+        // ASCII/技术词元命中（如 seo、geo、mcp、pdf、cloudflare）
+        for atok in &ascii_tokens {
+            if name_l.contains(atok) || id_l.contains(atok) {
+                score += 26;
+            } else if hay.contains(atok) {
+                score += 14;
+            }
+        }
+        // 无空格中文子串（2-gram / 3-gram）命中
+        let mut cjk_hits = 0i32;
+        for ng in &cjk_ngrams {
+            if hay.contains(ng.as_str()) {
+                let bonus = if ng.chars().count() >= 3 { 18 } else { 10 };
+                cjk_hits += bonus;
+            }
+        }
+        score += cjk_hits.min(72);
+
         if score >= 24 {
             scored.push((score, s));
         }

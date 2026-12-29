@@ -376,6 +376,64 @@ pub fn record_ai_usage(conn: &Connection, input: &AiUsageInput) -> Result<bool> 
     Ok(changed > 0)
 }
 
+/// 预检 AI 预算守卫：仅当 `ai_budgets` 中存在 `enforce_block = 1` 且已花/预计超出上限时返回 `Ok(false)`。
+/// 严守多币种红线（绝不引入静态汇率换算）：USD 预算累加 `estimated_usd`，CNY 预算按已入账真实微单位判断。
+pub fn check_budget_allowed(conn: &Connection, estimated_usd: f64) -> Result<bool> {
+    init_metering_schema(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT limit_micro, currency, period
+         FROM ai_budgets
+         WHERE enforce_block = 1",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut active_blocks = Vec::new();
+    for row in rows {
+        active_blocks.push(row?);
+    }
+    if active_blocks.is_empty() {
+        return Ok(true);
+    }
+
+    let now_ts = chrono::Utc::now().timestamp();
+    let est_usd_clamped = if estimated_usd.is_finite() && estimated_usd > 0.0 {
+        estimated_usd
+    } else {
+        0.0
+    };
+    let est_micro_usd = (est_usd_clamped * 1_000_000.0).round().clamp(0.0, i64::MAX as f64) as i64;
+
+    for (limit_micro, cur, period) in active_blocks {
+        if limit_micro <= 0 {
+            continue;
+        }
+        let pstart = period_start_ts(&period, now_ts);
+        let spent: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(cost_micro), 0)
+                 FROM ai_usage_events
+                 WHERE currency = ?1 AND cost_micro IS NOT NULL
+                   AND created_at_ts >= ?2 AND created_at_ts <= ?3",
+                params![cur, pstart, now_ts],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if spent >= limit_micro {
+            return Ok(false);
+        }
+        if cur.eq_ignore_ascii_case("USD") && spent.saturating_add(est_micro_usd) > limit_micro {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn period_start_ts(period: &str, now_ts: i64) -> i64 {
     match period {
         "daily" => now_ts - 86_400,

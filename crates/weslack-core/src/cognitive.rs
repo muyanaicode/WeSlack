@@ -82,9 +82,7 @@ fn call_provider_clusters(
     let transcript_lines: Vec<String> = messages
         .iter()
         .map(|m| {
-            let clean = if cfg.active == ProviderSlotId::Local
-                && cfg.providers.local.provider_type != crate::models::ProviderProtocol::LocalAgent
-            {
+            let clean = if !crate::provider_config::slot_leaves_computer(cfg) {
                 m.display_text.clone()
             } else {
                 redact_sensitive_for_llm(&m.display_text)

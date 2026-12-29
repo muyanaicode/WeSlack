@@ -6,7 +6,8 @@ use crate::models::{
     AppSettings, CandidateChannelHint, ChannelAnchor,
     ChannelBindOp, ChannelKind, ChatSession, CircleTier, ContactEntry, ContactMomentItem,
     DeepBreakdown, DegradationKind, HybridSearchHit, HybridSearchResponse, ImageOcrRecord,
-    MaterialAsset, MaterialKind, MemoryEntityKind, MemoryProfile, MessageSpan, NormalizedMessage,
+    MaterialAsset, MaterialKind, MemoryEntityKind, MemoryFactClaim, MemoryProfile, MessageSpan,
+    NormalizedMessage,
     PersonalAgentPersona, ProactiveItem, ProactiveKind, ProactivePriority, ProactiveSettings,
     ProactiveStatus, ProposedChannelDraft, RawChatMessage, SessionRoutingMode, ThreadClusterCard,
     TodoCategory, VirtualChannel, VisibilityLane, VoiceTranscriptRecord, WatchSubscription,
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const SCHEMA_INIT_REV: &str = "2026-12-24-perf100x-v1";
+const SCHEMA_INIT_REV: &str = "2026-12-29-100x-brain-v1";
 const MAX_IDLE_CONNS_PER_DB: usize = 8;
 const MAX_VECTOR_CACHE_ENTRIES: usize = 2;
 const DOMINANT_SENDER_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -837,7 +838,33 @@ impl HybridStore {
                 links_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_contact_moments_contact_ts
-                ON contact_moments(contact_id, timestamp DESC);",
+                ON contact_moments(contact_id, timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS memory_facts (
+                fact_id TEXT PRIMARY KEY,
+                memory_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                claim_text TEXT NOT NULL,
+                normalized_val TEXT NOT NULL DEFAULT '',
+                source_msg_id TEXT NOT NULL DEFAULT '',
+                source_session_id TEXT NOT NULL DEFAULT '',
+                source_ts INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                superseded_by TEXT,
+                updated_at_ts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_facts_mem_cat
+                ON memory_facts(memory_id, category, status, source_ts DESC);
+
+            CREATE TABLE IF NOT EXISTS daily_briefs (
+                brief_id TEXT PRIMARY KEY,
+                date_key TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                proactive_rev INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL,
+                generated_at_ts INTEGER NOT NULL,
+                UNIQUE(date_key, mode)
+            );",
         )?;
 
         self.ensure_session_columns()?;
@@ -4943,11 +4970,215 @@ impl HybridStore {
     }
 
     pub fn delete_memory_profile(&self, memory_id: &str) -> Result<bool> {
+        let _ = self.conn.execute(
+            "DELETE FROM memory_facts WHERE memory_id = ?1",
+            params![memory_id],
+        );
         let changed = self.conn.execute(
             "DELETE FROM memory_profiles WHERE memory_id = ?1",
             params![memory_id],
         )?;
         Ok(changed > 0)
+    }
+
+    /// 幂等写入带来源溯源与状态标记的记忆事实条目。
+    pub fn upsert_memory_fact(&self, fact: &MemoryFactClaim) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO memory_facts(
+                fact_id, memory_id, category, claim_text, normalized_val,
+                source_msg_id, source_session_id, source_ts, status, superseded_by, updated_at_ts
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(fact_id) DO UPDATE SET
+                claim_text = excluded.claim_text,
+                normalized_val = excluded.normalized_val,
+                status = CASE
+                    WHEN memory_facts.status = 'superseded' AND excluded.status = 'active' THEN 'superseded'
+                    ELSE excluded.status
+                END,
+                superseded_by = COALESCE(memory_facts.superseded_by, excluded.superseded_by),
+                updated_at_ts = excluded.updated_at_ts",
+            params![
+                fact.fact_id,
+                fact.memory_id,
+                fact.category,
+                fact.claim_text,
+                fact.normalized_val,
+                fact.source_msg_id,
+                fact.source_session_id,
+                fact.source_ts,
+                fact.status,
+                fact.superseded_by,
+                fact.updated_at_ts
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_memory_facts(
+        &self,
+        memory_id: &str,
+        include_superseded: bool,
+    ) -> Result<Vec<MemoryFactClaim>> {
+        let sql = if include_superseded {
+            "SELECT fact_id, memory_id, category, claim_text, normalized_val,
+                    source_msg_id, source_session_id, source_ts, status, superseded_by, updated_at_ts
+             FROM memory_facts
+             WHERE memory_id = ?1
+             ORDER BY source_ts DESC, updated_at_ts DESC
+             LIMIT 100"
+        } else {
+            "SELECT fact_id, memory_id, category, claim_text, normalized_val,
+                    source_msg_id, source_session_id, source_ts, status, superseded_by, updated_at_ts
+             FROM memory_facts
+             WHERE memory_id = ?1 AND status != 'superseded'
+             ORDER BY source_ts DESC, updated_at_ts DESC
+             LIMIT 100"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![memory_id], |r| {
+            Ok(MemoryFactClaim {
+                fact_id: r.get(0)?,
+                memory_id: r.get(1)?,
+                category: r.get(2)?,
+                claim_text: r.get(3)?,
+                normalized_val: r.get(4)?,
+                source_msg_id: r.get(5)?,
+                source_session_id: r.get(6)?,
+                source_ts: r.get(7)?,
+                status: r.get(8)?,
+                superseded_by: r.get(9)?,
+                updated_at_ts: r.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 将同一档案与类别下的旧事实标记为 `superseded`（时间更新或用户拍板裁决）。
+    pub fn supersede_memory_facts_in_category(
+        &self,
+        memory_id: &str,
+        category: &str,
+        keep_fact_id: &str,
+        newer_ts_limit: Option<i64>,
+        now_ts: i64,
+    ) -> Result<usize> {
+        let changed = match newer_ts_limit {
+            Some(max_ts) => self.conn.execute(
+                "UPDATE memory_facts
+                 SET status = 'superseded', superseded_by = ?1, updated_at_ts = ?2
+                 WHERE memory_id = ?3 AND category = ?4 AND fact_id != ?1
+                   AND status != 'superseded' AND source_ts <= ?5",
+                params![keep_fact_id, now_ts, memory_id, category, max_ts],
+            )?,
+            None => self.conn.execute(
+                "UPDATE memory_facts
+                 SET status = 'superseded', superseded_by = ?1, updated_at_ts = ?2
+                 WHERE memory_id = ?3 AND category = ?4 AND fact_id != ?1
+                   AND status != 'superseded'",
+                params![keep_fact_id, now_ts, memory_id, category],
+            )?,
+        };
+        Ok(changed)
+    }
+
+    pub fn update_memory_conflict_alerts(
+        &self,
+        memory_id: &str,
+        alerts: &[String],
+    ) -> Result<()> {
+        let raw = serde_json::to_string(alerts).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "UPDATE memory_profiles SET conflict_alerts_json = ?1 WHERE memory_id = ?2",
+            params![raw, memory_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_memory_conflict_alerts_stored(&self, memory_id: &str) -> Result<Vec<String>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT conflict_alerts_json FROM memory_profiles WHERE memory_id = ?1 LIMIT 1",
+                params![memory_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn get_cached_daily_brief(
+        &self,
+        date_key: &str,
+        mode: &str,
+    ) -> Result<Option<(u64, String, i64)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT proactive_rev, payload_json, generated_at_ts
+                 FROM daily_briefs
+                 WHERE date_key = ?1 AND mode = ?2
+                 LIMIT 1",
+                params![date_key, mode],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn save_daily_brief(
+        &self,
+        brief_id: &str,
+        date_key: &str,
+        mode: &str,
+        proactive_rev: u64,
+        payload_json: &str,
+        generated_at_ts: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO daily_briefs(brief_id, date_key, mode, proactive_rev, payload_json, generated_at_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(date_key, mode) DO UPDATE SET
+                brief_id = excluded.brief_id,
+                proactive_rev = excluded.proactive_rev,
+                payload_json = excluded.payload_json,
+                generated_at_ts = excluded.generated_at_ts",
+            params![
+                brief_id,
+                date_key,
+                mode,
+                proactive_rev as i64,
+                payload_json,
+                generated_at_ts
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 生成今日新晨/晚报前，自动把历史未关的旧 `daily-brief` 卡片归档为 `auto_resolved`，杜绝简报堆积。
+    pub fn auto_resolve_open_daily_briefs(
+        &self,
+        keep_dedup_key: &str,
+        now_ts: i64,
+    ) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE proactive_items
+             SET status = 'auto_resolved', updated_at_ts = ?1
+             WHERE session_id = 'daily-brief'
+               AND status IN ('pending', 'notified', 'snoozed')
+               AND dedup_key != ?2",
+            params![now_ts, keep_dedup_key],
+        )?;
+        if changed > 0 {
+            let _ = self.bump_proactive_rev();
+        }
+        Ok(changed)
     }
 
     /// 检测库中是否存在真实 `wechat_vault` 同步来的消息（区分真实主理人库与合成单元测试夹具库）。
@@ -5056,14 +5287,80 @@ impl HybridStore {
         Ok((owner_msgs, senders.len()))
     }
 
-    /// 拉取近窗内优先会话（1:1 私聊、filehelper、家人、活跃交付群）尚未转写的语音消息。
+    fn media_backoff_clause(&self, modality: &str) -> Option<String> {
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media_perception_attempts' LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if !exists {
+            return None;
+        }
+        let mut cols = HashSet::new();
+        if let Ok(mut stmt) = self.conn.prepare("PRAGMA table_info(media_perception_attempts)") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+                for name in rows.flatten() {
+                    cols.insert(name);
+                }
+            }
+        }
+        if !cols.contains("message_id") {
+            return None;
+        }
+        let mod_filter = if cols.contains("modality") {
+            format!("AND mpa.modality = '{modality}'")
+        } else if cols.contains("kind") {
+            format!("AND mpa.kind = '{modality}'")
+        } else {
+            String::new()
+        };
+        let mut active_conds = Vec::new();
+        if cols.contains("status") && cols.contains("next_retry_ts") {
+            active_conds.push(
+                "(mpa.status IN ('done', 'no_text', 'permanent_failed', 'permanent_skip', 'skipped') OR (mpa.status = 'retry' AND mpa.next_retry_ts > ?3))",
+            );
+        } else {
+            if cols.contains("next_retry_ts") {
+                active_conds.push("mpa.next_retry_ts > ?3");
+            }
+            if cols.contains("status") {
+                active_conds.push(
+                    "mpa.status IN ('permanent_skip', 'no_text', 'done', 'skipped', 'permanent_failed')",
+                );
+            }
+        }
+        if cols.contains("permanent") {
+            active_conds.push("mpa.permanent != 0");
+        }
+        if active_conds.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "AND NOT EXISTS (
+                SELECT 1 FROM media_perception_attempts mpa
+                WHERE mpa.message_id = m.message_id {mod_filter}
+                  AND ({})
+            )",
+            active_conds.join(" OR ")
+        ))
+    }
+
+    /// 拉取近窗内优先会话（1:1 私聊、filehelper、家人、活跃交付群、商机跟进）尚未转写的语音消息，自动跳过退避期内的毒丸。
     pub fn list_recent_priority_untranscribed_voices(
         &self,
         since_ts: i64,
         limit: usize,
     ) -> Result<Vec<NormalizedMessage>> {
         let lim = limit.clamp(1, 20) as i64;
-        let mut stmt = self.conn.prepare(
+        let now_ts = chrono::Utc::now().timestamp();
+        let backoff = self.media_backoff_clause("voice");
+        let sql = format!(
             "SELECT m.message_id, m.session_id, m.session_title, m.sender_id, m.sender_name,
                     m.timestamp, m.msg_type, m.display_text, m.segmented_terms, m.degradation, m.source_channel
              FROM messages m
@@ -5074,39 +5371,61 @@ impl HybridStore {
                AND (m.msg_type IN ('voice', 'audio') OR m.display_text LIKE '[语音%')
                AND (m.degradation = 'voice_untranscribed' OR m.display_text LIKE '%暂未转写%')
                AND NOT EXISTS (SELECT 1 FROM voice_transcripts vt WHERE vt.message_id = m.message_id)
+               {}
              ORDER BY m.timestamp DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![since_ts, lim], map_message_row)?;
+            backoff.as_deref().unwrap_or("")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        if backoff.as_deref().map(|s| s.contains("?3")).unwrap_or(false) {
+            let rows = stmt.query_map(params![since_ts, lim, now_ts], map_message_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let rows = stmt.query_map(params![since_ts, lim], map_message_row)?;
+            for row in rows {
+                out.push(row?);
+            }
         }
         Ok(out)
     }
 
-    /// 拉取近窗内优先会话尚未执行端侧 OCR 的图片消息。
+    /// 拉取近窗内优先会话（含 `prospect_followup`）尚未执行端侧 OCR 的图片消息，自动跳过退避期内的毒丸。
     pub fn list_recent_unocrd_image_messages(
         &self,
         since_ts: i64,
         limit: usize,
     ) -> Result<Vec<NormalizedMessage>> {
         let lim = limit.clamp(1, 20) as i64;
-        let mut stmt = self.conn.prepare(
+        let now_ts = chrono::Utc::now().timestamp();
+        let backoff = self.media_backoff_clause("ocr");
+        let sql = format!(
             "SELECT m.message_id, m.session_id, m.session_title, m.sender_id, m.sender_name,
                     m.timestamp, m.msg_type, m.display_text, m.segmented_terms, m.degradation, m.source_channel
              FROM messages m
              JOIN sessions s ON s.session_id = m.session_id
              WHERE s.whitelisted = 1 AND s.blacklisted = 0
-               AND (s.is_group = 0 OR s.session_id = 'filehelper' OR s.circle IN ('family_inner', 'customer_delivery'))
+               AND (s.is_group = 0 OR s.session_id = 'filehelper' OR s.circle IN ('family_inner', 'customer_delivery', 'prospect_followup'))
                AND m.timestamp >= ?1
                AND m.msg_type = 'image'
                AND NOT EXISTS (SELECT 1 FROM image_ocr_records ocr WHERE ocr.message_id = m.message_id)
+               {}
              ORDER BY m.timestamp DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![since_ts, lim], map_message_row)?;
+            backoff.as_deref().unwrap_or("")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        if backoff.as_deref().map(|s| s.contains("?3")).unwrap_or(false) {
+            let rows = stmt.query_map(params![since_ts, lim, now_ts], map_message_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let rows = stmt.query_map(params![since_ts, lim], map_message_row)?;
+            for row in rows {
+                out.push(row?);
+            }
         }
         Ok(out)
     }

@@ -129,13 +129,28 @@ fn score_subscription_match(
     (kw_hits.min(0.75) + sim * 0.35 + intent_boost).min(1.0)
 }
 
+fn has_non_negated_hint(text: &str, hints: &[&str]) -> bool {
+    let lower = text.to_lowercase();
+    for h in hints {
+        let needle = h.to_lowercase();
+        let mut search_from = 0usize;
+        while let Some(rel) = lower.get(search_from..).and_then(|s| s.find(&needle)) {
+            let abs = search_from + rel;
+            if !crate::intel_reasoner::has_chinese_negation_before(&lower, abs) {
+                return true;
+            }
+            search_from = abs + needle.len().max(1);
+        }
+    }
+    false
+}
+
 fn needs_material_hint(text: &str) -> bool {
     let hints = [
         "发一下", "发份", "发个", "资料", "案例", "手册", "介绍", "报价单", "报价", "方案",
         "产品册", "规格", "参数", "证书", "合同", "pdf", "ppt", "简历", "清单",
     ];
-    let lower = text.to_lowercase();
-    hints.iter().any(|h| lower.contains(h))
+    has_non_negated_hint(text, &hints)
 }
 
 fn is_quote_or_order_signal(text: &str) -> bool {
@@ -143,8 +158,12 @@ fn is_quote_or_order_signal(text: &str) -> bool {
         "报价", "单价", "多少钱", "预算", "下单", "接单", "合同", "尾款", "定金", "锁价",
         "fob", "cif", "usd", "rmb", "含税", "总包", "合作方案", "截关",
     ];
-    let lower = text.to_lowercase();
-    hints.iter().any(|h| lower.contains(h))
+    if has_non_negated_hint(text, &hints) {
+        return true;
+    }
+    crate::intel_reasoner::scan_negation_guarded_intents(text)
+        .iter()
+        .any(|(kind, _)| *kind == "quote_request")
 }
 
 fn is_family_urgent_signal(text: &str) -> bool {
@@ -152,25 +171,109 @@ fn is_family_urgent_signal(text: &str) -> bool {
         "急", "医院", "生病", "发烧", "接孩子", "接我", "钥匙", "航班", "高铁", "买药",
         "回来吃饭", "几点回来", "帮我带", "纪念日", "生日", "体检", "?", "？",
     ];
-    hints.iter().any(|h| text.contains(h))
+    has_non_negated_hint(text, &hints)
 }
 
 fn is_question_or_request(text: &str) -> bool {
+    // 若整句本质是否定结束语（如「不用报价了，谢谢」「先不用发了」「取消吧」），绝不触发未回 SLA
+    if is_negated_closing(text) {
+        return false;
+    }
     let hints = [
         "?", "？", "请", "能否", "可以吗", "什么时候", "多久", "多少钱", "帮我", "麻烦",
         "确认", "怎么", "发一下", "发个", "@",
     ];
-    hints.iter().any(|h| text.contains(h))
+    has_non_negated_hint(text, &hints)
+}
+
+fn is_negated_closing(text: &str) -> bool {
+    let trimmed = text.trim();
+    const NEG_CLOSERS: &[&str] = &[
+        "不用报价", "先不报价", "不用发", "先不用", "不用回", "不用了", "不需要了",
+        "取消吧", "算了", "已搞定", "不用麻烦", "先不处理",
+    ];
+    NEG_CLOSERS.iter().any(|c| trimmed.contains(c))
+        && crate::intel_reasoner::scan_negation_guarded_intents(trimmed).is_empty()
+}
+
+fn normalize_manual_reminder_key(title: &str) -> String {
+    let cleaned: String = title
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '，' | '。' | '！' | '!' | '？' | '?' | ':' | '：' | ',' | '.'))
+        .take(36)
+        .collect();
+    if cleaned.is_empty() {
+        title.trim().to_lowercase()
+    } else {
+        cleaned
+    }
+}
+
+fn demote_priority(prio: ProactivePriority) -> ProactivePriority {
+    match prio {
+        ProactivePriority::P0Urgent => ProactivePriority::P1Important,
+        ProactivePriority::P1Important => ProactivePriority::P2Digest,
+        ProactivePriority::P2Digest => ProactivePriority::P2Digest,
+    }
 }
 
 fn build_circle_reply(
+    store: &HybridStore,
     voice: &crate::models::OwnerVoiceProfile,
+    session: Option<&ChatSession>,
     circle: CircleTier,
     kind: ProactiveKind,
+    sender_name: Option<&str>,
     text_hint: &str,
     matched_title: Option<&str>,
 ) -> String {
-    voice.draft_natural_reply(circle, kind, text_hint, matched_title)
+    let sep = if voice.uses_space_clauses { " " } else { "，" };
+    let clean_hint = truncate_chars(text_hint.trim(), 26);
+    let is_group = session.map(|s| s.is_group).unwrap_or(false);
+    let group_prefix = if is_group {
+        sender_name
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && *n != "群成员" && *n != "我")
+            .map(|n| format!("@{n} "))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let raw = if circle == CircleTier::FamilyInner {
+        if clean_hint.chars().count() >= 4 {
+            format!("收到啦{sep}「{clean_hint}」我记着呢 手头这点事收个尾马上回你")
+        } else {
+            voice.draft_natural_reply(circle, kind, text_hint, matched_title)
+        }
+    } else if clean_hint.chars().count() >= 5
+        && !matches!(kind, ProactiveKind::FriendNurture | ProactiveKind::DailyBrief)
+    {
+        let lower = text_hint.to_lowercase();
+        if let Some(mat) = matched_title {
+            format!("{group_prefix}关于「{clean_hint}」{sep}我先把《{mat}》发你 看完有要调整的直接说")
+        } else if lower.contains("报价") || lower.contains("单价") || lower.contains("预算") {
+            format!("{group_prefix}「{clean_hint}」我核对下具体口径{sep}马上发你确认")
+        } else if lower.contains("合同") || lower.contains("发票") || lower.contains("申报") || lower.contains("个税") {
+            format!("{group_prefix}收到{sep}「{clean_hint}」我核完细节把确认点发你")
+        } else if lower.contains("开会") || lower.contains("约") || lower.contains("几点") || lower.contains("时间") {
+            format!("{group_prefix}「{clean_hint}」我看了下时间{sep}你把方便的时段发我")
+        } else if lower.contains("看房") || lower.contains("楼层") || lower.contains("房子") {
+            format!("{group_prefix}好{sep}「{clean_hint}」没问题 你把具体位置和楼层发我下")
+        } else if kind == ProactiveKind::ScheduledReminder {
+            format!("{group_prefix}跟进一下「{clean_hint}」{sep}我这边按进度确认好发你")
+        } else if kind == ProactiveKind::FollowupNudge {
+            format!("{group_prefix}上次提到的「{clean_hint}」进展怎么样了{sep}有需要我补充的随时说")
+        } else {
+            format!("{group_prefix}刚看到「{clean_hint}」{sep}我看下细节马上给你准信")
+        }
+    } else {
+        voice.draft_natural_reply(circle, kind, text_hint, matched_title)
+    };
+    let bans = crate::ops_engine::list_learned_banned_phrases(store.raw_conn());
+    crate::ops_engine::humanize_reply_draft_with_bans(&raw, voice.uses_space_clauses, &bans)
 }
 
 /// 对单个白名单会话执行增量主动事件扫描，严格只消费游标之后的新消息并推进水位线。
@@ -196,12 +299,24 @@ pub fn evaluate_session_proactive_events(
 
     let settings = store.load_settings()?;
     let owner_identities = crate::personal_brain::resolve_owner_identities(store);
+    crate::ops_engine::cache_detected_owner_identities(store.raw_conn(), &owner_identities);
     let owner_voice = crate::personal_brain::learn_owner_voice_profile(store);
+    // 顺手执行双向承诺自动抽取与履约对账（严格同会话增量窗口、零额外 DB 扫描）
+    let _ = crate::ops_engine::extract_and_reconcile_commitments(
+        store,
+        session,
+        &messages,
+        &owner_identities,
+        now_ts,
+    );
     let latest_owner_ts = store
         .latest_owner_reply_ts(&session.session_id, &owner_identities)
         .ok()
         .flatten()
         .unwrap_or(0);
+    if latest_owner_ts > 0 {
+        let _ = store.auto_resolve_session_items_before(&session.session_id, latest_owner_ts);
+    }
     let subscriptions = store.list_subscriptions()?;
     let dim = store.locked_embedding_dim().unwrap_or(64);
     let mut created = 0usize;
@@ -229,15 +344,10 @@ pub fn evaluate_session_proactive_events(
         let is_self = is_self_message(msg, &owner_identities);
         if is_self {
             let _ = store.auto_resolve_session_items_before(&session.session_id, msg.timestamp)?;
-            // 仍检查我方是否发出了新的明确时间承诺（如「我下午3点发你方案」）
+            // 仍检查我方是否发出了新的明确时间承诺（经中文否定词守卫，如「我下午3点发你方案」）
             if let Some(span) = parse_temporal_expression(text, msg.timestamp) {
-                let has_promise = text.contains("发你")
-                    || text.contains("发群里")
-                    || text.contains("给你")
-                    || text.contains("我来")
-                    || text.contains("安排")
-                    || text.contains("看房")
-                    || text.contains("确认");
+                let promise_cues = ["发你", "发群里", "给你", "我来", "安排", "看房", "确认"];
+                let has_promise = has_non_negated_hint(text, &promise_cues);
                 if has_promise {
                     let dedup_key = sha256_short(&format!(
                         "self_commit|{}|{}",
@@ -256,9 +366,12 @@ pub fn evaluate_session_proactive_events(
                         summary: format!("你在「{}」中约定：{}", session.title, truncate_chars(text, 72)),
                         evidence_excerpt: truncate_chars(text, 140),
                         suggested_reply: build_circle_reply(
+                            store,
                             &owner_voice,
+                            Some(session),
                             session.circle,
                             ProactiveKind::ScheduledReminder,
+                            None,
                             text,
                             None,
                         ),
@@ -272,6 +385,15 @@ pub fn evaluate_session_proactive_events(
                         waiting_on: "owner".to_string(),
                     };
                     if store.upsert_proactive_item(&item, &[])? {
+                        let _ = crate::ops_engine::record_entity_link(
+                            store.raw_conn(),
+                            "wechat_msg",
+                            &msg.message_id,
+                            "proactive_item",
+                            &item.item_id,
+                            "triggered",
+                            now_ts,
+                        );
                         created += 1;
                     }
                 }
@@ -319,9 +441,12 @@ pub fn evaluate_session_proactive_events(
                 ),
                 evidence_excerpt: format!("{}：{}", msg.sender_name, truncate_chars(text, 140)),
                 suggested_reply: build_circle_reply(
+                    store,
                     &owner_voice,
+                    Some(session),
                     session.circle,
                     ProactiveKind::OpportunityRadar,
+                    Some(&msg.sender_name),
                     text,
                     first_mat_title,
                 ),
@@ -380,9 +505,12 @@ pub fn evaluate_session_proactive_events(
                     ),
                     evidence_excerpt: format!("{}：{}", msg.sender_name, truncate_chars(text, 140)),
                     suggested_reply: build_circle_reply(
+                        store,
                         &owner_voice,
+                        Some(session),
                         CircleTier::FamilyInner,
                         ProactiveKind::FamilyCare,
+                        Some(&msg.sender_name),
                         text,
                         None,
                     ),
@@ -402,8 +530,8 @@ pub fn evaluate_session_proactive_events(
             continue;
         }
 
-        // 4. 接单交付 / 商机跟进 / 好友维护：过滤单向广告与结束客套后再识别真实诉求
-        if crate::personal_brain::is_noise_or_closing_text(text) {
+        // 4. 接单交付 / 商机跟进 / 好友维护：过滤单向广告、结束客套与明确否定语句后再识别真实诉求
+        if crate::personal_brain::is_noise_or_closing_text(text) || is_negated_closing(text) {
             continue;
         }
         let mentioned_me = settings
@@ -426,7 +554,7 @@ pub fn evaluate_session_proactive_events(
             let mat_ids: Vec<String> = matched.iter().map(|m| m.asset_id.clone()).collect();
             let first_mat = matched.first().map(|m| m.title.as_str());
 
-            let (kind, priority, title) = if mentioned_me {
+            let (kind, mut priority, title) = if mentioned_me {
                 (
                     ProactiveKind::OrderOrService,
                     ProactivePriority::P0Urgent,
@@ -462,6 +590,27 @@ pub fn evaluate_session_proactive_events(
                 )
             };
 
+            // 闭环反馈学习守卫：若用户连续忽略同类提醒已形成自动静默/降权规则，严格遵从
+            if crate::ops_engine::is_suppressed_by_feedback(
+                store.raw_conn(),
+                &session.session_id,
+                kind.as_str(),
+                &msg.sender_id,
+            )
+            .unwrap_or(false)
+            {
+                continue;
+            }
+            if crate::ops_engine::is_demoted_by_feedback(
+                store.raw_conn(),
+                &session.session_id,
+                kind.as_str(),
+            )
+            .unwrap_or(false)
+            {
+                priority = demote_priority(priority);
+            }
+
             let summary = if let Some(mat) = first_mat {
                 format!(
                     "已从随手资料库自动匹配《{}》，支持一键装填粘贴发送并附建议回复。",
@@ -492,9 +641,12 @@ pub fn evaluate_session_proactive_events(
                 summary,
                 evidence_excerpt: format!("{}：{}", msg.sender_name, truncate_chars(text, 140)),
                 suggested_reply: build_circle_reply(
+                    store,
                     &owner_voice,
+                    Some(session),
                     session.circle,
                     kind,
+                    Some(&msg.sender_name),
                     text,
                     first_mat,
                 ),
@@ -515,6 +667,15 @@ pub fn evaluate_session_proactive_events(
                 waiting_on: "owner".to_string(),
             };
             if store.upsert_proactive_item(&item, &mat_ids)? {
+                let _ = crate::ops_engine::record_entity_link(
+                    store.raw_conn(),
+                    "wechat_msg",
+                    &msg.message_id,
+                    "proactive_item",
+                    &item.item_id,
+                    "triggered",
+                    now_ts,
+                );
                 created += 1;
             }
         }
@@ -530,10 +691,15 @@ pub fn evaluate_session_proactive_events(
 pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<usize> {
     let p_cfg = store.load_proactive_settings()?;
     let owner_identities = crate::personal_brain::resolve_owner_identities(store);
+    crate::ops_engine::cache_detected_owner_identities(store.raw_conn(), &owner_identities);
     let owner_voice = crate::personal_brain::learn_owner_voice_profile(store);
     let sessions = store.list_sessions()?;
     let mut created = 0usize;
     let mut friend_nurture_created = 0usize;
+    let session_map: std::collections::HashMap<String, ChatSession> = sessions
+        .iter()
+        .map(|s| (s.session_id.clone(), s.clone()))
+        .collect();
 
     for session in &sessions {
         if !session.whitelisted
@@ -575,6 +741,10 @@ pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<us
         };
         let elapsed_secs = now_ts.saturating_sub(last_msg.timestamp);
         let last_is_self = is_self_message(last_msg, &owner_identities);
+        if last_is_self {
+            // 若主理人已在微信发出了最新回复，自动消警该会话早于该回复的未回卡片
+            let _ = store.auto_resolve_session_items_before(&session.session_id, last_msg.timestamp);
+        }
         if crate::personal_brain::is_noise_or_closing_text(&last_msg.display_text) {
             continue;
         }
@@ -611,12 +781,32 @@ pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<us
                 } else {
                     ProactiveKind::OrderOrService
                 };
+                if crate::ops_engine::is_suppressed_by_feedback(
+                    store.raw_conn(),
+                    &session.session_id,
+                    kind.as_str(),
+                    &last_msg.sender_id,
+                )
+                .unwrap_or(false)
+                {
+                    continue;
+                }
+                let mut priority = ProactivePriority::P0Urgent;
+                if crate::ops_engine::is_demoted_by_feedback(
+                    store.raw_conn(),
+                    &session.session_id,
+                    kind.as_str(),
+                )
+                .unwrap_or(false)
+                {
+                    priority = demote_priority(priority);
+                }
                 let item = ProactiveItem {
                     item_id: format!("pi-{}", &dedup_key[..12]),
                     dedup_key,
                     kind,
                     circle: session.circle,
-                    priority: ProactivePriority::P0Urgent,
+                    priority,
                     status: ProactiveStatus::Pending,
                     session_id: session.session_id.clone(),
                     session_title: session.title.clone(),
@@ -631,9 +821,12 @@ pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<us
                         truncate_chars(&last_msg.display_text, 140)
                     ),
                     suggested_reply: build_circle_reply(
+                        store,
                         &owner_voice,
+                        Some(session),
                         session.circle,
                         kind,
+                        Some(&last_msg.sender_name),
                         &last_msg.display_text,
                         matched.first().map(|m| m.title.as_str()),
                     ),
@@ -681,9 +874,12 @@ pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<us
                         truncate_chars(&last_msg.display_text, 120)
                     ),
                     suggested_reply: build_circle_reply(
+                        store,
                         &owner_voice,
+                        Some(session),
                         CircleTier::ProspectFollowup,
                         ProactiveKind::FollowupNudge,
+                        Some(&last_msg.sender_name),
                         &last_msg.display_text,
                         matched.first().map(|m| m.title.as_str()),
                     ),
@@ -739,9 +935,12 @@ pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<us
                         truncate_chars(&last_msg.display_text, 120)
                     ),
                     suggested_reply: build_circle_reply(
+                        store,
                         &owner_voice,
+                        Some(session),
                         CircleTier::NetworkNurture,
                         ProactiveKind::FriendNurture,
+                        Some(&last_msg.sender_name),
                         &last_msg.display_text,
                         matched.first().map(|m| m.title.as_str()),
                     ),
@@ -757,6 +956,127 @@ pub fn evaluate_ambient_watchdogs(store: &HybridStore, now_ts: i64) -> Result<us
                 if store.upsert_proactive_item(&item, &mat_ids)? {
                     created += 1;
                     friend_nurture_created += 1;
+                }
+            }
+        }
+    }
+
+    // D. 双向承诺临期/超期雷达：我方临期 2h 内升 P0 提醒，对方超期 >24h 温和催办
+    let today = local_calendar_date(now_ts);
+    if let Ok(active_cmts) =
+        crate::ops_engine::list_commitments(store.raw_conn(), None, None, Some("active"), true)
+    {
+        for cmt in active_cmts {
+            let Some(due_ts) = cmt.due_at_ts else {
+                continue;
+            };
+            let sess_opt = session_map.get(&cmt.scope_id);
+            if let Some(s) = sess_opt {
+                if !s.whitelisted || s.blacklisted || s.agent_paused_until > now_ts {
+                    continue;
+                }
+            }
+            let stitle = sess_opt
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| cmt.scope_id.clone());
+            let circle = CircleTier::from_str_lossy(&cmt.circle);
+
+            if cmt.waiting_on == "owner" && due_ts <= now_ts + 2 * 3600 {
+                let dedup_key = format!("cmt-due:{}:{}", cmt.commitment_id, today);
+                let overdue = due_ts < now_ts;
+                let item = ProactiveItem {
+                    item_id: format!("pi-{}", &sha256_short(&dedup_key)[..12]),
+                    dedup_key,
+                    kind: ProactiveKind::ScheduledReminder,
+                    circle,
+                    priority: ProactivePriority::P0Urgent,
+                    status: ProactiveStatus::Pending,
+                    session_id: cmt.scope_id.clone(),
+                    session_title: stitle,
+                    title: if overdue {
+                        format!("我答应的事项已超期：{}", truncate_chars(&cmt.text, 26))
+                    } else {
+                        format!("我答应的事项即将到期：{}", truncate_chars(&cmt.text, 24))
+                    },
+                    summary: format!("承诺内容：{}", truncate_chars(&cmt.text, 100)),
+                    evidence_excerpt: truncate_chars(&cmt.evidence_excerpt, 140),
+                    suggested_reply: build_circle_reply(
+                        store,
+                        &owner_voice,
+                        sess_opt,
+                        circle,
+                        ProactiveKind::ScheduledReminder,
+                        None,
+                        &cmt.text,
+                        None,
+                    ),
+                    matched_materials: Vec::new(),
+                    subscription_id: None,
+                    due_at_ts: Some(due_ts),
+                    remind_at_ts: Some(now_ts),
+                    notified_at_ts: None,
+                    created_at_ts: now_ts,
+                    updated_at_ts: now_ts,
+                    waiting_on: "owner".to_string(),
+                };
+                if store.upsert_proactive_item(&item, &[])? {
+                    let _ = crate::ops_engine::record_entity_link(
+                        store.raw_conn(),
+                        "commitment",
+                        &cmt.commitment_id,
+                        "proactive_item",
+                        &item.item_id,
+                        "reminded_by",
+                        now_ts,
+                    );
+                    created += 1;
+                }
+            } else if matches!(cmt.waiting_on.as_str(), "counterparty" | "external")
+                && due_ts <= now_ts - 86_400
+            {
+                let dedup_key = format!("cmt-wait:{}:{}", cmt.commitment_id, today);
+                let item = ProactiveItem {
+                    item_id: format!("pi-{}", &sha256_short(&dedup_key)[..12]),
+                    dedup_key,
+                    kind: ProactiveKind::FollowupNudge,
+                    circle,
+                    priority: ProactivePriority::P1Important,
+                    status: ProactiveStatus::Pending,
+                    session_id: cmt.scope_id.clone(),
+                    session_title: stitle,
+                    title: format!("对方承诺已超 24 小时未交付：{}", truncate_chars(&cmt.text, 22)),
+                    summary: format!("建议温和跟进一次：{}", truncate_chars(&cmt.text, 96)),
+                    evidence_excerpt: truncate_chars(&cmt.evidence_excerpt, 140),
+                    suggested_reply: build_circle_reply(
+                        store,
+                        &owner_voice,
+                        sess_opt,
+                        circle,
+                        ProactiveKind::FollowupNudge,
+                        None,
+                        &cmt.text,
+                        None,
+                    ),
+                    matched_materials: Vec::new(),
+                    subscription_id: None,
+                    due_at_ts: Some(due_ts),
+                    remind_at_ts: Some(now_ts),
+                    notified_at_ts: None,
+                    created_at_ts: now_ts,
+                    updated_at_ts: now_ts,
+                    waiting_on: "owner".to_string(),
+                };
+                if store.upsert_proactive_item(&item, &[])? {
+                    let _ = crate::ops_engine::record_entity_link(
+                        store.raw_conn(),
+                        "commitment",
+                        &cmt.commitment_id,
+                        "proactive_item",
+                        &item.item_id,
+                        "nudged_by",
+                        now_ts,
+                    );
+                    created += 1;
                 }
             }
         }
@@ -803,7 +1123,10 @@ pub fn create_manual_reminder(
         store.match_materials_for_context(trimmed, 1)?
     };
     let mat_ids: Vec<String> = matched.iter().map(|m| m.asset_id.clone()).collect();
-    let dedup_key = sha256_short(&format!("manual|{}|{}|{}", sid, trimmed, remind_ts));
+    // 按 (session_id, 规范化提醒主题, 本地日期) 去重合并，根治同主题按秒重复触发导致的 manual-reminders P0 洪泛
+    let day_bucket = local_calendar_date(remind_ts);
+    let norm_key = normalize_manual_reminder_key(trimmed);
+    let dedup_key = sha256_short(&format!("manual|{}|{}|{}", sid, norm_key, day_bucket));
     let label = parsed
         .map(|p| p.label)
         .unwrap_or_else(|| "定时提醒".to_string());
@@ -822,9 +1145,12 @@ pub fn create_manual_reminder(
         summary: trimmed.to_string(),
         evidence_excerpt: format!("手动设定：{}", trimmed),
         suggested_reply: build_circle_reply(
+            store,
             &owner_voice,
+            None,
             circle,
             ProactiveKind::ScheduledReminder,
+            None,
             trimmed,
             matched.first().map(|m| m.title.as_str()),
         ),
@@ -1000,34 +1326,34 @@ fn maybe_generate_daily_brief(
     if store.engine_get(meta_key)?.as_deref() == Some(today) {
         return Ok(());
     }
-    let open = store.list_proactive_items(None, false, 50)?;
-    if open.is_empty() {
+    let mode = if meta_key.contains("evening") {
+        "evening"
+    } else {
+        "morning"
+    };
+    let brief = crate::memory::build_daily_rhythm_brief(store, mode, now_ts, true, true)?;
+    if brief.must_decide.is_empty()
+        && brief.waiting_nudges.is_empty()
+        && brief.slipped_today.is_empty()
+        && brief.family_care_local.is_empty()
+        && brief.fact_conflicts.is_empty()
+    {
         store.engine_set(meta_key, today)?;
         return Ok(());
     }
-    let family_cnt = open
-        .iter()
-        .filter(|i| i.circle == CircleTier::FamilyInner)
-        .count();
-    let opp_cnt = open
-        .iter()
-        .filter(|i| i.kind == ProactiveKind::OpportunityRadar)
-        .count();
-    let biz_cnt = open
-        .iter()
-        .filter(|i| {
-            matches!(
-                i.circle,
-                CircleTier::CustomerDelivery | CircleTier::ProspectFollowup
-            )
-        })
-        .count();
-    let friend_cnt = open
-        .iter()
-        .filter(|i| i.circle == CircleTier::NetworkNurture)
-        .count();
 
     let dedup_key = sha256_short(&format!("brief|{}|{}", meta_key, today));
+    // 自动消警历史旧简报卡片，防止 daily-brief 逐日堆积
+    let _ = store.auto_resolve_open_daily_briefs(&dedup_key, now_ts);
+
+    let top_highlights = brief
+        .must_decide
+        .iter()
+        .take(3)
+        .map(|i| format!("[{}] {}", i.session_title, truncate_chars(&i.title, 28)))
+        .collect::<Vec<_>>()
+        .join("；");
+
     let item = ProactiveItem {
         item_id: format!("pi-{}", &dedup_key[..12]),
         dedup_key,
@@ -1038,20 +1364,17 @@ fn maybe_generate_daily_brief(
         session_id: "daily-brief".to_string(),
         session_title: brief_title.to_string(),
         title: format!("{}（{}）", brief_title, today),
-        summary: format!(
-            "当前共有 {} 项待关注：家人关怀 {} 项、客户接单与跟进 {} 项、社群合作机会 {} 项、好友关系维护 {} 项。",
-            open.len(),
-            family_cnt,
-            biz_cnt,
-            opp_cnt,
-            friend_cnt
-        ),
-        evidence_excerpt: open
-            .iter()
-            .take(3)
-            .map(|i| format!("[{}] {}", i.circle.display_label(), i.title))
-            .collect::<Vec<_>>()
-            .join("；"),
+        summary: brief.headline,
+        evidence_excerpt: if top_highlights.is_empty() {
+            format!(
+                "待跟进对方 {} 项 · 今日空档 {} 段 · 前后说法核对 {} 处",
+                brief.waiting_nudges.len(),
+                brief.agenda_slots.len(),
+                brief.fact_conflicts.len()
+            )
+        } else {
+            top_highlights
+        },
         suggested_reply: String::new(),
         matched_materials: Vec::new(),
         subscription_id: None,

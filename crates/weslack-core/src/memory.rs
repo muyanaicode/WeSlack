@@ -6,8 +6,9 @@
 
 use crate::error::Result;
 use crate::models::{
-    ChannelKind, CircleTier, MemoryEntityKind, MemoryProfile, PersonalAgentPersona,
-    PersonalBriefReport, ProactivePriority, TRIAGE_INBOX_CHANNEL_ID,
+    BriefActionItem, ChannelKind, CircleTier, DailyRhythmBrief, MemoryEntityKind, MemoryFactClaim,
+    MemoryProfile, PersonalAgentPersona, PersonalBriefReport, ProactiveItem, ProactiveKind,
+    ProactivePriority, ProactiveStatus, TRIAGE_INBOX_CHANNEL_ID,
 };
 use crate::security::redact_sensitive_for_llm;
 use crate::storage::{segment_for_fts, HybridStore};
@@ -179,6 +180,182 @@ fn extract_filenames_from_text(text: &str) -> Vec<String> {
     files
 }
 
+fn is_superseding_fact_update(text: &str) -> bool {
+    const UPDATE_CUES: &[&str] = &[
+        "改为", "改成", "最新", "最终定版", "最终按", "确认按", "调整为", "更新为", "按新的", "重报",
+    ];
+    UPDATE_CUES.iter().any(|c| text.contains(c))
+}
+
+fn extract_provenance_facts(
+    memory_id: &str,
+    session_id: &str,
+    msg_id: &str,
+    msg_ts: i64,
+    text: &str,
+    now_ts: i64,
+) -> Vec<(MemoryFactClaim, bool)> {
+    static PRICE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static DEADLINE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let price_re = PRICE_RE.get_or_init(|| {
+        Regex::new(r"(?:(?:¥|￥|RMB\s*|USD\s*|\$)\s*\d[\d,]*(?:\.\d+)?(?:\s*万)?|\d+(?:\.\d+)?\s*(?:万元|万|元))").ok()
+    });
+    let deadline_re = DEADLINE_RE.get_or_init(|| {
+        Regex::new(r"(?:\d{1,2}月\d{1,2}[日号]|本月\d{1,2}[日号]|周[一二三四五六日天]\d{1,2}:\d{2})").ok()
+    });
+    let supersedes = is_superseding_fact_update(text);
+    let mut out = Vec::new();
+    if let Some(re) = price_re.as_ref() {
+        if let Some(m) = re.find(text) {
+            let norm: String = m.as_str().split_whitespace().collect::<Vec<_>>().join("");
+            if !norm.is_empty() {
+                out.push((
+                    MemoryFactClaim {
+                        fact_id: slug_hash("fact-price", &format!("{memory_id}|{msg_id}|{norm}")),
+                        memory_id: memory_id.to_string(),
+                        category: "price".to_string(),
+                        claim_text: truncate_chars(text, 100),
+                        normalized_val: norm,
+                        source_msg_id: msg_id.to_string(),
+                        source_session_id: session_id.to_string(),
+                        source_ts: msg_ts,
+                        status: "active".to_string(),
+                        superseded_by: None,
+                        updated_at_ts: now_ts,
+                    },
+                    supersedes,
+                ));
+            }
+        }
+    }
+    if let Some(re) = deadline_re.as_ref() {
+        if let Some(m) = re.find(text) {
+            let norm = m.as_str().to_string();
+            out.push((
+                MemoryFactClaim {
+                    fact_id: slug_hash("fact-ddl", &format!("{memory_id}|{msg_id}|{norm}")),
+                    memory_id: memory_id.to_string(),
+                    category: "deadline".to_string(),
+                    claim_text: truncate_chars(text, 100),
+                    normalized_val: norm,
+                    source_msg_id: msg_id.to_string(),
+                    source_session_id: session_id.to_string(),
+                    source_ts: msg_ts,
+                    status: "active".to_string(),
+                    superseded_by: None,
+                    updated_at_ts: now_ts,
+                },
+                supersedes,
+            ));
+        }
+    }
+    out
+}
+
+fn sync_profile_provenance_facts(
+    store: &HybridStore,
+    profile: &MemoryProfile,
+    raw_claims: &[(String, String, i64, String)],
+    now_ts: i64,
+) -> Result<Vec<String>> {
+    let mut ordered = raw_claims.to_vec();
+    ordered.sort_by_key(|(_, _, ts, _)| *ts);
+    for (sid, mid, ts, text) in ordered {
+        for (claim, supersedes) in
+            extract_provenance_facts(&profile.memory_id, &sid, &mid, ts, &text, now_ts)
+        {
+            store.upsert_memory_fact(&claim)?;
+            if supersedes {
+                let _ = store.supersede_memory_facts_in_category(
+                    &profile.memory_id,
+                    &claim.category,
+                    &claim.fact_id,
+                    Some(ts),
+                    now_ts,
+                );
+            }
+        }
+    }
+
+    let active_facts = store.list_memory_facts(&profile.memory_id, false)?;
+    let alerts = if !active_facts.is_empty() {
+        let mut by_cat: BTreeMap<String, Vec<MemoryFactClaim>> = BTreeMap::new();
+        for f in active_facts {
+            by_cat.entry(f.category.clone()).or_default().push(f);
+        }
+        let mut computed = Vec::new();
+        for (cat, claims) in &by_cat {
+            let mut vals: BTreeSet<String> = BTreeSet::new();
+            let mut msg_ids: BTreeSet<String> = BTreeSet::new();
+            for c in claims {
+                if !c.normalized_val.trim().is_empty() {
+                    vals.insert(c.normalized_val.clone());
+                }
+                if !c.source_msg_id.trim().is_empty() {
+                    msg_ids.insert(c.source_msg_id.clone());
+                }
+            }
+            if vals.len() >= 2 {
+                let preview: Vec<String> = vals.iter().take(4).cloned().collect();
+                let label = if cat == "price" {
+                    format!("检测到多版本金额口径（{}），请核对最新定版", preview.join(" / "))
+                } else {
+                    format!("检测到多处不同时间节点（{}），请确认最新排期", preview.join(" / "))
+                };
+                computed.push(label.clone());
+
+                if msg_ids.len() >= 2 {
+                    let dedup_key = format!(
+                        "fact-conflict:{}:{}:{}",
+                        profile.memory_id,
+                        cat,
+                        slug_hash("fc", &preview.join("|"))
+                    );
+                    let primary_sid = profile
+                        .linked_session_ids
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                    let evidence = claims
+                        .iter()
+                        .take(2)
+                        .map(|c| truncate_chars(&c.claim_text, 64))
+                        .collect::<Vec<_>>()
+                        .join(" ｜ ");
+                    let item = ProactiveItem {
+                        item_id: format!("pi-{}", &slug_hash("fc", &dedup_key)[3..15]),
+                        dedup_key,
+                        kind: ProactiveKind::FactConflict,
+                        circle: profile.circle,
+                        priority: ProactivePriority::P1Important,
+                        status: ProactiveStatus::Pending,
+                        session_id: primary_sid,
+                        session_title: profile.title.clone(),
+                        title: format!("前后说法不一致 · {}", truncate_chars(&profile.title, 20)),
+                        summary: label,
+                        evidence_excerpt: evidence,
+                        suggested_reply: String::new(),
+                        matched_materials: Vec::new(),
+                        subscription_id: None,
+                        due_at_ts: None,
+                        remind_at_ts: None,
+                        notified_at_ts: None,
+                        created_at_ts: now_ts,
+                        updated_at_ts: now_ts,
+                        waiting_on: "owner".to_string(),
+                    };
+                    let _ = store.upsert_proactive_item(&item, &[]);
+                }
+            }
+        }
+        computed
+    } else {
+        detect_fact_conflicts(&profile.key_facts)
+    };
+    let _ = store.update_memory_conflict_alerts(&profile.memory_id, &alerts);
+    Ok(alerts)
+}
+
 fn looks_like_fact_sentence(text: &str) -> bool {
     let t = text.trim();
     if t.chars().count() < 8 {
@@ -218,6 +395,7 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
         linked_sessions: Vec<String>,
         workspace_path: Option<String>,
         recent_files: Vec<String>,
+        raw_fact_msgs: Vec<(String, String, i64, String)>,
         source_count: usize,
     }
     let mut people: BTreeMap<String, PersonAcc> = BTreeMap::new();
@@ -263,6 +441,7 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
             linked_sessions: Vec::new(),
             workspace_path: None,
             recent_files: Vec::new(),
+            raw_fact_msgs: Vec::new(),
             source_count: 1,
         });
         if acc.subtitle == "联系人" && subtitle != "联系人" {
@@ -314,6 +493,7 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
                 linked_sessions: Vec::new(),
                 workspace_path: ws_path.clone(),
                 recent_files: Vec::new(),
+                raw_fact_msgs: Vec::new(),
                 source_count: 0,
             });
             acc.scope_tier.absorb(incoming_scope);
@@ -335,6 +515,14 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
                         &truncate_chars(&m.display_text, 96),
                         8,
                     );
+                    if acc.raw_fact_msgs.len() < 16 {
+                        acc.raw_fact_msgs.push((
+                            s.session_id.clone(),
+                            m.message_id.clone(),
+                            m.timestamp,
+                            m.display_text.clone(),
+                        ));
+                    }
                 }
                 for f in extract_filenames_from_text(&m.display_text) {
                     push_unique_bounded(&mut acc.recent_files, &f, 8);
@@ -376,6 +564,7 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
                     linked_sessions: Vec::new(),
                     workspace_path: ws_path.clone(),
                     recent_files: Vec::new(),
+                    raw_fact_msgs: Vec::new(),
                     source_count: 0,
                 });
                 acc.scope_tier.absorb(incoming_scope);
@@ -394,6 +583,14 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
                         &truncate_chars(&m.display_text, 96),
                         8,
                     );
+                    if acc.raw_fact_msgs.len() < 16 {
+                        acc.raw_fact_msgs.push((
+                            s.session_id.clone(),
+                            m.message_id.clone(),
+                            m.timestamp,
+                            m.display_text.clone(),
+                        ));
+                    }
                 }
                 for f in extract_filenames_from_text(&m.display_text) {
                     push_unique_bounded(&mut acc.recent_files, &f, 8);
@@ -461,6 +658,7 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
                     linked_sessions: Vec::new(),
                     workspace_path: None,
                     recent_files: Vec::new(),
+                    raw_fact_msgs: Vec::new(),
                     source_count: 1,
                 });
                 Some(new_key)
@@ -568,7 +766,18 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
         }
     }
 
-    for acc in people.into_values().take(48) {
+    // 解除旧版 48 人硬截断：按承诺、工作区、活跃度排序，保留前 200 位真实活跃联系人
+    let mut ranked_people: Vec<PersonAcc> = people.into_values().collect();
+    ranked_people.sort_by(|a, b| {
+        b.commitments
+            .len()
+            .cmp(&a.commitments.len())
+            .then_with(|| b.workspace_path.is_some().cmp(&a.workspace_path.is_some()))
+            .then_with(|| b.source_count.cmp(&a.source_count))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+
+    for acc in ranked_people.into_iter().take(200) {
         let summary = if !acc.commitments.is_empty() {
             format!(
                 "{}（{}），当前有 {} 项待跟进承诺：{}",
@@ -606,7 +815,8 @@ pub fn synthesize_memories(store: &HybridStore, now_ts: i64) -> Result<usize> {
             source_count: acc.source_count.max(1),
             updated_ts: now_ts,
         };
-        upsert_memory_profile_guarded(store, &profile, true)?;
+        let saved = upsert_memory_profile_guarded(store, &profile, true)?;
+        let _ = sync_profile_provenance_facts(store, &saved, &acc.raw_fact_msgs, now_ts);
         written += 1;
     }
 
@@ -1136,14 +1346,22 @@ pub fn collect_profile_recent_moments(store: &HybridStore, prof: &MemoryProfile)
     out
 }
 
-/// 将长期记忆档案序列化为面向前端的 JSON，并动态附带口径变动提示与非家人朋友圈动态。
+/// 将长期记忆档案序列化为面向前端的 JSON，并动态附带溯源口径变动提示与非家人朋友圈动态。
 pub fn enrich_memory_profile_json(store: &HybridStore, prof: &MemoryProfile) -> Value {
     let mut val = serde_json::to_value(prof).unwrap_or_else(|_| json!({}));
-    let conflicts = detect_fact_conflicts(&prof.key_facts);
+    let active_facts = store.list_memory_facts(&prof.memory_id, false).unwrap_or_default();
+    let conflicts = if !active_facts.is_empty() {
+        store
+            .get_memory_conflict_alerts_stored(&prof.memory_id)
+            .unwrap_or_default()
+    } else {
+        detect_fact_conflicts(&prof.key_facts)
+    };
     let moments = collect_profile_recent_moments(store, prof);
     if let Some(obj) = val.as_object_mut() {
         obj.insert("conflict_alerts".to_string(), json!(conflicts));
         obj.insert("recent_moments".to_string(), json!(moments));
+        obj.insert("fact_claims".to_string(), json!(active_facts));
     }
     val
 }
@@ -1171,11 +1389,45 @@ pub fn enrich_memory_profiles_batch(store: &HybridStore, profiles: &[MemoryProfi
         .list_contact_moments_for_contacts(&contact_ids, 3)
         .unwrap_or_default();
 
+    let mut stored_conflicts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut fact_backed_ids: HashSet<String> = HashSet::new();
+    if let Ok(mut stmt) = store
+        .raw_conn()
+        .prepare("SELECT DISTINCT memory_id FROM memory_facts")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for mid in rows.flatten() {
+                fact_backed_ids.insert(mid);
+            }
+        }
+    }
+    if !fact_backed_ids.is_empty() {
+        if let Ok(mut stmt) = store
+            .raw_conn()
+            .prepare("SELECT memory_id, conflict_alerts_json FROM memory_profiles WHERE conflict_alerts_json != '[]'")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (mid, raw) in rows.flatten() {
+                    if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
+                        stored_conflicts.insert(mid, parsed);
+                    }
+                }
+            }
+        }
+    }
+
     profiles
         .iter()
         .map(|prof| {
             let mut val = serde_json::to_value(prof).unwrap_or_else(|_| json!({}));
-            let conflicts = detect_fact_conflicts(&prof.key_facts);
+            let conflicts = if fact_backed_ids.contains(&prof.memory_id) {
+                stored_conflicts
+                    .get(&prof.memory_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                detect_fact_conflicts(&prof.key_facts)
+            };
             let mut moments = Vec::new();
             if prof.circle != CircleTier::FamilyInner && prof.kind == MemoryEntityKind::Person {
                 for sid in &prof.linked_session_ids {
@@ -1203,6 +1455,479 @@ pub fn enrich_memory_profiles_batch(store: &HybridStore, profiles: &[MemoryProfi
             val
         })
         .collect()
+}
+
+/// 裁决一条长期记忆的前后说法冲突（`resolve_fact_conflict` RPC 权威实现）：
+/// 保留胜出口径并将同类别旧冲突条目置 `superseded`，刷新档案并写入哈希链审计。
+pub fn resolve_fact_conflict(
+    store: &HybridStore,
+    memory_id: &str,
+    fact_id: Option<&str>,
+    winning_claim: &str,
+    now_ts: i64,
+) -> Result<Value> {
+    let mid = memory_id.trim();
+    let claim = winning_claim.trim();
+    if mid.is_empty() || claim.is_empty() {
+        return Err(crate::error::WeSlackError::InvalidInput(
+            "memory_id 与 winning_claim 均不能为空".to_string(),
+        ));
+    }
+    let mut prof = store
+        .get_memory_profile(mid)?
+        .ok_or_else(|| crate::error::WeSlackError::InvalidInput(format!("未找到记忆档案 {mid}")))?;
+
+    let existing_facts = store.list_memory_facts(mid, true)?;
+    let chosen_cat = fact_id
+        .and_then(|fid| existing_facts.iter().find(|f| f.fact_id == fid))
+        .map(|f| f.category.clone())
+        .unwrap_or_else(|| {
+            if claim.contains('月') || claim.contains('日') || claim.contains('号') || claim.contains('周') {
+                "deadline".to_string()
+            } else {
+                "price".to_string()
+            }
+        });
+    let keep_fid = fact_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| slug_hash("fact-manual", &format!("{mid}|{chosen_cat}|{claim}")));
+
+    let authoritative = MemoryFactClaim {
+        fact_id: keep_fid.clone(),
+        memory_id: mid.to_string(),
+        category: chosen_cat.clone(),
+        claim_text: truncate_chars(claim, 120),
+        normalized_val: truncate_chars(claim, 48),
+        source_msg_id: "manual_resolution".to_string(),
+        source_session_id: prof.linked_session_ids.first().cloned().unwrap_or_default(),
+        source_ts: now_ts,
+        status: "active".to_string(),
+        superseded_by: None,
+        updated_at_ts: now_ts,
+    };
+    store.upsert_memory_fact(&authoritative)?;
+    let _ = store.supersede_memory_facts_in_category(mid, &chosen_cat, &keep_fid, None, now_ts)?;
+
+    let mut next_facts: Vec<String> = vec![format!("已核定：{}", truncate_chars(claim, 96))];
+    for f in &prof.key_facts {
+        let keep_old = detect_fact_conflicts(&[claim.to_string(), f.clone()]).is_empty();
+        if keep_old && !next_facts.iter().any(|x| x == f) && next_facts.len() < 12 {
+            next_facts.push(f.clone());
+        }
+    }
+    prof.key_facts = next_facts;
+    prof.updated_ts = now_ts;
+    let _ = store.upsert_memory_profile(&prof, false)?;
+
+    let remaining_active = store.list_memory_facts(mid, false)?;
+    let mut by_cat: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for f in remaining_active {
+        if !f.normalized_val.trim().is_empty() {
+            by_cat.entry(f.category).or_default().insert(f.normalized_val);
+        }
+    }
+    let mut remaining_alerts = Vec::new();
+    for (cat, vals) in by_cat {
+        if vals.len() >= 2 {
+            let preview: Vec<String> = vals.into_iter().take(4).collect();
+            if cat == "price" {
+                remaining_alerts.push(format!("检测到多版本金额口径（{}），请核对最新定版", preview.join(" / ")));
+            } else {
+                remaining_alerts.push(format!("检测到多处不同时间节点（{}），请确认最新排期", preview.join(" / ")));
+            }
+        }
+    }
+    let _ = store.update_memory_conflict_alerts(mid, &remaining_alerts);
+
+    let _ = store.raw_conn().execute(
+        "UPDATE proactive_items
+         SET status = 'done', updated_at_ts = ?1
+         WHERE kind = 'fact_conflict'
+           AND status IN ('pending', 'notified', 'snoozed')
+           AND dedup_key LIKE ?2",
+        rusqlite::params![now_ts, format!("fact-conflict:{mid}:%")],
+    );
+    let _ = store.bump_proactive_rev();
+
+    let is_family = prof.circle == CircleTier::FamilyInner;
+    let _ = crate::ops_engine::append_audit_event(
+        store.raw_conn(),
+        now_ts,
+        "owner",
+        "fact_conflict.resolved",
+        "memory_profile",
+        mid,
+        "{}",
+        &json!({ "category": chosen_cat, "fact_id": keep_fid, "winning_claim": claim }).to_string(),
+        "{}",
+        is_family,
+    );
+
+    Ok(json!({
+        "ok": true,
+        "memory_id": mid,
+        "remaining_conflicts": remaining_alerts
+    }))
+}
+
+/// 统一主分身每日晨报 / 晚间复盘结构化节奏简报（`get_daily_rhythm_brief` 权威实现）。
+/// - `include_family_local == false` 时严格清空 `family_care_local` 且绝不泄露家人记录；
+/// - 本地视图按 `(date_key, mode, proactive_rev)` 缓存至 `daily_briefs` 表（热读 <2ms）。
+pub fn build_daily_rhythm_brief(
+    store: &HybridStore,
+    mode: &str,
+    now_ts: i64,
+    include_family_local: bool,
+    force_refresh: bool,
+) -> Result<DailyRhythmBrief> {
+    let local_dt = chrono::TimeZone::timestamp_opt(&chrono::Local, now_ts, 0)
+        .single()
+        .unwrap_or_else(chrono::Local::now);
+    let date_key = local_dt.format("%Y-%m-%d").to_string();
+    let resolved_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "morning" => "morning",
+        "evening" => "evening",
+        _ => {
+            if chrono::Timelike::hour(&local_dt) >= 17 {
+                "evening"
+            } else {
+                "morning"
+            }
+        }
+    };
+    let rev = store.current_proactive_rev().unwrap_or(0);
+
+    if include_family_local && !force_refresh {
+        if let Ok(Some((cached_rev, payload_json, _))) =
+            store.get_cached_daily_brief(&date_key, resolved_mode)
+        {
+            if cached_rev == rev {
+                if let Ok(parsed) = serde_json::from_str::<DailyRhythmBrief>(&payload_json) {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+
+    let (day_start_ts, day_end_ts) = crate::temporal::local_day_bounds_ts(local_dt.date_naive(), None);
+    let sessions = store.list_sessions().unwrap_or_default();
+    let family_sids: HashSet<String> = sessions
+        .iter()
+        .filter(|s| s.circle == CircleTier::FamilyInner)
+        .map(|s| s.session_id.clone())
+        .collect();
+    let session_titles: BTreeMap<String, String> = sessions
+        .iter()
+        .map(|s| (s.session_id.clone(), s.title.clone()))
+        .collect();
+
+    let mut must_decide: Vec<BriefActionItem> = Vec::new();
+    let mut family_care_local: Vec<BriefActionItem> = Vec::new();
+    let mut slipped_today: Vec<BriefActionItem> = Vec::new();
+    let mut closed_today: Vec<String> = Vec::new();
+
+    for task in store.list_agent_tasks(40).unwrap_or_default() {
+        if family_sids.contains(&task.source_session_id) {
+            continue;
+        }
+        if task.status == "needs_confirmation" && must_decide.len() < 5 {
+            must_decide.push(BriefActionItem {
+                id: task.task_id,
+                title: truncate_chars(&task.title, 44),
+                summary: "分身已准备就绪，等你拍板回传".to_string(),
+                priority: "p0_urgent".to_string(),
+                kind: "agent_task".to_string(),
+                session_id: task.source_session_id,
+                session_title: task.source_session_title,
+                memory_id: None,
+                due_at_ts: None,
+                waiting_on: "owner".to_string(),
+            });
+        } else if task.status == "done" && task.updated_at_or_created() >= day_start_ts && closed_today.len() < 8 {
+            closed_today.push(format!("完成分身任务：{}", truncate_chars(&task.title, 36)));
+        }
+    }
+
+    let active_cmts = crate::ops_engine::list_commitments(
+        store.raw_conn(),
+        None,
+        None,
+        Some("active"),
+        include_family_local,
+    )
+    .unwrap_or_default();
+    let mut waiting_nudges: Vec<BriefActionItem> = Vec::new();
+    for cmt in &active_cmts {
+        let is_fam = cmt.circle == "family_inner";
+        if is_fam && !include_family_local {
+            continue;
+        }
+        let stitle = session_titles
+            .get(&cmt.scope_id)
+            .cloned()
+            .unwrap_or_else(|| cmt.scope_id.clone());
+        let is_overdue = cmt.due_at_ts.map(|d| d < now_ts).unwrap_or(false);
+        let due_today = cmt
+            .due_at_ts
+            .map(|d| d >= day_start_ts && d < day_end_ts)
+            .unwrap_or(false);
+        let entry = BriefActionItem {
+            id: cmt.commitment_id.clone(),
+            title: truncate_chars(&cmt.text, 44),
+            summary: if is_overdue {
+                "已超期，建议优先处理".to_string()
+            } else if due_today {
+                "今日到期".to_string()
+            } else {
+                truncate_chars(&cmt.evidence_excerpt, 72)
+            },
+            priority: if is_overdue {
+                "p0_urgent".to_string()
+            } else {
+                "p1_important".to_string()
+            },
+            kind: "commitment".to_string(),
+            session_id: if cmt.scope_kind == "session" {
+                cmt.scope_id.clone()
+            } else {
+                String::new()
+            },
+            session_title: stitle,
+            memory_id: None,
+            due_at_ts: cmt.due_at_ts,
+            waiting_on: cmt.waiting_on.clone(),
+        };
+        if is_fam {
+            if family_care_local.len() < 5 {
+                family_care_local.push(entry);
+            }
+            continue;
+        }
+        if matches!(cmt.waiting_on.as_str(), "counterparty" | "external") {
+            if waiting_nudges.len() < 6 {
+                waiting_nudges.push(entry);
+            }
+        } else {
+            if is_overdue && slipped_today.len() < 6 {
+                slipped_today.push(entry.clone());
+            }
+            if (is_overdue || due_today || cmt.pinned) && must_decide.len() < 5 {
+                must_decide.push(entry);
+            }
+        }
+    }
+
+    for fc in crate::ops_engine::list_commitments(
+        store.raw_conn(),
+        None,
+        None,
+        Some("fulfilled"),
+        include_family_local,
+    )
+    .unwrap_or_default()
+    {
+        if fc.updated_at_ts >= day_start_ts && closed_today.len() < 10 {
+            closed_today.push(format!("已履约：{}", truncate_chars(&fc.text, 40)));
+        }
+    }
+
+    let all_proactive = store.list_proactive_items(None, true, 160).unwrap_or_default();
+    for item in &all_proactive {
+        if item.session_id == "daily-brief" {
+            continue;
+        }
+        if item.circle == CircleTier::FamilyInner {
+            if include_family_local && item.status.is_open() && family_care_local.len() < 5 {
+                family_care_local.push(BriefActionItem {
+                    id: item.item_id.clone(),
+                    title: truncate_chars(&item.title, 44),
+                    summary: truncate_chars(&item.summary, 84),
+                    priority: item.priority.as_str().to_string(),
+                    kind: item.kind.as_str().to_string(),
+                    session_id: item.session_id.clone(),
+                    session_title: item.session_title.clone(),
+                    memory_id: None,
+                    due_at_ts: item.due_at_ts,
+                    waiting_on: item.waiting_on.clone(),
+                });
+            }
+            continue;
+        }
+        if !item.status.is_open() {
+            if matches!(item.status, ProactiveStatus::Done | ProactiveStatus::AutoResolved)
+                && item.updated_at_ts >= day_start_ts
+                && closed_today.len() < 10
+            {
+                closed_today.push(format!(
+                    "{}：{}",
+                    truncate_chars(&item.session_title, 16),
+                    truncate_chars(&item.title, 30)
+                ));
+            }
+            continue;
+        }
+        if matches!(item.priority, ProactivePriority::P0Urgent | ProactivePriority::P1Important) {
+            let entry = BriefActionItem {
+                id: item.item_id.clone(),
+                title: truncate_chars(&item.title, 44),
+                summary: truncate_chars(&item.summary, 84),
+                priority: item.priority.as_str().to_string(),
+                kind: item.kind.as_str().to_string(),
+                session_id: item.session_id.clone(),
+                session_title: item.session_title.clone(),
+                memory_id: None,
+                due_at_ts: item.due_at_ts,
+                waiting_on: item.waiting_on.clone(),
+            };
+            if must_decide.len() < 5
+                && !must_decide.iter().any(|x| x.session_id == entry.session_id && !entry.session_id.is_empty())
+            {
+                must_decide.push(entry.clone());
+            }
+            if item.priority == ProactivePriority::P0Urgent
+                && now_ts.saturating_sub(item.created_at_ts) >= 2 * 3600
+                && slipped_today.len() < 6
+            {
+                slipped_today.push(entry);
+            }
+        }
+    }
+
+    let mut fact_conflicts: Vec<BriefActionItem> = Vec::new();
+    for prof in store.list_memory_profiles(None, "", false, 80).unwrap_or_default() {
+        if prof.circle == CircleTier::FamilyInner {
+            continue;
+        }
+        let stored = store
+            .get_memory_conflict_alerts_stored(&prof.memory_id)
+            .unwrap_or_default();
+        let alerts = if !stored.is_empty() {
+            stored
+        } else {
+            detect_fact_conflicts(&prof.key_facts)
+        };
+        if let Some(first_alert) = alerts.first() {
+            if fact_conflicts.len() < 5 {
+                fact_conflicts.push(BriefActionItem {
+                    id: format!("fc-{}", prof.memory_id),
+                    title: format!("{} · 前后说法待核对", truncate_chars(&prof.title, 18)),
+                    summary: redact_sensitive_for_llm(first_alert),
+                    priority: "p1_important".to_string(),
+                    kind: "fact_conflict".to_string(),
+                    session_id: prof.linked_session_ids.first().cloned().unwrap_or_default(),
+                    session_title: prof.title.clone(),
+                    memory_id: Some(prof.memory_id.clone()),
+                    due_at_ts: None,
+                    waiting_on: "owner".to_string(),
+                });
+            }
+        }
+    }
+
+    let agenda_slots = crate::ops_engine::query_agenda_availability(
+        store.raw_conn(),
+        &date_key,
+        30,
+        "09:00",
+        "18:00",
+        None,
+    )
+    .unwrap_or_default();
+    let mut conflicts = Vec::new();
+    let mut seen_conflict_ids: HashSet<String> = HashSet::new();
+    for cmt in &active_cmts {
+        if let Some(due_ts) = cmt.due_at_ts {
+            if due_ts >= day_start_ts && due_ts < day_end_ts {
+                if let Ok(hits) = crate::ops_engine::query_agenda_conflicts(store.raw_conn(), due_ts, 30) {
+                    if hits.len() >= 2 {
+                        for h in hits {
+                            if seen_conflict_ids.insert(h.id.clone()) {
+                                conflicts.push(h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mode_label = if resolved_mode == "evening" {
+        "晚间复盘简报"
+    } else {
+        "晨间聚焦简报"
+    };
+    let headline = if resolved_mode == "evening" {
+        format!(
+            "{}（{}）：今日办妥 {} 项 · 待收尾 {} 项 · 等对方回复 {} 项 · 说法待核对 {} 处",
+            mode_label,
+            date_key,
+            closed_today.len(),
+            slipped_today.len().max(must_decide.len()),
+            waiting_nudges.len(),
+            fact_conflicts.len()
+        )
+    } else {
+        format!(
+            "{}（{}）：今日最需拍板 {} 项 · 等对方回复 {} 项 · 可用专注空档 {} 段 · 说法待核对 {} 处",
+            mode_label,
+            date_key,
+            must_decide.len(),
+            waiting_nudges.len(),
+            agenda_slots.len(),
+            fact_conflicts.len()
+        )
+    };
+
+    let brief = DailyRhythmBrief {
+        brief_id: format!("brief-{resolved_mode}-{date_key}"),
+        date_key: date_key.clone(),
+        mode: resolved_mode.to_string(),
+        generated_at_ts: now_ts,
+        headline,
+        must_decide,
+        agenda_slots,
+        conflicts,
+        waiting_nudges,
+        fact_conflicts,
+        closed_today,
+        slipped_today,
+        family_care_local: if include_family_local {
+            family_care_local
+        } else {
+            Vec::new()
+        },
+    };
+
+    if include_family_local {
+        if let Ok(raw_json) = serde_json::to_string(&brief) {
+            let _ = store.save_daily_brief(
+                &brief.brief_id,
+                &date_key,
+                resolved_mode,
+                rev,
+                &raw_json,
+                now_ts,
+            );
+        }
+    }
+
+    Ok(brief)
+}
+
+trait AgentTaskTsExt {
+    fn updated_at_or_created(&self) -> i64;
+}
+
+impl AgentTaskTsExt for crate::models::AgentTask {
+    fn updated_at_or_created(&self) -> i64 {
+        if self.updated_ts > 0 {
+            self.updated_ts
+        } else {
+            self.created_ts
+        }
+    }
 }
 
 /// 一键生成「今日分身晨晚报」（外发 markdown_digest 强制过滤全部 FamilyInner 条目，并做本地脱敏）。

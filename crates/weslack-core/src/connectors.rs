@@ -158,6 +158,51 @@ pub fn build_im_brief_payload(target: &str, headline: &str, brief_markdown: &str
     }
 }
 
+/// 按 Webhook 目标域名自动适配企微 / 飞书 / Lark / 钉钉官方机器人载荷格式（出站前本地脱敏）；
+/// 自定义或本机测试回调地址保留原 `fallback_json` 不变。
+pub fn format_im_webhook_payload_for_url(
+    url: &str,
+    title: &str,
+    body: &str,
+    fallback_json: serde_json::Value,
+) -> serde_json::Value {
+    let trimmed = url.trim();
+    let Some((_, host, _)) = normalized_url_origin(trimmed) else {
+        return fallback_json;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let clean_title = title.trim();
+    let clean_body = body.trim();
+    if host_lower == "qyapi.weixin.qq.com" || host_lower.ends_with(".qyapi.weixin.qq.com") {
+        let md = if clean_title.is_empty() {
+            clean_body.to_string()
+        } else if clean_body.is_empty() {
+            format!("### {clean_title}")
+        } else {
+            format!("### {clean_title}\n{clean_body}")
+        };
+        return build_im_brief_payload("wecom", clean_title, &md);
+    }
+    if host_lower == "open.feishu.cn"
+        || host_lower.ends_with(".feishu.cn")
+        || host_lower == "open.larksuite.com"
+        || host_lower.ends_with(".larksuite.com")
+    {
+        return build_im_brief_payload("feishu", clean_title, clean_body);
+    }
+    if host_lower == "oapi.dingtalk.com" || host_lower.ends_with(".dingtalk.com") {
+        let md = if clean_title.is_empty() {
+            clean_body.to_string()
+        } else if clean_body.is_empty() {
+            format!("### {clean_title}")
+        } else {
+            format!("### {clean_title}\n{clean_body}")
+        };
+        return build_im_brief_payload("dingtalk", clean_title, &md);
+    }
+    fallback_json
+}
+
 pub fn build_cluster_webhook_payload(target: &str, card: &ThreadClusterCard) -> serde_json::Value {
     serde_json::json!({
         "weslack_schema": "cluster-summary-bridge/v1",
@@ -492,5 +537,55 @@ mod tests {
         ] {
             assert!(deliver_webhook_json("test", bad, serde_json::json!({})).is_err());
         }
+    }
+
+    #[test]
+    fn format_im_webhook_payload_detects_im_vendors_and_preserves_custom_fallback() {
+        let fallback = serde_json::json!({ "weslack_schema": "custom/v1", "ok": true });
+
+        let wecom = format_im_webhook_payload_for_url(
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+            "分身提醒",
+            "客户手机13812345678请回电",
+            fallback.clone(),
+        );
+        assert_eq!(wecom["msgtype"], "markdown");
+        let wecom_md = wecom["markdown"]["content"].as_str().unwrap_or("");
+        assert!(wecom_md.contains("138****5678"));
+        assert!(!wecom_md.contains("13812345678"));
+
+        let feishu = format_im_webhook_payload_for_url(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/xyz",
+            "今日简报",
+            "共有 2 项待拍板",
+            fallback.clone(),
+        );
+        assert_eq!(feishu["msg_type"], "interactive");
+        assert_eq!(feishu["card"]["header"]["title"]["content"], "今日简报");
+
+        let lark = format_im_webhook_payload_for_url(
+            "https://open.larksuite.com/open-apis/bot/v2/hook/xyz",
+            "Daily Brief",
+            "2 items pending",
+            fallback.clone(),
+        );
+        assert_eq!(lark["msg_type"], "interactive");
+
+        let ding = format_im_webhook_payload_for_url(
+            "https://oapi.dingtalk.com/robot/send?access_token=tok",
+            "离席提醒",
+            "宁波港报价确认",
+            fallback.clone(),
+        );
+        assert_eq!(ding["msgtype"], "markdown");
+        assert_eq!(ding["markdown"]["title"], "离席提醒");
+
+        let custom = format_im_webhook_payload_for_url(
+            "http://127.0.0.1:9999/hook",
+            "提醒",
+            "内容",
+            fallback.clone(),
+        );
+        assert_eq!(custom, fallback);
     }
 }
