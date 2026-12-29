@@ -238,12 +238,14 @@ export function StructuredBriefCard({
   onCopy,
   onPush,
   onNotify,
+  onSelectLine,
 }: {
   brief: PersonalBriefReport;
   busyAction: string | null;
   onCopy: (text: string) => void;
   onPush: (target: "feishu" | "wecom" | "dingtalk") => void;
   onNotify?: (message: string) => void;
+  onSelectLine?: (lineText: string) => void;
 }): ReactElement {
   const parsedLines = brief.markdown_digest
     .split("\n")
@@ -263,7 +265,7 @@ export function StructuredBriefCard({
           ? [{ heading: "待拍板任务", bullets: brief.pending_confirmations }]
           : []),
         ...(brief.conflict_warnings.length > 0
-          ? [{ heading: "口径冲突", bullets: brief.conflict_warnings }]
+          ? [{ heading: "前后说法不一致", bullets: brief.conflict_warnings }]
           : []),
         ...(brief.relationship_signals.length > 0
           ? [{ heading: "关系动态", bullets: brief.relationship_signals }]
@@ -280,7 +282,7 @@ export function StructuredBriefCard({
   return (
     <section className="brief-card" data-testid="personal-brief-card" aria-label="今日分身简报">
       <div className="card-header">
-        <span className="card-title">{brief.headline}</span>
+        <h3 className="card-title">{brief.headline}</h3>
         <div className="handoff-actions">
           <button
             type="button"
@@ -295,7 +297,7 @@ export function StructuredBriefCard({
             items={[
               {
                 id: "brief-export-dossier",
-                label: "导出简档",
+                label: "导出离线简档",
                 onSelect: handleExportBrief,
               },
               {
@@ -332,13 +334,13 @@ export function StructuredBriefCard({
           <strong>
             <LiveMetricNumber value={brief.pending_confirmations.length} />
           </strong>
-          <span>待拍板任务</span>
+          <span>待拍板事项</span>
         </div>
         <div className="brief-metric">
           <strong>
             <LiveMetricNumber value={brief.conflict_warnings.length} />
           </strong>
-          <span>口径冲突</span>
+          <span>说法不一致</span>
         </div>
       </div>
 
@@ -352,7 +354,17 @@ export function StructuredBriefCard({
               className={`decision-item ${isHeading ? "field-label" : ""}`}
             >
               {!isHeading && <span className="status-dot" aria-hidden="true" />}
-              <span>{clean}</span>
+              {!isHeading && onSelectLine ? (
+                <button
+                  type="button"
+                  className="brief-line-btn"
+                  onClick={() => onSelectLine(clean)}
+                >
+                  {clean}
+                </button>
+              ) : (
+                <span>{clean}</span>
+              )}
             </li>
           );
         })}

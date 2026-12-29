@@ -1,33 +1,59 @@
 /* WeSlack 唯一设计 Token 源（Baseline Widely Available + light-dark 渐进增强）
- * 方向：Linear 侧边检视器 + 微信生态青绿主色 + 唯一焦点「当前会话话题聚类卡片流」
+ * 方向：Dieter Rams 哑光陶瓷铝底板 + 悬浮瓷白面板 + 微信翡翠绿手术级点缀
  * 实现层严禁硬编码裸色值、字号、间距、圆角或阴影，一律引用本文件变量。
  */
 :root {
   color-scheme: light dark;
 
   /* 1. Primitive Color Palette (Light & Dark pairs) */
-  --color-bg-light: #f6f7f8;
-  --color-bg-dark: #111315;
+  --color-bg-light: #e6e8ec;
+  --color-bg-dark: #0c0e11;
 
-  --color-surface-light: #ffffff;
-  --color-surface-dark: #181b1e;
+  --color-surface-light: #fcfcfd;
+  --color-surface-dark: #1f2329;
 
-  --color-surface-subtle-light: #eef1f3;
-  --color-surface-subtle-dark: #21262b;
+  --color-surface-subtle-light: #f2f3f6;
+  --color-surface-subtle-dark: #181b20;
 
-  --color-text-light: #14171a;
-  --color-text-dark: #f1f3f5;
+  --color-surface-hover-light: #eceef2;
+  --color-surface-hover-dark: #272c34;
 
-  --color-text-secondary-light: #525960;
-  --color-text-secondary-dark: #9aa2ab;
+  --color-surface-pressed-light: #dfe2e8;
+  --color-surface-pressed-dark: #303640;
 
-  --color-border-light: rgba(20, 23, 26, 0.11);
-  --color-border-dark: rgba(241, 243, 245, 0.12);
+  --color-glass-nav-light: rgba(242, 243, 246, 0.88);
+  --color-glass-nav-dark: rgba(24, 27, 32, 0.86);
 
-  --color-border-strong-light: rgba(20, 23, 26, 0.22);
-  --color-border-strong-dark: rgba(241, 243, 245, 0.24);
+  --color-hardware-frame-light: #d8dce2;
+  --color-hardware-frame-dark: #252a32;
 
-  /* Primary Brand: WeChat Ecosystem Emerald (contrast >= 4.5:1 for filled CTA) */
+  /* 4-Tier Ink Hierarchy */
+  --color-text-light: #16181c;
+  --color-text-dark: #f0f2f5;
+
+  --color-text-secondary-light: #434850;
+  --color-text-secondary-dark: #b6bcc6;
+
+  --color-text-tertiary-light: #5c6068;
+  --color-text-tertiary-dark: #969ca6;
+
+  --color-text-whisper-light: #868b94;
+  --color-text-whisper-dark: #6c727d;
+
+  /* Hairline Borders & Top Specular Highlight */
+  --color-border-hairline-light: rgba(26, 26, 26, 0.08);
+  --color-border-hairline-dark: rgba(255, 255, 255, 0.08);
+
+  --color-border-light: rgba(26, 26, 26, 0.11);
+  --color-border-dark: rgba(255, 255, 255, 0.11);
+
+  --color-border-strong-light: rgba(26, 26, 26, 0.20);
+  --color-border-strong-dark: rgba(255, 255, 255, 0.22);
+
+  --color-highlight-top-light: rgba(255, 255, 255, 0.78);
+  --color-highlight-top-dark: rgba(255, 255, 255, 0.06);
+
+  /* Surgical Brand Accent: WeChat Ecosystem Emerald (contrast >= 4.5:1 for filled CTA) */
   --color-brand-mark-light: #07c160;
   --color-brand-mark-dark: #22d376;
 
@@ -37,19 +63,29 @@
   --color-brand-conduit-light: #f8fafc;
   --color-brand-conduit-dark: #f1f3f5;
 
-  --color-accent-light: #04783b;
+  --color-accent-light: #057a3c;
   --color-accent-dark: #22d376;
 
-  --color-accent-hover-light: #046e36;
+  --color-accent-hover-light: #046833;
   --color-accent-hover-dark: #3be089;
 
   --color-accent-contrast-light: #ffffff;
   --color-accent-contrast-dark: #07190f;
 
-  --color-accent-soft-light: rgba(7, 193, 96, 0.11);
-  --color-accent-soft-dark: rgba(34, 211, 118, 0.15);
+  --color-accent-soft-light: rgba(7, 193, 96, 0.10);
+  --color-accent-soft-dark: rgba(34, 211, 118, 0.14);
 
-  /* Semantic Status (no purple/blue gradients) */
+  /* Signature Full-Bleed Emerald Footer (shared with landing page) */
+  --color-brand-footer-light: #067a3f;
+  --color-brand-footer-dark: #055e31;
+  --color-brand-footer-ink-light: #ffffff;
+  --color-brand-footer-ink-dark: #ffffff;
+  --color-brand-footer-muted-light: rgba(255, 255, 255, 0.74);
+  --color-brand-footer-muted-dark: rgba(255, 255, 255, 0.74);
+  --color-brand-footer-stroke-light: rgba(255, 255, 255, 0.22);
+  --color-brand-footer-stroke-dark: rgba(255, 255, 255, 0.22);
+
+  /* Semantic Status (zero gradients) */
   --color-danger-light: #c92a2a;
   --color-danger-dark: #ff6b6b;
   --color-danger-soft-light: rgba(201, 42, 42, 0.09);
@@ -61,10 +97,10 @@
   --color-warning-soft-dark: rgba(252, 196, 25, 0.14);
 
   --color-backdrop-light: rgba(15, 18, 21, 0.44);
-  --color-backdrop-dark: rgba(0, 0, 0, 0.66);
+  --color-backdrop-dark: rgba(0, 0, 0, 0.68);
 
-  --color-scrollbar-thumb-light: #7c858e;
-  --color-scrollbar-thumb-dark: #6c757d;
+  --color-scrollbar-thumb-light: #868b94;
+  --color-scrollbar-thumb-dark: #6c727d;
   --color-scrollbar-track-light: transparent;
   --color-scrollbar-track-dark: transparent;
 
@@ -72,10 +108,19 @@
   --color-bg: var(--color-bg-light);
   --color-surface: var(--color-surface-light);
   --color-surface-subtle: var(--color-surface-subtle-light);
+  --color-surface-hover: var(--color-surface-hover-light);
+  --color-surface-pressed: var(--color-surface-pressed-light);
+  --color-glass-nav: var(--color-glass-nav-light);
+  --color-hardware-frame: var(--color-hardware-frame-light);
   --color-text: var(--color-text-light);
+  --color-text-primary: var(--color-text);
   --color-text-secondary: var(--color-text-secondary-light);
+  --color-text-tertiary: var(--color-text-tertiary-light);
+  --color-text-whisper: var(--color-text-whisper-light);
+  --color-border-hairline: var(--color-border-hairline-light);
   --color-border: var(--color-border-light);
   --color-border-strong: var(--color-border-strong-light);
+  --color-highlight-top: var(--color-highlight-top-light);
   --color-brand-mark: var(--color-brand-mark-light);
   --color-brand-tile: var(--color-brand-tile-light);
   --color-brand-conduit: var(--color-brand-conduit-light);
@@ -83,6 +128,10 @@
   --color-accent-hover: var(--color-accent-hover-light);
   --color-accent-contrast: var(--color-accent-contrast-light);
   --color-accent-soft: var(--color-accent-soft-light);
+  --color-brand-footer: var(--color-brand-footer-light);
+  --color-brand-footer-ink: var(--color-brand-footer-ink-light);
+  --color-brand-footer-muted: var(--color-brand-footer-muted-light);
+  --color-brand-footer-stroke: var(--color-brand-footer-stroke-light);
   --color-danger: var(--color-danger-light);
   --color-danger-soft: var(--color-danger-soft-light);
   --color-warning: var(--color-warning-light);
@@ -97,8 +146,8 @@
 
   --font-size-xs: 0.75rem;   /* 12px: 元数据 / 标签 / 快捷键 / 时间戳 */
   --font-size-sm: 0.8125rem; /* 13px: 侧边栏正文 / 按钮 / 表单输入 */
-  --font-size-md: 0.9375rem; /* 15px: 聚类卡片标题 / 弹窗标题 */
-  --font-size-lg: 1.125rem;  /* 18px: 侧边栏主标题（负字距） */
+  --font-size-md: 0.9375rem; /* 15px: 卡片标题 / 弹窗标题 / 落地页正文 */
+  --font-size-lg: 1.125rem;  /* 18px: 主标题（紧凑字距） */
 
   --font-weight-regular: 400;
   --font-weight-medium: 500;
@@ -109,7 +158,7 @@
   --letter-spacing-display: -0.02em;
   --letter-spacing-caps: 0.05em;
 
-  /* 3. Spacing & Sizing Tokens (4/8px Rhythm + Micro Control Tokens) */
+  /* 3. Spacing & Sizing Tokens (4/8px Rhythm + Breathing Space) */
   --space-0: 0px;
   --space-0-5: 2px;
   --space-1: 4px;
@@ -121,6 +170,8 @@
   --space-5: 20px;
   --space-6: 24px;
   --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
 
   --size-px: 1px;
   --size-dot: 6px;
@@ -146,23 +197,32 @@
   --search-min-basis: 180px;
 
   /* 4. Concentric Border Radius (strictly 3 tiers: inner = outer - padding) */
-  --radius-sm: 4px;   /* 按钮 / 输入框 / 内嵌块（14px 外卡 - 10px 内边距 = 4px；8px 分段槽 - 4px 内边距 = 4px） */
-  --radius-md: 8px;   /* 分段导航外槽（8px - 4px padding = 4px inner） */
-  --radius-lg: 14px;  /* 话题聚类主卡片 / 原生模态弹窗（14px - 10px padding = 4px inner） */
+  --radius-sm: 6px;   /* 按钮 / 输入框 / 内嵌块 */
+  --radius-md: 12px;  /* 分段槽 / 浮动顶栏 / 次级块 */
+  --radius-lg: 18px;  /* 悬浮瓷白主卡片 / 原生模态弹窗 */
 
-  /* 5. Borders, Focus Ring & Elevations (<= 2 elevations, 0.5px hairline / 1px control) */
+  /* 5. Borders, Focus Ring & Physical Multi-Layer Elevations */
   --border-hairline: 0.5px;
   --border-thin: 1px;
   --focus-ring-width: 2px;
   --focus-ring-offset: 2px;
   --backdrop-blur: 2px;
+  --backdrop-blur-nav: 20px;
+  --lift-hover: -1px;
 
-  --shadow-sm: 0 1px 2px rgba(15, 18, 21, 0.05);
-  --shadow-lg: 0 12px 32px rgba(15, 18, 21, 0.18);
+  --shadow-sm: inset 0 1px 0 rgba(255, 255, 255, 0.75), 0 1px 2px rgba(20, 23, 26, 0.06);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.82), 0 1px 2px rgba(20, 23, 26, 0.06), 0 6px 20px rgba(20, 23, 26, 0.045);
+  --shadow-card-hover: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 2px 6px rgba(20, 23, 26, 0.08), 0 10px 28px rgba(20, 23, 26, 0.07);
+  --shadow-bevel-nav: inset 0 1px 0 rgba(255, 255, 255, 0.72), inset 0 -1px 0 rgba(26, 26, 26, 0.08), 0 2px 6px rgba(26, 26, 26, 0.05), 0 6px 22px rgba(26, 26, 26, 0.05);
+  --shadow-keycap: inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 -2px 0 rgba(20, 23, 26, 0.09), 0 2px 4px rgba(20, 23, 26, 0.07), 0 8px 20px rgba(20, 23, 26, 0.06);
+  --shadow-keycap-accent: inset 0 1px 0 rgba(255, 255, 255, 0.32), inset 0 -2px 0 rgba(0, 0, 0, 0.18), 0 2px 10px rgba(5, 122, 60, 0.24), 0 8px 22px rgba(5, 122, 60, 0.14);
+  --shadow-lg: inset 0 1px 0 rgba(255, 255, 255, 0.75), 0 14px 36px rgba(15, 18, 21, 0.16);
 
-  /* 6. Motion (state transitions only, single ease-out) */
-  --motion-duration: 150ms;
+  /* 6. Motion (tactile spring & calm presence, reduced-motion safe) */
+  --motion-duration: 160ms;
+  --motion-duration-breath: 2400ms;
   --motion-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --motion-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
 
   accent-color: var(--color-accent);
   scrollbar-color: var(--color-scrollbar-thumb) var(--color-scrollbar-track);
@@ -173,10 +233,19 @@
     --color-bg: var(--color-bg-dark);
     --color-surface: var(--color-surface-dark);
     --color-surface-subtle: var(--color-surface-subtle-dark);
+    --color-surface-hover: var(--color-surface-hover-dark);
+    --color-surface-pressed: var(--color-surface-pressed-dark);
+    --color-glass-nav: var(--color-glass-nav-dark);
+    --color-hardware-frame: var(--color-hardware-frame-dark);
     --color-text: var(--color-text-dark);
+    --color-text-primary: var(--color-text);
     --color-text-secondary: var(--color-text-secondary-dark);
+    --color-text-tertiary: var(--color-text-tertiary-dark);
+    --color-text-whisper: var(--color-text-whisper-dark);
+    --color-border-hairline: var(--color-border-hairline-dark);
     --color-border: var(--color-border-dark);
     --color-border-strong: var(--color-border-strong-dark);
+    --color-highlight-top: var(--color-highlight-top-dark);
     --color-brand-mark: var(--color-brand-mark-dark);
     --color-brand-tile: var(--color-brand-tile-dark);
     --color-brand-conduit: var(--color-brand-conduit-dark);
@@ -184,6 +253,10 @@
     --color-accent-hover: var(--color-accent-hover-dark);
     --color-accent-contrast: var(--color-accent-contrast-dark);
     --color-accent-soft: var(--color-accent-soft-dark);
+    --color-brand-footer: var(--color-brand-footer-dark);
+    --color-brand-footer-ink: var(--color-brand-footer-ink-dark);
+    --color-brand-footer-muted: var(--color-brand-footer-muted-dark);
+    --color-brand-footer-stroke: var(--color-brand-footer-stroke-dark);
     --color-danger: var(--color-danger-dark);
     --color-danger-soft: var(--color-danger-soft-dark);
     --color-warning: var(--color-warning-dark);
@@ -191,8 +264,13 @@
     --color-backdrop: var(--color-backdrop-dark);
     --color-scrollbar-thumb: var(--color-scrollbar-thumb-dark);
     --color-scrollbar-track: var(--color-scrollbar-track-dark);
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-    --shadow-lg: 0 16px 36px rgba(0, 0, 0, 0.52);
+    --shadow-sm: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 2px rgba(0, 0, 0, 0.34);
+    --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.38), 0 8px 24px rgba(0, 0, 0, 0.32);
+    --shadow-card-hover: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 8px rgba(0, 0, 0, 0.44), 0 14px 32px rgba(0, 0, 0, 0.40);
+    --shadow-bevel-nav: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -1px 0 rgba(0, 0, 0, 0.45), 0 4px 20px rgba(0, 0, 0, 0.42);
+    --shadow-keycap: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -2px 0 rgba(0, 0, 0, 0.45), 0 4px 16px rgba(0, 0, 0, 0.36);
+    --shadow-keycap-accent: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 -2px 0 rgba(0, 0, 0, 0.35), 0 2px 14px rgba(34, 211, 118, 0.26);
+    --shadow-lg: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 18px 42px rgba(0, 0, 0, 0.58);
   }
 }
 
@@ -201,10 +279,19 @@
     --color-bg: light-dark(var(--color-bg-light), var(--color-bg-dark));
     --color-surface: light-dark(var(--color-surface-light), var(--color-surface-dark));
     --color-surface-subtle: light-dark(var(--color-surface-subtle-light), var(--color-surface-subtle-dark));
+    --color-surface-hover: light-dark(var(--color-surface-hover-light), var(--color-surface-hover-dark));
+    --color-surface-pressed: light-dark(var(--color-surface-pressed-light), var(--color-surface-pressed-dark));
+    --color-glass-nav: light-dark(var(--color-glass-nav-light), var(--color-glass-nav-dark));
+    --color-hardware-frame: light-dark(var(--color-hardware-frame-light), var(--color-hardware-frame-dark));
     --color-text: light-dark(var(--color-text-light), var(--color-text-dark));
+    --color-text-primary: var(--color-text);
     --color-text-secondary: light-dark(var(--color-text-secondary-light), var(--color-text-secondary-dark));
+    --color-text-tertiary: light-dark(var(--color-text-tertiary-light), var(--color-text-tertiary-dark));
+    --color-text-whisper: light-dark(var(--color-text-whisper-light), var(--color-text-whisper-dark));
+    --color-border-hairline: light-dark(var(--color-border-hairline-light), var(--color-border-hairline-dark));
     --color-border: light-dark(var(--color-border-light), var(--color-border-dark));
     --color-border-strong: light-dark(var(--color-border-strong-light), var(--color-border-strong-dark));
+    --color-highlight-top: light-dark(var(--color-highlight-top-light), var(--color-highlight-top-dark));
     --color-brand-mark: light-dark(var(--color-brand-mark-light), var(--color-brand-mark-dark));
     --color-brand-tile: light-dark(var(--color-brand-tile-light), var(--color-brand-tile-dark));
     --color-brand-conduit: light-dark(var(--color-brand-conduit-light), var(--color-brand-conduit-dark));
@@ -212,6 +299,10 @@
     --color-accent-hover: light-dark(var(--color-accent-hover-light), var(--color-accent-hover-dark));
     --color-accent-contrast: light-dark(var(--color-accent-contrast-light), var(--color-accent-contrast-dark));
     --color-accent-soft: light-dark(var(--color-accent-soft-light), var(--color-accent-soft-dark));
+    --color-brand-footer: light-dark(var(--color-brand-footer-light), var(--color-brand-footer-dark));
+    --color-brand-footer-ink: light-dark(var(--color-brand-footer-ink-light), var(--color-brand-footer-ink-dark));
+    --color-brand-footer-muted: light-dark(var(--color-brand-footer-muted-light), var(--color-brand-footer-muted-dark));
+    --color-brand-footer-stroke: light-dark(var(--color-brand-footer-stroke-light), var(--color-brand-footer-stroke-dark));
     --color-danger: light-dark(var(--color-danger-light), var(--color-danger-dark));
     --color-danger-soft: light-dark(var(--color-danger-soft-light), var(--color-danger-soft-dark));
     --color-warning: light-dark(var(--color-warning-light), var(--color-warning-dark));
@@ -224,16 +315,29 @@
 
 html[data-theme="light"] {
   color-scheme: light;
+  --shadow-sm: inset 0 1px 0 rgba(255, 255, 255, 0.75), 0 1px 2px rgba(20, 23, 26, 0.06);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.82), 0 1px 2px rgba(20, 23, 26, 0.06), 0 6px 20px rgba(20, 23, 26, 0.045);
+  --shadow-card-hover: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 2px 6px rgba(20, 23, 26, 0.08), 0 10px 28px rgba(20, 23, 26, 0.07);
+  --shadow-bevel-nav: inset 0 1px 0 rgba(255, 255, 255, 0.72), inset 0 -1px 0 rgba(26, 26, 26, 0.08), 0 2px 6px rgba(26, 26, 26, 0.05), 0 6px 22px rgba(26, 26, 26, 0.05);
+  --shadow-keycap: inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 -2px 0 rgba(20, 23, 26, 0.09), 0 2px 4px rgba(20, 23, 26, 0.07), 0 8px 20px rgba(20, 23, 26, 0.06);
+  --shadow-keycap-accent: inset 0 1px 0 rgba(255, 255, 255, 0.32), inset 0 -2px 0 rgba(0, 0, 0, 0.18), 0 2px 10px rgba(5, 122, 60, 0.24), 0 8px 22px rgba(5, 122, 60, 0.14);
+  --shadow-lg: inset 0 1px 0 rgba(255, 255, 255, 0.75), 0 14px 36px rgba(15, 18, 21, 0.16);
 }
 
 html[data-theme="dark"] {
   color-scheme: dark;
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-lg: 0 16px 36px rgba(0, 0, 0, 0.52);
+  --shadow-sm: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 2px rgba(0, 0, 0, 0.34);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.38), 0 8px 24px rgba(0, 0, 0, 0.32);
+  --shadow-card-hover: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 8px rgba(0, 0, 0, 0.44), 0 14px 32px rgba(0, 0, 0, 0.40);
+  --shadow-bevel-nav: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -1px 0 rgba(0, 0, 0, 0.45), 0 4px 20px rgba(0, 0, 0, 0.42);
+  --shadow-keycap: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -2px 0 rgba(0, 0, 0, 0.45), 0 4px 16px rgba(0, 0, 0, 0.36);
+  --shadow-keycap-accent: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 -2px 0 rgba(0, 0, 0, 0.35), 0 2px 14px rgba(34, 211, 118, 0.26);
+  --shadow-lg: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 18px 42px rgba(0, 0, 0, 0.58);
 }
 
 @media (prefers-reduced-motion: reduce) {
   :root {
     --motion-duration: 0ms;
+    --motion-duration-breath: 0ms;
   }
 }

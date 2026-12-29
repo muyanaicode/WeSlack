@@ -74,20 +74,20 @@ export const PROVIDER_META: Record<
   { title: string; hint: string; urlPlaceholder: string; modelPlaceholder: string }
 > = {
   local: {
-    title: "本机无云端处理（默认推荐）",
-    hint: "支持三种本机方式：留空运行内置离线引擎、免配密钥直推本机已装智能体（Claude / Kimi / Codex），或接入 llama.cpp / LM Studio 本机回环。",
-    urlPlaceholder: "留空使用内置引擎，或填 http://127.0.0.1:8080/v1",
-    modelPlaceholder: "local-rule-v2",
+    title: "仅在本机电脑运行（推荐，聊天不出电脑）",
+    hint: "默认使用本机离线规则整理；也可在高级选项里接通本机已装智能体或本地离线模型。",
+    urlPlaceholder: "留空即可使用内置离线整理",
+    modelPlaceholder: "本机默认引擎",
   },
   byok: {
-    title: "自有模型接口（BYO-Key）",
-    hint: "内置 DeepSeek、阿里云百炼通义千问、Moonshot Kimi、火山方舟豆包、智谱 GLM、硅基流动等中国主流模型一键预设；出站前自动脱敏手机号、卡号与密钥。",
+    title: "使用我自己的模型账号（DeepSeek / 千问 / Kimi 等）",
+    hint: "支持 DeepSeek、通义千问、Kimi、豆包、智谱 GLM、硅基流动一键填入；发往服务商前会自动隐藏手机号、银行卡号与密钥。",
     urlPlaceholder: "https://api.deepseek.com/v1",
     modelPlaceholder: "deepseek-chat",
   },
   cloud: {
-    title: "WeSlack Cloud（托管网关）",
-    hint: "免折腾模型配置，指向托管推理网关地址与访问令牌；本地脱敏后流式推理，服务端零留存。",
+    title: "WeSlack 托管服务（免折腾配置）",
+    hint: "由托管服务直接提供整理能力，发送前先在本地隐藏敏感信息，云端不保存聊天原文。",
     urlPlaceholder: "https://cloud.weslack.example/v1",
     modelPlaceholder: "weslack-cloud-pro",
   },
@@ -108,7 +108,7 @@ export function proactiveKindLabel(kind: ProactiveKind): string {
     case "scheduled_reminder":
       return "定时提醒";
     case "fact_conflict":
-      return "口径冲突";
+      return "前后说法不一致";
     case "daily_brief":
       return "每日简报";
   }
@@ -143,9 +143,9 @@ export function richCardBadgeLabel(displayText: string): string | null {
   if (displayText.startsWith("[微信转账")) return "微信转账";
   if (displayText.startsWith("[位置]")) return "位置信息";
   if (displayText.startsWith("[名片推荐]")) return "名片推荐";
-  if (displayText.startsWith("[图片文字]")) return "端侧图文字";
+  if (displayText.startsWith("[图片文字]")) return "图片已识字";
   if (displayText.startsWith("[合并转发展开")) return "合并转发已展开";
-  if (displayText.startsWith("[语音转文字]")) return "端侧语音转写";
+  if (displayText.startsWith("[语音转文字]")) return "语音已转字";
   return null;
 }
 
@@ -195,31 +195,33 @@ export function describeDataDestination(ps: PublicProviderSettings | null): {
 } {
   if (!ps || ps.active === "local") {
     const localProto = ps?.providers.local.provider_type;
-    const modelName = ps?.active_model || (localProto === "local_agent" ? "auto" : "local-rule-v2");
+    const rawModel = ps?.active_model?.trim() ?? "";
+    const friendlyModel =
+      !rawModel || rawModel === "local-rule-v2" || rawModel === "auto"
+        ? "内置离线引擎"
+        : rawModel;
     if (localProto === "local_agent") {
       return {
-        shortText: `本机智能体 · ${modelName}`,
-        text: `数据流向：经本机脱敏手机号与密钥后交由已安装的智能体进程（${modelName}）推理，无需云端网关密钥，微信原始数据库不出本机。`,
+        shortText: "仅在本机运行 · 本机智能体",
+        text: `数据流向：先在本地隐藏手机号与密钥，再交给本机已装智能体（${friendlyModel}）整理；微信原始记录不出本机。`,
         remote: false,
       };
     }
     const hasLoopback = Boolean(ps?.providers.local.base_url.trim());
     return {
-      shortText: hasLoopback
-        ? `本机回环 · ${ps?.destination_host ?? "127.0.0.1"}`
-        : `本机离线 · ${modelName}`,
+      shortText: hasLoopback ? "仅在本机运行 · 本地模型" : "仅在本机运行",
       text: hasLoopback
-        ? `数据流向：仅在本机回环接口处理（${ps?.destination_host ?? "127.0.0.1"} / ${modelName}），原始文本与微信记录不出本机。`
-        : `数据流向：仅在本机离线处理（内置规则引擎 ${modelName}），任何文本与微信记录均不离开本机。`,
+        ? `数据流向：仅在本机离线模型处理（${friendlyModel}），原始聊天记录绝不离开你的电脑。`
+        : "数据流向：仅在本机离线整理，所有聊天记录与语音图片均不离开你的电脑。",
       remote: false,
     };
   }
-  const slotLabel = ps.active === "cloud" ? "托管网关" : "自有接口";
-  const host = ps.destination_host ?? "尚未填写接口地址";
+  const slotLabel = ps.active === "cloud" ? "托管服务" : "自有模型";
+  const host = ps.destination_host ?? "尚未填写服务地址";
   const modelSuffix = ps.active_model ? `（${ps.active_model}）` : "";
   return {
-    shortText: `远程脱敏 · ${host}`,
-    text: `数据流向：分析文本经本地脱敏后发送至${slotLabel} ${host}${modelSuffix} 推理，微信原始库仍留存本机。`,
+    shortText: `发往 ${host}`,
+    text: `数据流向：整理摘要会隐藏敏感信息后发往${slotLabel} ${host}${modelSuffix}，微信原始记录仍只留在本机。`,
     remote: true,
   };
 }
@@ -284,7 +286,7 @@ export function categoryLabel(cat: ActionTodo["category"]): string {
 export function channelKindLabel(kind: ChannelKind): string {
   switch (kind) {
     case "triage_inbox":
-      return "待归属分诊";
+      return "待整理的新聊天";
     case "customer_deal":
       return "客户与商机";
     case "partner_ops":

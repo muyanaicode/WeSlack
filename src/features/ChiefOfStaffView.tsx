@@ -1,693 +1,584 @@
-import { memo, useCallback, useMemo, useState, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
-import {
-  IconBell,
-  IconChevronDown,
-  IconCopy,
-  IconRefresh,
-  IconSendExternal,
-} from "../components/Icons";
-import {
-  buildDailyFocusSummary,
-  type DecisionFilter,
-  type UnifiedDecisionItem,
-} from "../lib/decisionStream";
-import { extractSuggestedReply, formatClock, type ShellMode } from "../lib/formatters";
-import { ActionOverflowMenu, StructuredBriefCard } from "../ui/Primitives";
-import {
-  ContextDropzone,
-  ContextualTooltip,
-  type DroppedContextFile,
-} from "../ui/primitives/index";
-import { AgentInboxView } from "./AgentInboxView";
-import { WeChatRemindersStrip } from "./WeChatRemindersStrip";
+import { memo, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
+import { IconCheck, IconClose, IconCopy, IconSendExternal } from "../components/Icons";
+import { type DecisionFilter, type UnifiedDecisionItem } from "../lib/decisionStream";
+import { extractSuggestedReply, formatClock, formatDateTimeShort, type ShellMode } from "../lib/formatters";
+import { ContextDropzone, type DroppedContextFile } from "../ui/primitives/index";
+import { BrainDiffCard } from "./BrainDiffCard";
+import { DailyPulseDeck } from "./DailyPulseDeck";
+import { EvidenceAnswerCard } from "./EvidenceAnswerCard";
 import type {
-  AgentChat,
-  AgentChatTurn,
-  AgentDeliverables,
-  AgentExecutor,
-  AgentSkillSummary,
-  ChatSession,
-  MaterialAsset,
-  OwnerVoiceProfile,
-  PersonalAgentPersona,
-  PersonalBriefReport,
-  ProactiveItem,
-  WatchSubscription,
+  AgendaSlot, AgentChat, AgentChatTurn, AgentDeliverables, AgentExecutor, AgentSkillSummary,
+  ChatSession, CommitmentsRadarReport, DailyPulseCard, DailyPulseReport, DailyRhythmBrief,
+  EvidenceReport, LivingBrainSnapshot, LivingThreadTurn, MaterialAsset, MemorySheetTarget,
+  OwnerVoiceProfile, PersonalAgentPersona, PersonalBriefReport, ProactiveItem,
+  SessionDraftStateEntry, WatchSubscription,
 } from "../types";
 
-const CHIEF_QUICK_PROMPTS: ReadonlyArray<string> = [
-  "梳理今天微信里谁找我最急，先给结论再附短句拟复",
-  "总结最近收到的私聊语音与图片要点",
-  "检查待履约的时间承诺与日程冲突",
+const STARTER_CHIPS: ReadonlyArray<string> = [
+  "今天最值得我优先回的 3 个人是谁？",
+  "帮我盯住重要客户明天下午前是否回报价",
+  "以后不重要的水群别再提醒我",
 ];
 
-export const ChiefOfStaffView = memo(function ChiefOfStaffView({
-  shellMode,
-  chiefChatId,
-  activeChatId,
-  agentChats,
-  agentTurns,
-  agentDraft,
-  agentAlwaysAllowed,
-  agentExecutors,
-  agentChoice,
-  ownerVoiceProfile,
-  agentPersona,
-  agentSkills,
-  personalBrief,
-  focusItems,
-  backlogItems,
-  liveWeChatReminders,
-  highlightedReminderId,
-  focusedIdx,
-  decisionFilter,
-  quickCommand,
-  taskDeliverables,
-  subscriptions,
-  subName,
-  subQuery,
-  subExclude,
-  busyAction,
-  onSelectChat,
-  onOpenDedicatedChats,
-  onAgentChoiceChange,
-  onAgentDraftChange,
-  onSendDirectPrompt,
-  onRespondPermission,
-  onClearAlwaysAllowed,
-  onAgentPersonaChange,
-  onSavePersona,
-  onGenerateBrief,
-  onPushBrief,
-  onSanitizeWorkspace,
-  onPollFilehelper,
-  onSelectFocusedIdx,
-  onFilterChange,
-  onQuickCommandChange,
-  onQuickCommandSubmit,
-  onSubNameChange,
-  onSubQueryChange,
-  onSubExcludeChange,
-  onAddSubscription,
-  onToggleSubscription,
-  onDeleteSubscription,
-  onScanAll,
-  onRefreshTasks,
-  onPruneTasks,
-  onApproveTask,
-  onCompleteTask,
-  onDismissTask,
-  onLoadTaskDeliverables,
-  onStageHandoff,
-  onActProactive,
-  onMuteSession,
-  onStageMaterial,
-  onJumpToSession,
-  onRehearseHardwarePod,
-  sessions = [],
-  awaitingReplyCount = 0,
-  activeCommitmentsCount = 0,
-  pausedSessionsCount = 0,
-  onToggleSessionPause,
-  onGenerateFollowupDraft,
-  onNotify,
-}: {
+function timeGreeting(ownerName: string): string {
+  const hour = new Date().getHours();
+  const base = hour < 12 ? "早上好" : hour < 18 ? "下午好" : "晚上好";
+  const clean = ownerName.trim();
+  if (!clean || clean === "我" || clean === "你" || clean === "主理人") return base;
+  return `${base}，${clean}`;
+}
+
+export interface ChiefOfStaffViewProps {
   shellMode: ShellMode;
   chiefChatId: string;
   activeChatId: string;
-  agentChats: AgentChat[];
   agentTurns: AgentChatTurn[];
   agentDraft: string;
-  agentAlwaysAllowed: string[];
-  agentExecutors: AgentExecutor[];
-  agentChoice: string;
-  ownerVoiceProfile: OwnerVoiceProfile | null;
-  agentPersona: PersonalAgentPersona;
-  agentSkills: AgentSkillSummary[];
-  personalBrief: PersonalBriefReport | null;
-  focusItems: UnifiedDecisionItem[];
-  backlogItems: UnifiedDecisionItem[];
-  liveWeChatReminders: ProactiveItem[];
-  highlightedReminderId: string | null;
-  focusedIdx: number;
-  decisionFilter: DecisionFilter;
-  quickCommand: string;
-  taskDeliverables: Record<string, AgentDeliverables>;
-  subscriptions: WatchSubscription[];
-  subName: string;
-  subQuery: string;
-  subExclude: string;
   busyAction: string | null;
-  onSelectChat: (chatId: string) => void;
-  onOpenDedicatedChats: () => void;
-  onAgentChoiceChange: (id: string) => void;
-  onAgentDraftChange: (text: string) => void;
-  onSendDirectPrompt: (promptText: string) => void;
-  onRespondPermission: (decision: "once" | "always" | "reject") => void;
-  onClearAlwaysAllowed: () => void;
-  onAgentPersonaChange: (next: PersonalAgentPersona) => void;
-  onSavePersona: (e: FormEvent<HTMLFormElement>) => void;
-  onGenerateBrief: () => void;
-  onPushBrief: (target: "feishu" | "wecom" | "dingtalk") => void;
-  onSanitizeWorkspace: () => void;
-  onPollFilehelper: () => void;
-  onSelectFocusedIdx: (idx: number) => void;
-  onFilterChange: (next: DecisionFilter) => void;
-  onQuickCommandChange: (val: string) => void;
-  onQuickCommandSubmit: (e: FormEvent<HTMLFormElement>) => void;
-  onSubNameChange: (val: string) => void;
-  onSubQueryChange: (val: string) => void;
-  onSubExcludeChange: (val: string) => void;
-  onAddSubscription: (e: FormEvent<HTMLFormElement>) => void;
-  onToggleSubscription: (sub: WatchSubscription) => void;
-  onDeleteSubscription: (subId: string) => void;
-  onScanAll: () => void;
-  onRefreshTasks: () => void;
-  onPruneTasks: () => void;
-  onApproveTask: (taskId: string) => void;
-  onCompleteTask: (taskId: string) => void;
-  onDismissTask: (taskId: string) => void;
-  onLoadTaskDeliverables: (taskId: string) => void;
-  onStageHandoff: (
-    mode: "copy_reply" | "clipboard_file" | "reveal_finder" | "activate_wechat" | "bundle_handoff",
-    text?: string,
-    filePath?: string,
-    activateWechat?: boolean,
-  ) => void;
-  onActProactive: (itemId: string, action: "done" | "dismiss" | "snooze", snoozePreset?: string) => void;
-  onMuteSession: (sessionId: string) => void;
-  onStageMaterial: (asset: MaterialAsset, mode: "copy_text" | "clipboard_file" | "reveal_finder") => void;
-  onJumpToSession: (sessionId: string) => void;
-  onRehearseHardwarePod: (sessionId: string, replyText?: string, filePath?: string) => void;
+  focusItems: UnifiedDecisionItem[];
+  dailyPulse?: DailyPulseReport | null;
+  livingBrain?: LivingBrainSnapshot | null;
+  personalTurns?: LivingThreadTurn[];
+  ownerVoiceProfile?: OwnerVoiceProfile | null;
+  agentPersona?: PersonalAgentPersona;
+  personalBrief?: PersonalBriefReport | null;
+  dailyRhythmBrief?: DailyRhythmBrief | null;
+  commitmentsRadar?: CommitmentsRadarReport | null;
+  sessionDrafts?: Record<string, SessionDraftStateEntry>;
+  fastInvestigation?: EvidenceReport | null;
+  agentAlwaysAllowed?: string[];
   sessions?: ChatSession[];
+  onAgentDraftChange: (text: string) => void;
+  onSendPersonalTurn?: (message: string) => void;
+  onSendDirectPrompt?: (promptText: string) => void;
+  onUndoBrainRevision?: (revisionId: string) => void;
+  onRefreshDailyPulse?: () => void;
+  onCompletePulseCard?: (card: DailyPulseCard) => void;
+  onDismissPulseCardWithLearn?: (card: DailyPulseCard) => void;
+  onOpenLivingBrain?: () => void;
+  onCancelAgentChat?: (chatId?: string) => void;
+  onRespondPermission?: (decision: "once" | "always" | "reject") => void;
+  onClearAlwaysAllowed?: () => void;
+  onClearInvestigation?: () => void;
+  onCloseCommitment?: (commitmentId: string, status: "fulfilled" | "closed") => void;
+  onSaveSessionDraft?: (sessionId: string, text: string, sourceKind?: string) => void;
+  onClearSessionDraft?: (sessionId: string) => void;
+  onGenerateFollowupPreview?: (
+    sessionId: string,
+    sessionTitle?: string,
+  ) => Promise<{ draft: string; sources: string[] } | null>;
+  onOpenMemorySheet?: (target: MemorySheetTarget) => void;
+  onJumpToSession?: (sessionId: string) => void;
+  onApproveTask?: (taskId: string) => void;
+  onActProactive?: (itemId: string, action: "done" | "dismiss" | "snooze", snoozePreset?: string) => void;
+  onStageHandoff: (mode: "copy_reply" | "clipboard_file" | "reveal_finder" | "activate_wechat" | "bundle_handoff", text?: string, filePath?: string, activateWechat?: boolean) => void;
+  onNotify?: (message: string) => void;
+  // Optional legacy pass-through props retained for smooth transition
+  agentChats?: AgentChat[];
+  agentExecutors?: AgentExecutor[];
+  agentChoice?: string;
+  agentSkills?: AgentSkillSummary[];
+  agendaSlots?: AgendaSlot[];
+  backlogItems?: UnifiedDecisionItem[];
+  liveWeChatReminders?: ProactiveItem[];
+  highlightedReminderId?: string | null;
+  focusedIdx?: number;
+  decisionFilter?: DecisionFilter;
+  quickCommand?: string;
+  taskDeliverables?: Record<string, AgentDeliverables>;
+  subscriptions?: WatchSubscription[];
+  subName?: string;
+  subQuery?: string;
+  subExclude?: string;
   awaitingReplyCount?: number;
   activeCommitmentsCount?: number;
   pausedSessionsCount?: number;
+  onSelectChat?: (chatId: string) => void;
+  onOpenDedicatedChats?: () => void;
+  onAgentChoiceChange?: (id: string) => void;
+  onRunChiefInvestigate?: (query: string) => void;
+  onAgentPersonaChange?: (next: PersonalAgentPersona) => void;
+  onSavePersona?: (e: FormEvent<HTMLFormElement>) => void;
+  onGenerateBrief?: () => void;
+  onRefreshDailyRhythmBrief?: () => void;
+  onRefreshAgenda?: () => void;
+  onRefreshCommitmentsRadar?: () => void;
+  onPushBrief?: (target: "feishu" | "wecom" | "dingtalk") => void;
+  onSanitizeWorkspace?: () => void;
+  onPollFilehelper?: () => void;
+  onSelectFocusedIdx?: (idx: number) => void;
+  onFilterChange?: (next: DecisionFilter) => void;
+  onQuickCommandChange?: (val: string) => void;
+  onQuickCommandSubmit?: (e: FormEvent<HTMLFormElement>) => void;
+  onSubNameChange?: (val: string) => void;
+  onSubQueryChange?: (val: string) => void;
+  onSubExcludeChange?: (val: string) => void;
+  onAddSubscription?: (e: FormEvent<HTMLFormElement>) => void;
+  onToggleSubscription?: (sub: WatchSubscription) => void;
+  onDeleteSubscription?: (subId: string) => void;
+  onScanAll?: () => void;
+  onRefreshTasks?: () => void;
+  onPruneTasks?: () => void;
+  onCompleteTask?: (taskId: string) => void;
+  onDismissTask?: (taskId: string) => void;
+  onLoadTaskDeliverables?: (taskId: string) => void;
+  onMuteSession?: (sessionId: string) => void;
+  onStageMaterial?: (asset: MaterialAsset, mode: "copy_text" | "clipboard_file" | "reveal_finder") => void;
+  onRehearseHardwarePod?: (sessionId: string, replyText?: string, filePath?: string) => void;
   onToggleSessionPause?: (sessionId: string, currentlyPaused: boolean) => void;
   onGenerateFollowupDraft?: (sessionId: string, sessionTitle?: string) => void;
-  onNotify?: (message: string) => void;
-}): ReactElement {
+}
+
+export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfStaffViewProps): ReactElement {
+  const {
+    shellMode,
+    chiefChatId,
+    activeChatId,
+    agentTurns,
+    agentDraft,
+    busyAction,
+    focusItems,
+    dailyPulse = null,
+    livingBrain = null,
+    personalTurns = [],
+    ownerVoiceProfile = null,
+    agentPersona,
+    personalBrief = null,
+    dailyRhythmBrief = null,
+    commitmentsRadar = null,
+    sessionDrafts = {},
+    fastInvestigation = null,
+    agentAlwaysAllowed = [],
+    sessions = [],
+  } = props;
+
   const [contextFiles, setContextFiles] = useState<DroppedContextFile[]>([]);
-  const isRunning = agentTurns.some((t) => t.role === "agent" && t.status === "running");
-  const trimmedDraft = agentDraft.trim();
-  const looksLikeQuestion = /[？?]|(?:谁|什么|哪|怎么|为何|为什么|多少|几条|有没有)/.test(
-    trimmedDraft,
-  );
-  const isReminderDraft =
-    !looksLikeQuestion &&
-    /^(?:提醒我?|记得|(?:明早|明天|今晚|下午|上午|半小时后|\d+分钟后|\d+小时后).*(?:提醒|记得|开会|跟进|发|回|交|看房|联系))/.test(
-      trimmedDraft,
-    );
+  const threadEndRef = useRef<HTMLDivElement | null>(null);
+
   const ownerName =
     ownerVoiceProfile?.detected_owner_name && ownerVoiceProfile.detected_owner_name !== "我"
       ? ownerVoiceProfile.detected_owner_name
-      : agentPersona.owner_name || "主理人";
-  const voiceBadge = ownerVoiceProfile?.uses_space_clauses
-    ? "已习得本人短句空格口吻"
-    : ownerVoiceProfile && ownerVoiceProfile.sample_count > 0
-      ? "已习得本人微信口吻"
-      : "真人短句口吻";
+      : agentPersona?.owner_name && agentPersona.owner_name !== "我"
+        ? agentPersona.owner_name
+        : "你";
 
-  const handleChiefSubmit = (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (!agentDraft.trim() || isRunning) return;
-    const attachmentNote =
-      contextFiles.length > 0
-        ? `\n\n参考文件：${contextFiles.map((f) => f.name).join("、")}`
-        : "";
-    onSendDirectPrompt(`${agentDraft}${attachmentNote}`);
-    if (contextFiles.length > 0) setContextFiles([]);
-  };
+  const isRunning =
+    busyAction === "personal-turn" ||
+    personalTurns.some((t) => t.role === "agent" && t.status === "running") ||
+    agentTurns.some((t) => t.role === "agent" && t.status === "running");
 
-  const handleBringToChief = useCallback((item: UnifiedDecisionItem) => {
-    const prompt = `帮我深入处理「${item.sessionTitle}」这件事：${item.title}。结合历史脉络给出结论，并按我的日常微信口吻拟一版简短回复。`;
-    onSelectChat(chiefChatId);
-    onAgentDraftChange(prompt);
-  }, [onSelectChat, chiefChatId, onAgentDraftChange]);
-
-  const handleFilterAllReminders = useCallback(() => {
-    onFilterChange("reminders");
-  }, [onFilterChange]);
-
-  const focusSummary = useMemo(
-    () =>
-      buildDailyFocusSummary({
-        focusItems,
-        awaitingReplyCount,
-        activeCommitmentsCount,
-        pausedSessionsCount,
-        ownerName,
-      }),
-    [focusItems, awaitingReplyCount, activeCommitmentsCount, pausedSessionsCount, ownerName],
+  const sessionTitleMap = useMemo(
+    () => new Map(sessions.map((sess) => [sess.session_id, sess.title])),
+    [sessions],
   );
 
-  return (
+  const unifiedTurns = useMemo<LivingThreadTurn[]>(() => {
+    const recentAgent = agentTurns.slice(-10).map<LivingThreadTurn>((t) => ({
+      turn_id: `acp:${t.turn_id}`,
+      role: t.role === "user" ? "user" : "agent",
+      text: t.content,
+      created_ts: t.created_ts,
+      status:
+        t.status === "running"
+          ? "running"
+          : t.status === "failed"
+            ? "failed"
+            : t.status === "needs_permission"
+              ? "needs_permission"
+              : "done",
+      suggested_reply: t.role === "agent" && t.status === "done" ? extractSuggestedReply(t.content) : null,
+    }));
+    const existingKeys = new Set(personalTurns.map((t) => `${t.role}:${t.text.trim()}`));
+    const extraAcp = recentAgent.filter(
+      (t) => !(t.role === "user" && existingKeys.has(`user:${t.text.trim()}`)),
+    );
+    return [...extraAcp, ...personalTurns].sort((a, b) => a.created_ts - b.created_ts);
+  }, [agentTurns, personalTurns]);
+
+  const activeCommitments = useMemo(() => {
+    if (!commitmentsRadar) return [];
+    const seen = new Set<string>();
+    const combined = [
+      ...commitmentsRadar.overdue,
+      ...commitmentsRadar.i_owe,
+      ...commitmentsRadar.waiting_on,
+    ];
+    return combined
+      .filter((c) => {
+        if (seen.has(c.commitment_id)) return false;
+        seen.add(c.commitment_id);
+        return true;
+      })
+      .slice(0, 5);
+  }, [commitmentsRadar]);
+
+  const enabledWatchersCount = useMemo(
+    () => (livingBrain?.watchers ?? []).filter((w) => w.enabled).length,
+    [livingBrain],
+  );
+
+  const latestPersonalTurn = personalTurns[personalTurns.length - 1];
+  const latestTurnKey = latestPersonalTurn
+    ? `${latestPersonalTurn.turn_id}:${latestPersonalTurn.status}:${Boolean(latestPersonalTurn.diff_receipt)}`
+    : "";
+  useEffect(() => {
+    if (!latestTurnKey) return;
+    window.requestAnimationFrame(() => {
+      threadEndRef.current?.scrollIntoView({ behavior: "auto", block: "center" });
+    });
+  }, [latestTurnKey]);
+
+  const trimmedDraft = agentDraft.trim();
+
+  const submitPrompt = (text: string) => {
+    const clean = text.trim();
+    if (!clean || isRunning) return;
+    const attachmentNote =
+      contextFiles.length > 0 ? `\n\n参考文件：${contextFiles.map((f) => f.name).join("、")}` : "";
+    const payload = `${clean}${attachmentNote}`;
+    if (props.onSendPersonalTurn) {
+      props.onSendPersonalTurn(payload);
+    } else if (props.onSendDirectPrompt) {
+      props.onSendDirectPrompt(payload);
+    }
+    if (contextFiles.length > 0) setContextFiles([]);
+    window.requestAnimationFrame(() => {
+      threadEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    });
+  };
+
+  const handleComposerSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    submitPrompt(agentDraft);
+  };
+
+  const pulseDeck = (
+    <DailyPulseDeck
+      shellMode={shellMode}
+      dailyPulse={dailyPulse}
+      fallbackFocusItems={focusItems}
+      sessionDrafts={sessionDrafts}
+      busyAction={busyAction}
+      onStageHandoff={props.onStageHandoff}
+      onCompletePulseCard={props.onCompletePulseCard}
+      onDismissPulseCardWithLearn={props.onDismissPulseCardWithLearn}
+      onApproveTask={props.onApproveTask}
+      onActProactive={props.onActProactive}
+      onSaveSessionDraft={props.onSaveSessionDraft}
+      onClearSessionDraft={props.onClearSessionDraft}
+      onGenerateFollowupPreview={props.onGenerateFollowupPreview}
+      onOpenMemorySheet={props.onOpenMemorySheet}
+      onJumpToSession={props.onJumpToSession}
+      onRefreshDailyPulse={props.onRefreshDailyPulse}
+    />
+  );
+
+  const livingThread = (
     <section
-      className={shellMode === "sidecar" ? "primary-column" : "chief-cockpit-grid"}
-      data-testid="chief-of-staff-cockpit"
+      className="surface-card living-thread"
+      data-testid="living-thread"
+      aria-label="分身对话主线"
+      aria-live="polite"
     >
-      {/* Primary Column: Persistent Chief-of-Staff Conversation */}
-      <div className="chief-chat-column">
-        <section className="surface-card agent-chat-surface" data-testid="chief-chat-surface">
-          <div className="card-header">
-            <div className="topbar-row">
-              <h2 className="card-title">你的微信主分身</h2>
-              <span className="tag-badge tag-accent">{ownerName}</span>
-            </div>
-            <div className="topbar-row">
-              <div className="select-wrap">
-                <label className="visually-hidden" htmlFor="chief-executor-select">
-                  选择本机执行智能体
-                </label>
-                <select
-                  id="chief-executor-select"
-                  className="select-control"
-                  value={agentChoice}
-                  onChange={(e) => onAgentChoiceChange(e.target.value)}
-                >
-                  {agentExecutors.map((executor) => (
-                    <option key={executor.id} value={executor.id} disabled={!executor.available}>
-                      {executor.label}
-                      {executor.available ? "" : "（未安装）"}
-                    </option>
-                  ))}
-                </select>
-                <IconChevronDown size={16} className="select-chevron" />
-              </div>
-              <ActionOverflowMenu
-                label="主分身更多能力"
-                items={[
-                  {
-                    id: "chief-sanitize",
-                    label: busyAction === "sanitize-pa" ? "正在清净噪音…" : "一键洗净群噪音与伪记忆",
-                    disabled: busyAction === "sanitize-pa",
-                    onSelect: onSanitizeWorkspace,
-                  },
-                  {
-                    id: "chief-filehelper",
-                    label: busyAction === "filehelper-poll" ? "正在拉取随身指令…" : "同步文件传输助手随身指令",
-                    disabled: busyAction === "filehelper-poll",
-                    onSelect: onPollFilehelper,
-                  },
-                  {
-                    id: "chief-brief",
-                    label: busyAction === "personal-brief" ? "生成简报中…" : "生成今日分身简报",
-                    disabled: busyAction === "personal-brief",
-                    onSelect: onGenerateBrief,
-                  },
-                  {
-                    id: "chief-subchats",
-                    label: `切换专项子对话（${agentChats.length}）`,
-                    onSelect: onOpenDedicatedChats,
-                  },
-                ]}
-              />
-            </div>
-          </div>
+      {agentAlwaysAllowed.length > 0 && props.onClearAlwaysAllowed && (
+        <div className="agent-permission-summary" data-testid="permission-always-summary">
+          <span className="muted-copy">已自动放行：{agentAlwaysAllowed.join("、")}</span>
+          <button
+            type="button"
+            className="btn btn-compact"
+            disabled={busyAction === "agent-permission-clear"}
+            onClick={props.onClearAlwaysAllowed}
+          >
+            恢复逐次询问
+          </button>
+        </div>
+      )}
 
-          <div className="chief-status-strip" data-testid="chief-identity-strip">
-            <ContextualTooltip content="已从你的历史微信消息学习短句习惯，拟复时保持真人表达。">
-              <span className="tag-badge" tabIndex={0}>{voiceBadge}</span>
-            </ContextualTooltip>
-            <ContextualTooltip content="后台静默识别已授权会话的新语音与截图文字，仅在本地处理。">
-              <span className="tag-badge" tabIndex={0}>语音与识图静默监听中</span>
-            </ContextualTooltip>
-            <ContextualTooltip content="可在手机微信给「文件传输助手」发指令，本机会自动接收并回报。">
-              <span className="tag-badge" tabIndex={0}>文件传输助手随身遥控就绪</span>
-            </ContextualTooltip>
-          </div>
+      {fastInvestigation && (
+        <EvidenceAnswerCard
+          report={fastInvestigation}
+          busyAction={busyAction}
+          onJumpToSession={(sid) => props.onJumpToSession?.(sid)}
+          onOpenMemorySheet={props.onOpenMemorySheet}
+          onCopyText={(txt) => props.onStageHandoff("copy_reply", txt, undefined, false)}
+          onEscalateDeep={(q) => submitPrompt(q)}
+          onDismiss={() => props.onClearInvestigation?.()}
+        />
+      )}
 
-          {agentAlwaysAllowed.length > 0 && (
-            <div className="agent-permission-summary" data-testid="permission-always-summary">
-              <span className="muted-copy">
-                本会话已自动放行：{agentAlwaysAllowed.join("、")}
-              </span>
+      {unifiedTurns.length === 0 ? (
+        <div className="chief-empty-welcome">
+          <p className="body-copy">
+            直接像发微信一样告诉我：问聊天里的事、立一条盯梢规矩，或让我替你整理资料。
+          </p>
+          <div className="chief-quick-chips">
+            {STARTER_CHIPS.map((prompt) => (
               <button
+                key={prompt}
                 type="button"
-                className="btn btn-compact"
-                disabled={busyAction === "agent-permission-clear"}
-                onClick={onClearAlwaysAllowed}
+                className="btn btn-compact chief-chip-btn"
+                disabled={isRunning}
+                onClick={() => submitPrompt(prompt)}
               >
-                撤销自动放行
+                {prompt}
               </button>
-            </div>
-          )}
-
-          <div className="agent-turn-list chief-turn-scroll" aria-live="polite">
-            {agentTurns.length === 0 ? (
-              <div className="chief-empty-welcome">
-                <p className="body-copy">
-                  我是你的跨微信主分身，已直连全部白名单聊天记录、长期记忆与本机执行工具。直接吩咐要办的事，或手机发给「文件传输助手」遥控本机。
-                </p>
-                <div className="chief-quick-chips">
-                  {CHIEF_QUICK_PROMPTS.map((q) => (
-                    <button
-                      key={q}
-                      type="button"
-                      className="btn btn-compact chief-chip-btn"
-                      disabled={busyAction === "agent-send" || isRunning}
-                      onClick={() => onSendDirectPrompt(q)}
-                    >
-                      {q}
-                    </button>
-                  ))}
-                </div>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="living-turn-list">
+          {unifiedTurns.map((turn) => (
+            <article
+              key={turn.turn_id}
+              className={`living-turn ${turn.role === "user" ? "living-turn-user" : "living-turn-agent"}`}
+              data-testid={`living-turn-${turn.role}`}
+            >
+              <div className="agent-turn-head">
+                <span className="field-label">{turn.role === "user" ? ownerName : "分身"}</span>
+                <span className="mono muted-copy">{formatClock(turn.created_ts)}</span>
+                {turn.role === "agent" && turn.status !== "done" && (
+                  <span className={`agent-status agent-status-${turn.status}`}>
+                    {turn.status === "running"
+                      ? "思考整理中"
+                      : turn.status === "needs_permission"
+                        ? "等你同意"
+                        : "未完成"}
+                  </span>
+                )}
               </div>
+
+              {turn.text ? (
+                <p className="agent-turn-body">{turn.text}</p>
+              ) : (
+                <p className="muted-copy">正在翻查聊天脉络并整理回复，随时可点下方停止…</p>
+              )}
+
+              {turn.diff_receipt && (
+                <BrainDiffCard
+                  receipt={turn.diff_receipt}
+                  undone={turn.undone}
+                  busyAction={busyAction}
+                  onUndoBrainRevision={props.onUndoBrainRevision}
+                  onOpenLivingBrain={props.onOpenLivingBrain}
+                />
+              )}
+
+              {turn.investigation && (
+                <EvidenceAnswerCard
+                  report={turn.investigation}
+                  busyAction={busyAction}
+                  onJumpToSession={(sid) => props.onJumpToSession?.(sid)}
+                  onOpenMemorySheet={props.onOpenMemorySheet}
+                  onCopyText={(txt) => props.onStageHandoff("copy_reply", txt, undefined, false)}
+                  onEscalateDeep={(q) => props.onSendDirectPrompt?.(q)}
+                  onDismiss={() => props.onClearInvestigation?.()}
+                />
+              )}
+
+              {turn.suggested_reply && (
+                <div className="handoff-bar" data-testid="turn-handoff-bar">
+                  <span className="field-label">建议回复（仅复制，绝不自动代发）</span>
+                  <p className="handoff-reply-preview">{turn.suggested_reply}</p>
+                  <div className="handoff-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-compact"
+                      onClick={() => props.onStageHandoff("copy_reply", turn.suggested_reply ?? "", undefined, true)}
+                    >
+                      <IconCopy size={16} />
+                      <span>复制并切回微信</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {turn.status === "needs_permission" && props.onRespondPermission && (
+                <div className="agent-permission-bar">
+                  <span className="muted-copy">分身想执行一步本机操作，是否同意：</span>
+                  <button type="button" className="btn btn-compact" data-testid="permission-once" disabled={busyAction === "agent-permission"} onClick={() => props.onRespondPermission?.("once")}>允许这一次</button>
+                  <button type="button" className="btn btn-compact" data-testid="permission-always" disabled={busyAction === "agent-permission"} onClick={() => props.onRespondPermission?.("always")}>本次都允许</button>
+                  <button type="button" className="btn btn-compact" data-testid="permission-reject" disabled={busyAction === "agent-permission"} onClick={() => props.onRespondPermission?.("reject")}>拒绝</button>
+                </div>
+              )}
+            </article>
+          ))}
+          <div ref={threadEndRef} />
+        </div>
+      )}
+    </section>
+  );
+
+  const singleComposer = (
+    <form
+      className="single-composer"
+      onSubmit={handleComposerSubmit}
+      data-testid="chief-composer-form"
+    >
+      <div className="single-composer-row">
+        <label htmlFor="chief-agent-input" className="visually-hidden">
+          向微信分身提问、交代规矩或派活
+        </label>
+        {shellMode === "sidecar" ? (
+          <input
+            id="chief-agent-input"
+            type="text"
+            className="text-input"
+            placeholder="问微信里的事、立规矩，或说「帮我盯住…」"
+            value={agentDraft}
+            onChange={(e) => props.onAgentDraftChange(e.target.value)}
+          />
+        ) : (
+          <textarea
+            id="chief-agent-input"
+            className="textarea-input"
+            rows={1}
+            placeholder="问微信里的事、立一条规矩（如「某群只看报价」），或让分身替你整理资料… 回车发送"
+            value={agentDraft}
+            onChange={(e) => props.onAgentDraftChange(e.target.value)}
+            onKeyDown={(e: KeyboardEvent<HTMLTextAreaElement>) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                e.currentTarget.form?.requestSubmit();
+              }
+            }}
+          />
+        )}
+
+        {isRunning && props.onCancelAgentChat ? (
+          <button
+            type="button"
+            className="btn btn-danger btn-compact"
+            data-testid="chief-cancel-btn"
+            disabled={busyAction === "agent-cancel"}
+            onClick={() => props.onCancelAgentChat?.(activeChatId || chiefChatId)}
+          >
+            <IconClose size={16} />
+            <span>{busyAction === "agent-cancel" ? "正在停止" : "停止生成"}</span>
+          </button>
+        ) : (
+          <button
+            type="submit"
+            className="btn btn-primary btn-compact"
+            data-testid="chief-send-btn"
+            disabled={!trimmedDraft || isRunning}
+          >
+            <IconSendExternal size={16} />
+            <span>发给分身</span>
+          </button>
+        )}
+      </div>
+
+      {shellMode === "studio" && (
+        <details className="raw-details">
+          <summary className="raw-summary">
+            {contextFiles.length > 0 ? `已附带 ${contextFiles.length} 份本地文件` : "附带本地文档或图片（选填）"}
+          </summary>
+          <ContextDropzone files={contextFiles} onFilesChange={setContextFiles} onNotify={props.onNotify} compact />
+        </details>
+      )}
+    </form>
+  );
+
+  if (shellMode === "sidecar") {
+    return (
+      <section className="sidecar-calm-stream" data-testid="chief-of-staff-cockpit">
+        {pulseDeck}
+        {livingThread}
+        {singleComposer}
+      </section>
+    );
+  }
+
+  const rhythmHeadline =
+    dailyRhythmBrief?.headline ||
+    personalBrief?.headline ||
+    "分身在后台安静值守，只把真正要你拍板的事送到眼前。";
+
+  return (
+    <section className="studio-calm-grid" data-testid="chief-of-staff-cockpit">
+      <div className="primary-column">
+        {pulseDeck}
+        {livingThread}
+        {singleComposer}
+      </div>
+
+      <aside className="studio-companion-rail" aria-label="今日节律与约定">
+        <section className="surface-card form-stack">
+          <div className="card-header">
+            <h2 className="card-title">今日节律与约定</h2>
+            <span className="tag-badge">{timeGreeting(ownerName)}</span>
+          </div>
+          <p className="muted-copy">{rhythmHeadline}</p>
+
+          <div className="field-group">
+            <span className="field-label">
+              正在跟进的约定（{activeCommitments.length}）
+            </span>
+            {activeCommitments.length === 0 ? (
+              <p className="muted-copy">暂无未完成约定，聊到承诺我会自动替你记下。</p>
             ) : (
-              agentTurns.map((turn) => {
-                const reply =
-                  turn.role === "agent" && turn.status === "done"
-                    ? extractSuggestedReply(turn.content)
-                    : null;
-                return (
-                  <article
-                    key={turn.turn_id}
-                    className={`agent-turn agent-turn-${turn.role}`}
-                    data-testid={`agent-turn-${turn.role}`}
-                  >
-                    <div className="agent-turn-head">
-                      <span className="field-label">
-                        {turn.role === "user" ? ownerName : "主分身"}
-                      </span>
-                      <span className="mono muted-copy">{formatClock(turn.created_ts)}</span>
-                      {turn.role === "agent" && (
-                        <span className={`agent-status agent-status-${turn.status}`}>
-                          {{
-                            running: "执行中",
-                            done: "已完成",
-                            needs_permission: "待授权",
-                            needs_confirmation: "待你确认",
-                            failed: "未完成",
-                          }[turn.status] ?? turn.status}
-                        </span>
-                      )}
-                    </div>
-                    {turn.content ? (
-                      <p className="agent-turn-body">{turn.content}</p>
-                    ) : (
-                      <p className="muted-copy">
-                        {turn.status === "running"
-                          ? "正在跨微信检索与本机执行，完成后直接回报结论…"
-                          : "（无内容）"}
-                      </p>
-                    )}
-                    {reply && (
-                      <div className="handoff-bar" data-testid="turn-handoff-bar">
-                        <span className="field-label">2 秒回传微信（按你口吻拟复，绝不代发）</span>
-                        <p className="handoff-reply-preview">{reply}</p>
-                        <div className="handoff-actions">
+              <ul className="decision-box" role="list">
+                {activeCommitments.map((c) => {
+                  const targetName = sessionTitleMap.get(c.scope_id) || "微信联系人";
+                  const isMine = c.waiting_on !== "counterparty" && c.waiting_on !== "external";
+                  return (
+                    <li key={c.commitment_id} className="msg-item">
+                      <div className="card-header">
+                        <div className="meta-row">
+                          <span className="tag-badge">{isMine ? "我答应" : "等对方回"}</span>
+                          {props.onOpenMemorySheet ? (
+                            <button
+                              type="button"
+                              className="link-inline-btn"
+                              onClick={() => props.onOpenMemorySheet?.({ sessionId: c.scope_id, title: targetName })}
+                            >
+                              {targetName}
+                            </button>
+                          ) : (
+                            <span className="field-label">{targetName}</span>
+                          )}
+                        </div>
+                        {c.due_at_ts && (
+                          <span className="mono muted-copy">{formatDateTimeShort(c.due_at_ts)}</span>
+                        )}
+                      </div>
+                      <p className="body-copy">{c.text}</p>
+                      {props.onCloseCommitment && (
+                        <div className="topbar-row">
                           <button
                             type="button"
-                            className="btn btn-primary btn-compact"
-                            onClick={() => onStageHandoff("copy_reply", reply, undefined, true)}
+                            className="btn btn-compact"
+                            onClick={() => props.onCloseCommitment?.(c.commitment_id, "fulfilled")}
                           >
-                            <IconCopy size={16} />
-                            <span>复制并切回微信</span>
+                            <IconCheck size={16} />
+                            <span>标记办妥</span>
                           </button>
                         </div>
-                      </div>
-                    )}
-                    {turn.status === "needs_permission" && (
-                      <div className="agent-permission-bar">
-                        <span className="muted-copy">分身请求执行一步需你授权的本机操作：</span>
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-compact"
-                          data-testid="permission-once"
-                          disabled={busyAction === "agent-permission"}
-                          onClick={() => onRespondPermission("once")}
-                        >
-                          允许这一步
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-compact"
-                          data-testid="permission-always"
-                          disabled={busyAction === "agent-permission"}
-                          onClick={() => onRespondPermission("always")}
-                        >
-                          本会话总是允许
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-compact"
-                          data-testid="permission-reject"
-                          disabled={busyAction === "agent-permission"}
-                          onClick={() => onRespondPermission("reject")}
-                        >
-                          拒绝
-                        </button>
-                      </div>
-                    )}
-                  </article>
-                );
-              })
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
             )}
           </div>
 
-          <form className="form-stack" onSubmit={handleChiefSubmit} data-testid="chief-composer-form">
-            <ContextDropzone
-              files={contextFiles}
-              onFilesChange={setContextFiles}
-              onNotify={onNotify}
-              compact
-            />
-            <div className="field-group">
-              <label htmlFor="chief-agent-input" className="visually-hidden">
-                向微信主分身吩咐任务或设定提醒
-              </label>
-              <textarea
-                id="chief-agent-input"
-                className="textarea-input"
-                placeholder="直接吩咐主分身（例如：今天谁找我最急、听一下刚收到的语音、明天下午3点提醒我看房）… ⌘⏎ 发送"
-                value={agentDraft}
-                onChange={(e) => onAgentDraftChange(e.target.value)}
-                onKeyDown={(e: KeyboardEvent<HTMLTextAreaElement>) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    e.currentTarget.form?.requestSubmit();
-                  }
-                }}
-              />
-            </div>
-            <div className="card-footer">
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={
-                  busyAction === "agent-send" ||
-                  busyAction === "create-reminder" ||
-                  !agentDraft.trim() ||
-                  isRunning
-                }
-              >
-                {isReminderDraft ? <IconBell size={16} /> : <IconSendExternal size={16} />}
-                <span>
-                  {isRunning
-                    ? "主分身执行中"
-                    : isReminderDraft
-                      ? "设定个人提醒"
-                      : "发给主分身"}
-                </span>
-              </button>
+          <div className="card-footer">
+            <span className="muted-copy">
+              {enabledWatchersCount > 0 ? `正在盯梢 ${enabledWatchersCount} 件事` : "随时可口头添加盯梢"}
+            </span>
+            {props.onOpenLivingBrain && (
               <button
                 type="button"
                 className="btn btn-compact"
-                disabled={busyAction === "scan-all"}
-                onClick={onScanAll}
+                data-testid="rail-open-brain-btn"
+                onClick={props.onOpenLivingBrain}
               >
-                <IconRefresh size={16} />
-                <span>{busyAction === "scan-all" ? "巡检中" : "立即巡检"}</span>
+                <span>打开分身大脑</span>
               </button>
-              <span className="muted-copy">
-                {activeChatId === chiefChatId ? "全局跨微信上下文在线" : "当前专项对话"}
-              </span>
-            </div>
-          </form>
-
-          {personalBrief && (
-            <StructuredBriefCard
-              brief={personalBrief}
-              busyAction={busyAction}
-              onCopy={(text) => onStageHandoff("copy_reply", text, undefined, false)}
-              onPush={onPushBrief}
-            />
-          )}
-
-          <details className="entry-details" data-testid="agent-persona-panel">
-            <summary className="entry-summary">
-              <div className="skill-chip-strip">
-                <span className="field-label">
-                  分身人设与技能（{agentSkills.length} 项本机技能）
-                </span>
-              </div>
-            </summary>
-            <form className="form-stack entry-body" onSubmit={onSavePersona}>
-              <div className="inline-form-grid">
-                <div className="field-group">
-                  <label htmlFor="chief-persona-owner" className="field-label">
-                    主理人称呼
-                  </label>
-                  <input
-                    id="chief-persona-owner"
-                    type="text"
-                    className="text-input"
-                    value={agentPersona.owner_name}
-                    onChange={(e) =>
-                      onAgentPersonaChange({ ...agentPersona, owner_name: e.target.value })
-                    }
-                  />
-                </div>
-                <div className="field-group">
-                  <label htmlFor="chief-persona-role" className="field-label">
-                    身份角色
-                  </label>
-                  <input
-                    id="chief-persona-role"
-                    type="text"
-                    className="text-input"
-                    value={agentPersona.role_title}
-                    onChange={(e) =>
-                      onAgentPersonaChange({ ...agentPersona, role_title: e.target.value })
-                    }
-                  />
-                </div>
-              </div>
-              <div className="field-group">
-                <label htmlFor="chief-persona-style" className="field-label">
-                  微信回复语气偏好
-                </label>
-                <input
-                  id="chief-persona-style"
-                  type="text"
-                  className="text-input"
-                  value={agentPersona.reply_style}
-                  onChange={(e) =>
-                    onAgentPersonaChange({ ...agentPersona, reply_style: e.target.value })
-                  }
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="chief-persona-redlines" className="field-label">
-                  不可越界红线（必停在人工确认步）
-                </label>
-                <input
-                  id="chief-persona-redlines"
-                  type="text"
-                  className="text-input"
-                  value={agentPersona.taboo_redlines}
-                  onChange={(e) =>
-                    onAgentPersonaChange({ ...agentPersona, taboo_redlines: e.target.value })
-                  }
-                />
-              </div>
-              <div className="topbar-row">
-                <button
-                  type="submit"
-                  className="btn btn-primary btn-compact"
-                  disabled={busyAction === "save-persona"}
-                >
-                  {busyAction === "save-persona" ? "保存中" : "保存分身设定"}
-                </button>
-              </div>
-            </form>
-          </details>
-        </section>
-      </div>
-
-      {/* Secondary Column: Compact Focus Strip + Live WeChat Reminders + Today's 3-7 True Decisions */}
-      <div className="chief-focus-column">
-        <section className="surface-card chief-focus-strip" data-testid="chief-focus-strip" aria-label="此刻先看">
-          <div className="chief-focus-head">
-            <span className="field-label">{focusSummary.greeting} · 此刻先看</span>
-            <span className="muted-copy chief-focus-summary">{focusSummary.summaryLine}</span>
+            )}
           </div>
-          {focusSummary.items.length > 0 && (
-            <div className="chief-focus-list">
-              {focusSummary.items.map((item) => (
-                <button
-                  key={`focus-${item.id}`}
-                  type="button"
-                  className="chief-focus-item"
-                  onClick={() => onSelectFocusedIdx(item.focusIdx)}
-                >
-                  <span className="chief-focus-item-main">
-                    <span className="tag-badge">{item.badgeText}</span>
-                    <span className="chief-focus-title">{item.title}</span>
-                  </span>
-                  <span
-                    className={`mono chief-focus-age ${item.stalled ? "chief-focus-age-stalled" : ""}`}
-                  >
-                    {item.ageLabel}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
         </section>
-        <WeChatRemindersStrip
-          items={liveWeChatReminders}
-          highlightedItemId={highlightedReminderId}
-          busyAction={busyAction}
-          onFilterAllReminders={handleFilterAllReminders}
-          onStageHandoff={onStageHandoff}
-          onActProactive={onActProactive}
-          onJumpToSession={onJumpToSession}
-        />
-        <AgentInboxView
-          embeddedInChief
-          shellMode={shellMode}
-          decisionItems={focusItems}
-          backlogItems={backlogItems}
-          focusedIdx={focusedIdx}
-          onSelectFocusedIdx={onSelectFocusedIdx}
-          filter={decisionFilter}
-          onFilterChange={onFilterChange}
-          quickCommand={quickCommand}
-          onQuickCommandChange={onQuickCommandChange}
-          onQuickCommandSubmit={onQuickCommandSubmit}
-          agentPersona={agentPersona}
-          onAgentPersonaChange={onAgentPersonaChange}
-          onSavePersona={onSavePersona}
-          personalBrief={null}
-          onGenerateBrief={onGenerateBrief}
-          onPushBrief={onPushBrief}
-          agentSkills={agentSkills}
-          agentExecutors={agentExecutors}
-          agentChoice={agentChoice}
-          onAgentChoiceChange={onAgentChoiceChange}
-          taskDeliverables={taskDeliverables}
-          subscriptions={subscriptions}
-          subName={subName}
-          subQuery={subQuery}
-          subExclude={subExclude}
-          onSubNameChange={onSubNameChange}
-          onSubQueryChange={onSubQueryChange}
-          onSubExcludeChange={onSubExcludeChange}
-          onAddSubscription={onAddSubscription}
-          onToggleSubscription={onToggleSubscription}
-          onDeleteSubscription={onDeleteSubscription}
-          busyAction={busyAction}
-          onScanAll={onScanAll}
-          onRefreshTasks={onRefreshTasks}
-          onPruneTasks={onPruneTasks}
-          onApproveTask={onApproveTask}
-          onCompleteTask={onCompleteTask}
-          onDismissTask={onDismissTask}
-          onLoadTaskDeliverables={onLoadTaskDeliverables}
-          onStageHandoff={onStageHandoff}
-          onActProactive={onActProactive}
-          onMuteSession={onMuteSession}
-          onStageMaterial={onStageMaterial}
-          onJumpToSession={onJumpToSession}
-          onRehearseHardwarePod={onRehearseHardwarePod}
-          onBringToChief={handleBringToChief}
-          onSanitizeWorkspace={onSanitizeWorkspace}
-          sessions={sessions}
-          onToggleSessionPause={onToggleSessionPause}
-          onGenerateFollowupDraft={onGenerateFollowupDraft}
-        />
-      </div>
+      </aside>
     </section>
   );
 });

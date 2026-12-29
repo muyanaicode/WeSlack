@@ -50,6 +50,7 @@ import type { ConfirmDialogState, UndoToastItem } from "../ui/Primitives";
 import { dismissAllToasts, notifyToast } from "../ui/primitives/index";
 import type {
   ActionTodo,
+  AgendaSlot,
   AgentChat,
   AgentChatTurn,
   AgentContextRef,
@@ -64,9 +65,15 @@ import type {
   ChannelBindOp,
   ChatSession,
   CloudCatalog,
+  CommitmentsRadarReport,
   DaemonRuntimeStatus,
+  DailyPulseReport,
+  DailyRhythmBrief,
+  EvidenceReport,
   HardwarePodStatus,
   HybridSearchResponse,
+  LivingBrainSnapshot,
+  LivingThreadTurn,
   LocalRuntimeStatus,
   MaterialAsset,
   MaterialKind,
@@ -81,10 +88,13 @@ import type {
   ProactiveSettings,
   ProviderPresetItem,
   PublicProviderSettings,
+  ResolvedSessionMediaItem,
   SelfHealingError,
+  SessionDraftStateEntry,
   SessionRoutingMode,
   SidecarSnapPlan,
   ThreadClusterCard,
+  TrustAndUsageState,
   UnifiedCounters,
   VaultStatusReport,
   VirtualChannel,
@@ -95,10 +105,39 @@ import type {
 export const CLOUD_CATALOG: CloudCatalog = cloudCatalogJson as CloudCatalog;
 
 export function useWeSlackState() {
-  const [tab, setTab] = useState<ActiveTab>("agent");
+  const [tab, setTabRaw] = useState<ActiveTab>("agent");
+  const [primaryTab, setPrimaryTabState] = useState<"today" | "brain" | "archive">("today");
+  const [archiveSubTab, setArchiveSubTab] = useState<"channels" | "memory">("channels");
   const [agentSubView, setAgentSubView] = useState<AgentSubView>("inbox");
   const [channelSubView, setChannelSubView] = useState<ChannelSubView>("stream");
   const [memorySubView, setMemorySubView] = useState<MemorySubView>("profiles");
+  const [livingBrain, setLivingBrain] = useState<LivingBrainSnapshot | null>(null);
+  const [dailyPulse, setDailyPulse] = useState<DailyPulseReport | null>(null);
+  const [personalTurns, setPersonalTurns] = useState<LivingThreadTurn[]>([]);
+  const [brainLoading, setBrainLoading] = useState<boolean>(false);
+  const [sleepRunning, setSleepRunning] = useState<boolean>(false);
+
+  const setTab = useCallback((next: ActiveTab) => {
+    setTabRaw(next);
+    if (next === "agent") {
+      setPrimaryTabState("today");
+    } else if (next === "channels") {
+      setPrimaryTabState("archive");
+      setArchiveSubTab("channels");
+    } else if (next === "memory") {
+      setPrimaryTabState("archive");
+      setArchiveSubTab("memory");
+    }
+  }, []);
+
+  const setPrimaryTab = useCallback((next: "today" | "brain" | "archive") => {
+    setPrimaryTabState(next);
+    if (next === "today") {
+      setTabRaw("agent");
+    } else if (next === "archive") {
+      setTabRaw((prev) => (prev === "memory" ? "memory" : "channels"));
+    }
+  }, []);
   const [shellMode, setShellMode] = useState<ShellMode>(() => {
     const saved = window.localStorage.getItem("weslack_shell_mode_v1");
     return saved === "sidecar" ? "sidecar" : "studio";
@@ -151,7 +190,26 @@ export function useWeSlackState() {
     Object.keys(loadPersistedDrafts()),
   );
   const [unifiedCounters, setUnifiedCounters] = useState<UnifiedCounters | null>(null);
+  const [commitmentsRadar, setCommitmentsRadar] = useState<CommitmentsRadarReport | null>(null);
+  const [dailyRhythmBrief, setDailyRhythmBrief] = useState<DailyRhythmBrief | null>(null);
+  const [agendaSlots, setAgendaSlots] = useState<AgendaSlot[]>([]);
+  const [sessionDrafts, setSessionDrafts] = useState<Record<string, SessionDraftStateEntry>>({});
+  const [fastInvestigation, setFastInvestigation] = useState<EvidenceReport | null>(null);
+  const [trustState, setTrustState] = useState<TrustAndUsageState>({
+    auditEvents: [],
+    auditVerified: null,
+    aiUsage: null,
+    learnedRules: [],
+    totalFeedbackEvents: 0,
+    styleSummary: "",
+    lastSnapshotPath: null,
+    loading: false,
+  });
+  const [sessionMediaCache, setSessionMediaCache] = useState<
+    Record<string, ResolvedSessionMediaItem[]>
+  >({});
   const [sheetProfileId, setSheetProfileId] = useState<string | null>(null);
+  const [sheetTransientProfile, setSheetTransientProfile] = useState<MemoryProfile | null>(null);
   const [sheetCommitments, setSheetCommitments] = useState<SheetCommitmentItem[]>([]);
   const [sheetJourney, setSheetJourney] = useState<SheetJourneyView | null>(null);
   const [sheetNeighbors, setSheetNeighbors] = useState<SheetGraphNeighbor[]>([]);
@@ -223,7 +281,7 @@ export function useWeSlackState() {
   const [highlightedMessageIds, setHighlightedMessageIds] = useState<Set<string>>(new Set());
   const [editingTodoId, setEditingTodoId] = useState<string | null>(null);
   const [editingTodoTitle, setEditingTodoTitle] = useState<string>("");
-  const [searchQuery, setSearchQuery] = useState<string>("宁波港不锈钢铰链FOB报价");
+  const [searchQuery, setSearchQuery] = useState<string>("");
   const [searchResult, setSearchResult] = useState<HybridSearchResponse | null>(null);
   const [helpLang, setHelpLang] = useState<"zh" | "en">("zh");
   const [themePref, setThemePref] = useState<"system" | "light" | "dark">("system");
@@ -472,6 +530,57 @@ export function useWeSlackState() {
     return run;
   }, []);
 
+  const refreshCommitmentsRadarSilent = useCallback(async () => {
+    const res = await callBackendRpc<CommitmentsRadarReport>("commitments_radar", {
+      include_fulfilled_today: true,
+    });
+    if (res.ok) {
+      setCommitmentsRadar(res.data);
+      return;
+    }
+    const fb = await callBackendRpc<
+      { commitments: Array<import("../types").StandingCommitment> } | Array<import("../types").StandingCommitment>
+    >("commitments_list", { include_family: false });
+    if (!fb.ok) return;
+    const list = Array.isArray(fb.data) ? fb.data : fb.data.commitments ?? [];
+    const nowSec = Math.floor(Date.now() / 1000);
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    const todayStart = Math.floor(start.getTime() / 1000);
+    const i_owe = list.filter((c) => c.status === "active" && c.waiting_on !== "counterparty" && c.waiting_on !== "external");
+    const waiting_on = list.filter((c) => c.status === "active" && (c.waiting_on === "counterparty" || c.waiting_on === "external"));
+    const overdue = list.filter((c) => c.status === "active" && Boolean(c.due_at_ts && c.due_at_ts < nowSec));
+    const fulfilled_today = list.filter((c) => (c.status === "fulfilled" || c.status === "closed") && c.updated_at_ts >= todayStart);
+    setCommitmentsRadar({
+      i_owe,
+      waiting_on,
+      overdue,
+      fulfilled_today,
+      counts: {
+        i_owe: i_owe.length,
+        waiting_on: waiting_on.length,
+        overdue: overdue.length,
+        fulfilled_today: fulfilled_today.length,
+      },
+    });
+  }, []);
+
+  const refreshDailyPulseSilent = useCallback(async (forceRefresh = false) => {
+    const res = await callBackendRpc<DailyPulseReport>("get_daily_pulse", {
+      force_refresh: forceRefresh,
+    });
+    if (res.ok) {
+      setDailyPulse(res.data);
+    }
+  }, []);
+
+  const refreshLivingBrainSilent = useCallback(async () => {
+    const res = await callBackendRpc<LivingBrainSnapshot>("get_living_brain", {});
+    if (res.ok) {
+      setLivingBrain(res.data);
+    }
+  }, []);
+
   useEffect(() => {
     return subscribeLiveSync((domains) => {
       if (
@@ -485,8 +594,22 @@ export function useWeSlackState() {
       ) {
         void refreshUnifiedCounters();
       }
+      if (domains.some((d) => d === "proactive" || d === "tasks" || d === "commitments")) {
+        void refreshDailyPulseSilent(false);
+      }
+      if (domains.includes("commitments")) {
+        void refreshCommitmentsRadarSilent();
+      }
+      if (domains.includes("memory")) {
+        void refreshLivingBrainSilent();
+      }
     });
-  }, [refreshUnifiedCounters]);
+  }, [
+    refreshUnifiedCounters,
+    refreshCommitmentsRadarSilent,
+    refreshDailyPulseSilent,
+    refreshLivingBrainSilent,
+  ]);
 
   useEffect(() => {
     initFormValidationAriaSync();
@@ -582,6 +705,8 @@ export function useWeSlackState() {
     if (d.local_runtime) setLocalRuntime(d.local_runtime);
     if (d.hardware_pod) setHardwarePod(d.hardware_pod);
     if (d.unified_counters) setUnifiedCounters(d.unified_counters);
+    if (d.living_brain) setLivingBrain(d.living_brain);
+    if (d.daily_pulse) setDailyPulse(d.daily_pulse);
     setSubscriptions(d.subscriptions ?? []);
     setMaterials(d.materials ?? []);
     if (d.proactive_settings) setProactiveSettings(d.proactive_settings);
@@ -645,6 +770,9 @@ export function useWeSlackState() {
       setCloudOpen(true);
       cloudDialogRef.current.showModal();
     }
+    void refreshCommitmentsRadarSilent();
+    void refreshDailyPulseSilent(false);
+    void refreshLivingBrainSilent();
   };
 
   const refreshChannelsSilent = useCallback(async () => {
@@ -695,6 +823,7 @@ export function useWeSlackState() {
           } else {
             channelsDirtyRef.current = true;
           }
+          void refreshDailyPulseSilent(false);
         } while (proactiveDirtyRef.current);
       } finally {
         proactiveInFlightRef.current = null;
@@ -702,7 +831,7 @@ export function useWeSlackState() {
     })();
     proactiveInFlightRef.current = run;
     return run;
-  }, [refreshChannelsSilent]);
+  }, [refreshChannelsSilent, refreshDailyPulseSilent]);
 
   useEffect(() => {
     if (tab === "channels" && channelsDirtyRef.current && !document.hidden) {
@@ -1053,7 +1182,7 @@ export function useWeSlackState() {
   };
 
   useEffect(() => {
-    const tabOrder: ActiveTab[] = ["agent", "channels", "memory"];
+    const primaryOrder: Array<"today" | "brain" | "archive"> = ["today", "brain", "archive"];
     const onGlobalKeyDown = (ev: globalThis.KeyboardEvent) => {
       if (ev.isComposing || ev.altKey) return;
       const ctx = keydownCtxRef.current;
@@ -1101,9 +1230,9 @@ export function useWeSlackState() {
 
       if (ev.metaKey || ev.ctrlKey) {
         const num = Number(ev.key);
-        if (num >= 1 && num <= tabOrder.length) {
+        if (num >= 1 && num <= primaryOrder.length) {
           ev.preventDefault();
-          setTab(tabOrder[num - 1]);
+          setPrimaryTab(primaryOrder[num - 1]);
           setContextExpanded(false);
           return;
         }
@@ -1610,8 +1739,13 @@ export function useWeSlackState() {
   };
 
   return {
-    tab, setTab, agentSubView, setAgentSubView, channelSubView, setChannelSubView,
-    memorySubView, setMemorySubView, shellMode, updateShellMode, loading, busyAction, setBusyAction,
+    tab, setTab, primaryTab, setPrimaryTab, archiveSubTab, setArchiveSubTab,
+    agentSubView, setAgentSubView, channelSubView, setChannelSubView,
+    memorySubView, setMemorySubView,
+    livingBrain, setLivingBrain, dailyPulse, setDailyPulse,
+    personalTurns, setPersonalTurns, brainLoading, setBrainLoading,
+    sleepRunning, setSleepRunning, refreshDailyPulseSilent, refreshLivingBrainSilent,
+    shellMode, updateShellMode, loading, busyAction, setBusyAction,
     errorState, setErrorState, toasts, pushToast, dismissToast, confirmState, setConfirmState,
     telemetry, handleResetTelemetry, channels, setChannels, activeChannelId, setActiveChannelId,
     channelSpans, setChannelSpans, channelTodos, lastChannelOp, expandedSpanIds, setExpandedSpanIds,
@@ -1629,7 +1763,15 @@ export function useWeSlackState() {
     agentDraft, setAgentDraft: updateActiveDraft, hasUnsentDraft, switchComposerChat,
     setDraftForChat, afterComposerSend, sendLockRef,
     unifiedCounters, setUnifiedCounters, refreshUnifiedCounters,
-    sheetProfileId, setSheetProfileId, sheetCommitments, setSheetCommitments,
+    commitmentsRadar, setCommitmentsRadar,
+    dailyRhythmBrief, setDailyRhythmBrief,
+    agendaSlots, setAgendaSlots,
+    sessionDrafts, setSessionDrafts,
+    fastInvestigation, setFastInvestigation,
+    trustState, setTrustState,
+    sessionMediaCache, setSessionMediaCache,
+    sheetProfileId, setSheetProfileId, sheetTransientProfile, setSheetTransientProfile,
+    sheetCommitments, setSheetCommitments,
     sheetJourney, setSheetJourney, sheetNeighbors, setSheetNeighbors, sheetDialogRef,
     agentContext, setAgentContext, agentAlwaysAllowed,
     setAgentAlwaysAllowed, agentSkills, quickCommand, setQuickCommand, taskDeliverables,

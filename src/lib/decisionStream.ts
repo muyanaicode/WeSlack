@@ -237,7 +237,7 @@ export function buildUnifiedDecisionStream(input: {
             : isCompanyRun
               ? "公司待拍板"
               : item.kind === "fact_conflict"
-            ? "口径冲突"
+            ? "前后说法不一致"
             : isRecentNotified
               ? "微信提醒"
               : isUrgent
@@ -349,9 +349,9 @@ export function pickOnboardingAhaCard(input: {
   );
   if (conflictMem) {
     return {
-      badge: "口径冲突预警",
+      badge: "前后说法不一致",
       sessionTitle: conflictMem.title,
-      title: `${conflictMem.title} 存在多版本信息冲突`,
+      title: `${conflictMem.title} 前后报价或时间说法有出入`,
       summary: conflictMem.conflict_alerts?.[0] ?? conflictMem.summary,
       suggestedReply: null,
     };

@@ -1,7 +1,12 @@
 import type { FormEvent } from "react";
 import { callBackendRpc } from "../lib/bridge";
 import { copyTextWithFallback } from "../lib/clipboard";
-import { CIRCLE_META, toProviderDraft, TRIAGE_INBOX_CHANNEL_ID } from "../lib/formatters";
+import {
+  CIRCLE_META,
+  extractSuggestedReply,
+  toProviderDraft,
+  TRIAGE_INBOX_CHANNEL_ID,
+} from "../lib/formatters";
 import { emitLiveSync } from "../lib/liveSync";
 import type {
   SheetCommitmentItem,
@@ -12,44 +17,67 @@ import type {
 import { CLOUD_CATALOG, type useWeSlackState } from "./useWeSlackState";
 import type {
   ActionTodo,
+  AgendaConflict,
+  AgendaSlot,
   AgentChat,
   AgentChatTurn,
   AgentContextRef,
   AgentDeliverables,
   AgentTask,
+  AgentWatcher,
+  AiUsageSummary,
   AnalysisEntry,
   AppSettings,
+  AuditEventRecord,
+  AuditVerifyReport,
   ChatSession,
   CircleTier,
+  CommitmentsRadarReport,
+  ContactDossierReport,
   ContactMomentItem,
   DaemonRuntimeStatus,
+  DailyPulseCard,
+  DailyPulseReport,
+  DailyRhythmBrief,
   EntityJourneyReport,
+  EvidenceReport,
   FilehelperCommandReceipt,
   GraphNeighborhood,
   HardwarePodStatus,
   HybridSearchResponse,
   ImageOcrRecord,
+  LearnedRulesReport,
+  LivingBrainSnapshot,
+  LivingThreadTurn,
   LocalRuntimeStatus,
   MaterialAsset,
   MaterialStageResult,
   MemoryProfile,
+  MemorySheetTarget,
   MessageSpan,
   NormalizedMessage,
   OwnerVoiceProfile,
   PersonalAgentPersona,
   PersonalBriefReport,
   PersonalHygieneReport,
+  PersonalTurnResult,
   PodRehearsalReceipt,
   ProactiveItem,
   ProactiveSettings,
   ProviderPresetItem,
   PublicProviderSettings,
+  ResolvedSessionMediaItem,
+  SessionDraftRecord,
+  SleepTimeReport,
+  SnapshotInfo,
   StandingCommitment,
   ThreadClusterCard,
   VaultStatusReport,
   VirtualChannel,
   VoiceTranscriptRecord,
+  WatcherUpsertInput,
   WatchSubscription,
+  WritableLivingBrainFileKey,
 } from "../types";
 
 type StateHandle = ReturnType<typeof useWeSlackState>;
@@ -985,7 +1013,17 @@ export function createWeSlackActions(s: StateHandle) {
         s.setProactiveItems(rem.data.items);
         s.setDaemonStatus(rem.data.daemon_status);
         emitLiveSync(["proactive"]);
-        s.pushToast(`已设定提醒：${rem.data.item.title}`);
+        let conflictSuffix = "";
+        if (rem.data.item.remind_at_ts) {
+          const cf = await callBackendRpc<{ conflicts?: AgendaConflict[] }>(
+            "agenda_conflicts_check",
+            { start_ts: rem.data.item.remind_at_ts, duration_minutes: 30 },
+          );
+          if (cf.ok && (cf.data.conflicts?.length ?? 0) > 0) {
+            conflictSuffix = `（注意：与「${cf.data.conflicts?.[0]?.title ?? "已有安排"}」时间重叠）`;
+          }
+        }
+        s.pushToast(`已设定提醒：${rem.data.item.title}${conflictSuffix}`);
       } finally {
         s.sendLockRef.current.release(remLockKey);
         s.setBusyAction(null);
@@ -1021,23 +1059,74 @@ export function createWeSlackActions(s: StateHandle) {
       id: item.commitment_id,
       kind: item.kind,
       content: item.text,
+      waiting_on: item.waiting_on || "owner",
+      due_at_ts: item.due_at_ts ?? null,
       due_hint: item.due_at_ts ? new Date(item.due_at_ts * 1000).toLocaleDateString("zh-CN") : null,
-      status: item.status === "active" ? "active" : "retired",
+      status: item.status === "active" ? "active" : item.status,
       source_excerpt: item.evidence_excerpt || null,
       created_ts: item.created_at_ts,
       updated_ts: item.updated_at_ts,
     }));
 
+  const buildCommitmentsRadarFallback = (list: StandingCommitment[]): CommitmentsRadarReport => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayStartSec = Math.floor(todayStart.getTime() / 1000);
+    const i_owe: StandingCommitment[] = [];
+    const waiting_on: StandingCommitment[] = [];
+    const overdue: StandingCommitment[] = [];
+    const fulfilled_today: StandingCommitment[] = [];
+    for (const item of list) {
+      if (item.status === "fulfilled" || item.status === "closed") {
+        if (item.updated_at_ts >= todayStartSec) fulfilled_today.push(item);
+        continue;
+      }
+      if (item.status !== "active") continue;
+      if (item.due_at_ts && item.due_at_ts < nowSec) overdue.push(item);
+      if (item.waiting_on === "counterparty" || item.waiting_on === "external") {
+        waiting_on.push(item);
+      } else {
+        i_owe.push(item);
+      }
+    }
+    return {
+      i_owe,
+      waiting_on,
+      overdue,
+      fulfilled_today,
+      counts: {
+        i_owe: i_owe.length,
+        waiting_on: waiting_on.length,
+        overdue: overdue.length,
+        fulfilled_today: fulfilled_today.length,
+      },
+    };
+  };
+
+  const todayIsoDate = (): string => {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  };
+
   const loadSheetData = async (prof: MemoryProfile) => {
     const scopeId = prof.linked_session_ids[0] || prof.memory_id;
     const includeFamily = prof.circle === "family_inner";
-    const [commitRes, journeyRes, graphRes] = await Promise.allSettled([
+    const [dossierRes, commitRes, journeyRes, graphRes] = await Promise.allSettled([
+      callBackendRpc<ContactDossierReport>("get_contact_dossier", {
+        session_id: prof.linked_session_ids[0] || undefined,
+        memory_id: prof.memory_id.startsWith("transient:") ? undefined : prof.memory_id,
+        query: prof.title,
+      }),
       callBackendRpc<{ commitments: StandingCommitment[] } | StandingCommitment[]>(
         "commitments_list",
         { scope_id: scopeId, include_family: includeFamily },
       ),
       callBackendRpc<EntityJourneyReport>("get_entity_journey", {
-        memory_id: prof.memory_id,
+        memory_id: prof.memory_id.startsWith("transient:") ? undefined : prof.memory_id,
         session_id: prof.linked_session_ids[0] || undefined,
         include_family: includeFamily,
       }),
@@ -1049,10 +1138,35 @@ export function createWeSlackActions(s: StateHandle) {
       }),
     ]);
 
+    if (dossierRes.status === "fulfilled" && dossierRes.value.ok) {
+      const d = dossierRes.value.data;
+      if (d.profile && prof.memory_id.startsWith("transient:")) {
+        s.setSheetTransientProfile(d.profile);
+      }
+      const combined = [...(d.commitments_i_owe ?? []), ...(d.commitments_waiting_on ?? [])];
+      if (combined.length > 0) {
+        s.setSheetCommitments(mapStandingCommitments(combined));
+      }
+      if (d.suggested_draft?.trim() && prof.linked_session_ids[0]) {
+        const sid = prof.linked_session_ids[0];
+        s.setSessionDrafts((prev) => ({
+          ...prev,
+          [sid]: {
+            text: d.suggested_draft.trim(),
+            sources: d.sources ?? [],
+            sourceKind: "dossier",
+            updatedAtTs: Math.floor(Date.now() / 1000),
+          },
+        }));
+      }
+    }
+
     if (commitRes.status === "fulfilled" && commitRes.value.ok) {
       const raw = commitRes.value.data;
       const list = Array.isArray(raw) ? raw : raw.commitments ?? [];
-      s.setSheetCommitments(mapStandingCommitments(list));
+      if (list.length > 0) {
+        s.setSheetCommitments(mapStandingCommitments(list));
+      }
     } else if (commitRes.status === "fulfilled" && !commitRes.value.ok) {
       console.warn("[MemorySheet360] commitments_list failed:", commitRes.value.error.error_code);
     }
@@ -1101,7 +1215,55 @@ export function createWeSlackActions(s: StateHandle) {
     }
   };
 
-  const handleOpenMemorySheet = (prof: MemoryProfile) => {
+  const resolveSheetProfile = (target: MemorySheetTarget): MemoryProfile | null => {
+    if ("memory_id" in target) {
+      return target;
+    }
+    const { memoryId, sessionId, title } = target;
+    if (memoryId) {
+      const byId = s.memoryProfiles.find((m) => m.memory_id === memoryId);
+      if (byId) return byId;
+    }
+    if (sessionId) {
+      const bySess = s.memoryProfiles.find((m) => m.linked_session_ids.includes(sessionId));
+      if (bySess) return bySess;
+    }
+    const normTitle = title?.trim().toLowerCase();
+    if (normTitle) {
+      const byTitle = s.memoryProfiles.find((m) => m.title.trim().toLowerCase() === normTitle);
+      if (byTitle) return byTitle;
+    }
+    const matchedSession = sessionId
+      ? s.sessions.find((sess) => sess.session_id === sessionId)
+      : undefined;
+    if (!sessionId && !normTitle) return null;
+    return {
+      memory_id: `transient:${sessionId || normTitle}`,
+      kind: matchedSession?.is_group ? "matter" : "person",
+      title: matchedSession?.title || title || "微信联系人",
+      subtitle: matchedSession?.is_group ? "微信群聊" : "微信联系人",
+      circle: matchedSession?.circle ?? "customer_delivery",
+      summary: matchedSession?.last_message_preview || "",
+      key_facts: [],
+      commitments: [],
+      preferences: [],
+      linked_session_ids: sessionId ? [sessionId] : [],
+      recent_files: [],
+      pinned: false,
+      manual_notes: "",
+      source_count: matchedSession?.message_count ?? 0,
+      updated_ts: matchedSession?.last_active_ts ?? Math.floor(Date.now() / 1000),
+    };
+  };
+
+  const handleOpenMemorySheet = (target: MemorySheetTarget) => {
+    const prof = resolveSheetProfile(target);
+    if (!prof) {
+      s.pushToast("暂未找到对应的联系人档案");
+      return;
+    }
+    const isTransient = prof.memory_id.startsWith("transient:");
+    s.setSheetTransientProfile(isTransient ? prof : null);
     s.setSheetProfileId(prof.memory_id);
     s.setSheetCommitments([]);
     s.setSheetJourney(null);
@@ -1114,6 +1276,7 @@ export function createWeSlackActions(s: StateHandle) {
 
   const handleCloseMemorySheet = () => {
     s.setSheetProfileId(null);
+    s.setSheetTransientProfile(null);
   };
 
   const handleAddSheetCommitment = async (input: {
@@ -1121,8 +1284,10 @@ export function createWeSlackActions(s: StateHandle) {
     kind: SheetCommitmentKind;
     content: string;
     dueHint: string;
+    waitingOn?: "owner" | "counterparty" | "external";
   }) => {
-    const prof = s.memoryProfiles.find((m) => m.memory_id === input.memoryId);
+    const prof =
+      s.memoryProfiles.find((m) => m.memory_id === input.memoryId) ?? s.sheetTransientProfile;
     const scopeId = prof?.linked_session_ids[0] || input.memoryId;
     const scopeKind = prof?.linked_session_ids[0] ? "session" : "contact";
     s.setBusyAction("sheet-commitment-add");
@@ -1133,6 +1298,7 @@ export function createWeSlackActions(s: StateHandle) {
         scope_id: scopeId,
         circle: prof?.circle ?? "customer_delivery",
         kind: input.kind,
+        waiting_on: input.waitingOn ?? "owner",
         text: input.dueHint ? `${input.content}（${input.dueHint}）` : input.content,
         pinned: true,
       },
@@ -1144,50 +1310,439 @@ export function createWeSlackActions(s: StateHandle) {
     }
     emitLiveSync(["commitments", "memory"]);
     if (prof) await loadSheetData(prof);
+    void refreshCommitmentsRadar(true);
     s.pushToast("已记录生效约定");
   };
 
-  const handleRetireSheetCommitment = async (commitmentId: string, memoryId: string) => {
-    s.setBusyAction(`sheet-retire-${commitmentId}`);
-    const res = await callBackendRpc<StandingCommitment>("commitment_close", {
+  const refreshCommitmentsRadar = async (
+    includeFulfilledToday = true,
+  ): Promise<CommitmentsRadarReport | null> => {
+    s.setBusyAction("commitments-radar");
+    const res = await callBackendRpc<CommitmentsRadarReport>("commitments_radar", {
+      include_fulfilled_today: includeFulfilledToday,
+    });
+    if (res.ok) {
+      s.setBusyAction(null);
+      s.setCommitmentsRadar(res.data);
+      return res.data;
+    }
+    // Graceful fallback before Wave 2B wires commitments_radar
+    const fallback = await callBackendRpc<
+      { commitments: StandingCommitment[] } | StandingCommitment[]
+    >("commitments_list", { include_family: false });
+    s.setBusyAction(null);
+    if (!fallback.ok) {
+      console.warn("[WeSlack] commitments_radar fallback failed:", fallback.error.error_code);
+      return null;
+    }
+    const list = Array.isArray(fallback.data) ? fallback.data : fallback.data.commitments ?? [];
+    const built = buildCommitmentsRadarFallback(list);
+    s.setCommitmentsRadar(built);
+    return built;
+  };
+
+  const closeCommitmentWithStatus = async (
+    commitmentId: string,
+    status: "fulfilled" | "closed",
+    closeReason = "owner_completed",
+    memoryId?: string,
+  ): Promise<boolean> => {
+    s.setBusyAction(`commitment-close-${commitmentId}`);
+    const res = await callBackendRpc<{ commitment?: StandingCommitment }>("commitment_close", {
       commitment_id: commitmentId,
-      status: "closed",
-      close_reason: "owner_retired_in_sheet",
+      status,
+      close_reason: closeReason,
     });
     s.setBusyAction(null);
     if (!res.ok) {
       s.pushToast(res.error.message);
-      return;
+      return false;
     }
     emitLiveSync(["commitments", "memory"]);
-    const prof = s.memoryProfiles.find((m) => m.memory_id === memoryId);
-    if (prof) await loadSheetData(prof);
-    s.pushToast("已收起该条约定");
+    void refreshCommitmentsRadar(true);
+    if (memoryId) {
+      const prof =
+        s.memoryProfiles.find((m) => m.memory_id === memoryId) ?? s.sheetTransientProfile;
+      if (prof) await loadSheetData(prof);
+    }
+    s.pushToast(status === "fulfilled" ? "已标记该约定完成履约" : "已收起该条约定");
+    return true;
+  };
+
+  const handleRetireSheetCommitment = async (
+    commitmentId: string,
+    memoryId: string,
+    status: "fulfilled" | "closed" = "fulfilled",
+  ) => {
+    await closeCommitmentWithStatus(commitmentId, status, "owner_retired_in_sheet", memoryId);
+  };
+
+  const runChiefInvestigate = async (query: string): Promise<EvidenceReport | null> => {
+    const clean = query.trim();
+    if (!clean) return null;
+    s.setBusyAction("chief-investigate");
+    const res = await callBackendRpc<EvidenceReport>("chief_investigate", {
+      query: clean,
+      max_rounds: 2,
+      include_family: false,
+    });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message);
+      return null;
+    }
+    s.setFastInvestigation(res.data);
+    return res.data;
+  };
+
+  const cancelAgentChat = async (chatId?: string): Promise<boolean> => {
+    const targetId = chatId || s.activeChatId || s.chiefChatId;
+    if (!targetId) return false;
+    s.setBusyAction("agent-cancel");
+    const res = await callBackendRpc<{ cancelled: boolean }>("agent_chat_cancel", {
+      chat_id: targetId,
+    });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message);
+      return false;
+    }
+    await s.loadAgentTurns(targetId);
+    s.pushToast("已停止当前生成");
+    return true;
+  };
+
+  const loadSessionDraft = async (sessionId: string): Promise<SessionDraftRecord | null> => {
+    if (!sessionId) return null;
+    const res = await callBackendRpc<{ draft: SessionDraftRecord | null }>("session_draft_get", {
+      session_id: sessionId,
+    });
+    if (!res.ok || !res.data.draft) return null;
+    const rec = res.data.draft;
+    if (rec.draft_text.trim()) {
+      s.setSessionDrafts((prev) => ({
+        ...prev,
+        [sessionId]: {
+          text: rec.draft_text,
+          sources: prev[sessionId]?.sources ?? [],
+          sourceKind: rec.source_kind,
+          updatedAtTs: rec.updated_at_ts,
+        },
+      }));
+    }
+    return rec;
+  };
+
+  const saveSessionDraft = async (
+    sessionId: string,
+    draftText: string,
+    sourceKind = "manual",
+  ): Promise<boolean> => {
+    if (!sessionId) return false;
+    s.setSessionDrafts((prev) => ({
+      ...prev,
+      [sessionId]: {
+        text: draftText,
+        sources: prev[sessionId]?.sources ?? [],
+        sourceKind,
+        updatedAtTs: Math.floor(Date.now() / 1000),
+      },
+    }));
+    const res = await callBackendRpc<{ draft: SessionDraftRecord }>("session_draft_save", {
+      session_id: sessionId,
+      draft_text: draftText,
+      source_kind: sourceKind,
+    });
+    if (!res.ok) {
+      console.warn("[WeSlack] session_draft_save failed:", res.error.error_code);
+      return false;
+    }
+    return true;
+  };
+
+  const clearSessionDraft = async (sessionId: string): Promise<boolean> => {
+    if (!sessionId) return false;
+    s.setSessionDrafts((prev) => {
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+    const res = await callBackendRpc<{ cleared: boolean }>("session_draft_clear", {
+      session_id: sessionId,
+    });
+    if (!res.ok) {
+      console.warn("[WeSlack] session_draft_clear failed:", res.error.error_code);
+      return false;
+    }
+    return true;
+  };
+
+  const generateFollowupDraftPreview = async (
+    sessionId: string,
+    sessionTitle?: string,
+  ): Promise<{ draft: string; sources: string[] } | null> => {
+    if (!sessionId) return null;
+    s.setBusyAction(`followup-${sessionId}`);
+    const res = await callBackendRpc<{
+      draft_text?: string;
+      draft?: string;
+      sources?: string[];
+      source_kind?: string;
+    }>("followup_draft_generate", { session_id: sessionId, save: true });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message);
+      return null;
+    }
+    const draft = (res.data.draft_text ?? res.data.draft ?? "").trim();
+    const sources = Array.isArray(res.data.sources) ? res.data.sources : [];
+    if (!draft) {
+      s.pushToast("暂未生成可编辑回复");
+      return null;
+    }
+    s.setSessionDrafts((prev) => ({
+      ...prev,
+      [sessionId]: {
+        text: draft,
+        sources,
+        sourceKind: res.data.source_kind ?? "followup",
+        updatedAtTs: Math.floor(Date.now() / 1000),
+      },
+    }));
+    s.pushToast(`已按你的口吻为「${sessionTitle || "该聊天"}」生成回复，可先改字再复制`);
+    return { draft, sources };
   };
 
   const handleGenerateFollowupDraft = async (sessionId: string, sessionTitle?: string) => {
-    if (!sessionId) return;
-    s.setBusyAction(`followup-${sessionId}`);
-    const res = await callBackendRpc<{ draft_text?: string; draft?: string }>(
-      "followup_draft_generate",
-      { session_id: sessionId, save: false },
+    await generateFollowupDraftPreview(sessionId, sessionTitle);
+  };
+
+  const refreshAgendaAvailability = async (
+    dateStr?: string,
+    durationMinutes = 30,
+  ): Promise<AgendaSlot[]> => {
+    const targetDate = dateStr || todayIsoDate();
+    const res = await callBackendRpc<{ date: string; slots: AgendaSlot[] }>("agenda_availability", {
+      date: targetDate,
+      duration_minutes: durationMinutes,
+    });
+    if (!res.ok) {
+      console.warn("[WeSlack] agenda_availability failed:", res.error.error_code);
+      return [];
+    }
+    const slots = res.data.slots ?? [];
+    s.setAgendaSlots(slots);
+    return slots;
+  };
+
+  const checkAgendaConflict = async (
+    startTs: number,
+    durationMinutes = 30,
+  ): Promise<AgendaConflict[]> => {
+    const res = await callBackendRpc<{ conflicts: AgendaConflict[] }>("agenda_conflicts_check", {
+      start_ts: startTs,
+      duration_minutes: durationMinutes,
+    });
+    if (!res.ok) return [];
+    return res.data.conflicts ?? [];
+  };
+
+  const refreshDailyRhythmBrief = async (
+    mode: "auto" | "morning" | "evening" = "auto",
+    forceRefresh = false,
+  ): Promise<DailyRhythmBrief | null> => {
+    s.setBusyAction("personal-brief");
+    const res = await callBackendRpc<DailyRhythmBrief>("get_daily_rhythm_brief", {
+      mode,
+      force_refresh: forceRefresh,
+    });
+    if (res.ok) {
+      s.setBusyAction(null);
+      s.setDailyRhythmBrief(res.data);
+      if (res.data.agenda_slots?.length) {
+        s.setAgendaSlots(res.data.agenda_slots);
+      }
+      s.pushToast("已更新今日分身简报");
+      return res.data;
+    }
+    // Graceful fallback before Wave 2B wires get_daily_rhythm_brief
+    const [briefRes, slots] = await Promise.all([
+      callBackendRpc<{ brief: PersonalBriefReport }>("generate_personal_brief", {}),
+      refreshAgendaAvailability(undefined, 30),
+    ]);
+    s.setBusyAction(null);
+    if (!briefRes.ok) {
+      s.pushToast(briefRes.error.message);
+      return null;
+    }
+    const b = briefRes.data.brief;
+    s.setPersonalBrief(b);
+    const synthesized: DailyRhythmBrief = {
+      brief_id: `brief-${todayIsoDate()}`,
+      date_key: todayIsoDate(),
+      mode,
+      generated_at_ts: Math.floor(Date.now() / 1000),
+      headline: b.headline,
+      must_decide: b.pending_confirmations.map((title) => ({ title })),
+      agenda_slots: slots,
+      conflicts: [],
+      waiting_nudges: b.urgent_commitments.map((title) => ({ title })),
+      fact_conflicts: b.conflict_warnings.map((title) => ({ title })),
+      closed_today: [],
+      slipped_today: [],
+      family_care_local: [],
+    };
+    s.setDailyRhythmBrief(synthesized);
+    s.pushToast("已生成今日分身简报");
+    return synthesized;
+  };
+
+  const resolveSessionMedia = async (
+    sessionId: string,
+    limit = 60,
+  ): Promise<ResolvedSessionMediaItem[]> => {
+    if (!sessionId) return [];
+    const res = await callBackendRpc<{
+      session_id: string;
+      count: number;
+      items: ResolvedSessionMediaItem[];
+    }>("resolve_session_media", { session_id: sessionId, limit });
+    if (!res.ok) {
+      console.warn("[WeSlack] resolve_session_media failed:", res.error.error_code);
+      return [];
+    }
+    const items = res.data.items ?? [];
+    s.setSessionMediaCache((prev) => ({ ...prev, [sessionId]: items }));
+    return items;
+  };
+
+  const createSafeSnapshot = async (kind = "manual"): Promise<SnapshotInfo | null> => {
+    s.setBusyAction("snapshot-create");
+    const res = await callBackendRpc<SnapshotInfo>("snapshot_create", { kind });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message);
+      return null;
+    }
+    s.setTrustState((prev) => ({ ...prev, lastSnapshotPath: res.data.path }));
+    s.pushToast(
+      res.data.integrity_ok
+        ? `已完成本机安全备份（${res.data.filename}）`
+        : `已生成备份文件 ${res.data.filename}`,
+    );
+    return res.data;
+  };
+
+  const loadTrustAndUsage = async (days = 30): Promise<void> => {
+    s.setTrustState((prev) => ({ ...prev, loading: true }));
+    const [auditRes, verifyRes, usageRes, rulesRes] = await Promise.allSettled([
+      callBackendRpc<{ events: AuditEventRecord[] }>("audit_events_list", { limit: 30 }),
+      callBackendRpc<AuditVerifyReport>("audit_verify", {}),
+      callBackendRpc<AiUsageSummary>("get_ai_usage_summary", { days }),
+      callBackendRpc<LearnedRulesReport>("learned_rules_list", {}),
+    ]);
+    s.setTrustState((prev) => ({
+      ...prev,
+      auditEvents:
+        auditRes.status === "fulfilled" && auditRes.value.ok ? auditRes.value.data.events ?? [] : prev.auditEvents,
+      auditVerified:
+        verifyRes.status === "fulfilled" && verifyRes.value.ok ? verifyRes.value.data : prev.auditVerified,
+      aiUsage:
+        usageRes.status === "fulfilled" && usageRes.value.ok ? usageRes.value.data : prev.aiUsage,
+      learnedRules:
+        rulesRes.status === "fulfilled" && rulesRes.value.ok ? rulesRes.value.data.rules ?? [] : prev.learnedRules,
+      totalFeedbackEvents:
+        rulesRes.status === "fulfilled" && rulesRes.value.ok
+          ? rulesRes.value.data.total_feedback_events ?? 0
+          : prev.totalFeedbackEvents,
+      styleSummary:
+        rulesRes.status === "fulfilled" && rulesRes.value.ok
+          ? rulesRes.value.data.style_summary ?? ""
+          : prev.styleSummary,
+      loading: false,
+    }));
+  };
+
+  const saveAiBudgetConfig = async (input: {
+    scope_type?: string;
+    limit_micro: number;
+    currency?: string;
+    period?: string;
+    enforce_block?: boolean;
+  }): Promise<boolean> => {
+    s.setBusyAction("save-ai-budget");
+    const res = await callBackendRpc<{ saved: boolean; summary?: AiUsageSummary }>(
+      "save_ai_budget",
+      {
+        scope_type: input.scope_type ?? "global",
+        limit_micro: input.limit_micro,
+        currency: input.currency ?? "USD",
+        period: input.period ?? "monthly",
+        enforce_block: input.enforce_block ?? false,
+      },
     );
     s.setBusyAction(null);
     if (!res.ok) {
       s.pushToast(res.error.message);
-      return;
+      return false;
     }
-    const text = (res.data.draft_text ?? res.data.draft ?? "").trim();
-    if (!text) {
-      s.pushToast("暂无可拟复内容");
-      return;
+    if (res.data.summary) {
+      s.setTrustState((prev) => ({ ...prev, aiUsage: res.data.summary ?? prev.aiUsage }));
     }
-    const copied = await copyTextWithFallback(text);
-    s.pushToast(
-      copied
-        ? `已拟复「${sessionTitle || "该会话"}」跟进话术并复制（绝不自动发出）`
-        : "已生成拟复话术，请手动复制",
+    s.pushToast("已保存每月 AI 花费上限提醒");
+    return true;
+  };
+
+  const resetLearnedRule = async (ruleId: string): Promise<boolean> => {
+    if (!ruleId) return false;
+    s.setBusyAction(`reset-rule-${ruleId}`);
+    const res = await callBackendRpc<{ ok: boolean }>("reset_learned_rule", {
+      rule_id: ruleId,
+    });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast("已记录重置请求，待后台同步生效");
+      return false;
+    }
+    s.setTrustState((prev) => ({
+      ...prev,
+      learnedRules: prev.learnedRules.filter((r) => r.rule_id !== ruleId),
+    }));
+    s.pushToast("已恢复该类提醒");
+    return true;
+  };
+
+  const resolveFactConflict = async (input: {
+    memoryId: string;
+    factId?: string;
+    winningClaim: string;
+  }): Promise<boolean> => {
+    s.setBusyAction(`resolve-conflict-${input.memoryId}`);
+    const res = await callBackendRpc<{ ok: boolean; memory_id: string }>("resolve_fact_conflict", {
+      memory_id: input.memoryId,
+      fact_id: input.factId,
+      winning_claim: input.winningClaim,
+    });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message);
+      return false;
+    }
+    s.setMemoryProfiles((prev) =>
+      prev.map((m) =>
+        m.memory_id === input.memoryId
+          ? {
+              ...m,
+              conflict_alerts: (m.conflict_alerts ?? []).filter(
+                (a) => !a.includes(input.winningClaim),
+              ),
+            }
+          : m,
+      ),
     );
+    emitLiveSync(["memory"]);
+    s.pushToast("已确认以最新说法为准");
+    return true;
   };
 
   const handleToggleSessionPause = async (sessionId: string, currentlyPaused: boolean) => {
@@ -1230,7 +1785,335 @@ export function createWeSlackActions(s: StateHandle) {
     );
   };
 
+  const refreshLivingBrain = async (): Promise<LivingBrainSnapshot | null> => {
+    s.setBrainLoading(true);
+    const res = await callBackendRpc<LivingBrainSnapshot>("get_living_brain", {});
+    s.setBrainLoading(false);
+    if (!res.ok) {
+      console.warn("[WeSlack] get_living_brain failed:", res.error.error_code);
+      return null;
+    }
+    s.setLivingBrain(res.data);
+    return res.data;
+  };
+
+  const refreshDailyPulse = async (forceRefresh = true): Promise<DailyPulseReport | null> => {
+    s.setBusyAction("daily-pulse");
+    const res = await callBackendRpc<DailyPulseReport>("get_daily_pulse", {
+      force_refresh: forceRefresh,
+    });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      console.warn("[WeSlack] get_daily_pulse failed:", res.error.error_code);
+      return null;
+    }
+    s.setDailyPulse(res.data);
+    return res.data;
+  };
+
+  const undoBrainRevision = async (revisionId: string): Promise<boolean> => {
+    if (!revisionId) return false;
+    s.setBusyAction(`undo-brain-${revisionId}`);
+    const res = await callBackendRpc<{ ok: boolean; restored_key: string; summary: string }>(
+      "undo_brain_revision",
+      { revision_id: revisionId },
+    );
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message || "撤回未成功，请刷新后重试");
+      return false;
+    }
+    s.setPersonalTurns((prev) =>
+      prev.map((t) =>
+        t.diff_receipt?.revision_id === revisionId ? { ...t, undone: true } : t,
+      ),
+    );
+    void s.refreshLivingBrainSilent();
+    void s.refreshDailyPulseSilent(true);
+    emitLiveSync(["memory", "proactive"]);
+    s.pushToast(res.data.summary || "已撤销这次分身大脑改动");
+    return true;
+  };
+
+  const saveLivingBrainFile = async (
+    key: WritableLivingBrainFileKey,
+    content: string,
+    reason = "主理人手动编辑",
+  ): Promise<{ ok: boolean; revision_id: string; char_count: number; char_budget: number } | null> => {
+    s.setBusyAction(`save-brain-${key}`);
+    const res = await callBackendRpc<{
+      ok: boolean;
+      revision_id: string;
+      char_count: number;
+      char_budget: number;
+    }>("save_living_brain_file", { key, content, reason });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message || "保存失败，请检查字数后重试");
+      return null;
+    }
+    void s.refreshLivingBrainSilent();
+    void s.refreshDailyPulseSilent(false);
+    emitLiveSync(["memory"]);
+    const revId = res.data.revision_id;
+    s.pushToast("已保存分身大脑设定", revId ? { label: "撤销", onUndo: () => void undoBrainRevision(revId) } : undefined);
+    return res.data;
+  };
+
+  const runSleepTimeCompute = async (force = true): Promise<SleepTimeReport | null> => {
+    s.setSleepRunning(true);
+    s.setBusyAction("sleep-compute");
+    const res = await callBackendRpc<SleepTimeReport>("run_sleep_time_compute", { force });
+    s.setSleepRunning(false);
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message || "整理提纯暂未完成，请稍后重试");
+      return null;
+    }
+    void s.refreshLivingBrainSilent();
+    void s.refreshDailyPulseSilent(true);
+    void refreshCommitmentsRadar(true);
+    emitLiveSync(["memory", "commitments", "proactive"]);
+    s.pushToast(
+      res.data.summary ||
+        `已提纯记忆（发现 ${res.data.commitments_mined} 条约定、整理 ${res.data.facts_consolidated} 条关键事实）`,
+    );
+    return res.data;
+  };
+
+  const refreshWatchers = async (): Promise<AgentWatcher[]> => {
+    const res = await callBackendRpc<{ watchers: AgentWatcher[] }>("watchers_list", {});
+    if (!res.ok) {
+      console.warn("[WeSlack] watchers_list failed:", res.error.error_code);
+      return [];
+    }
+    s.setLivingBrain((prev) => (prev ? { ...prev, watchers: res.data.watchers } : prev));
+    return res.data.watchers;
+  };
+
+  const upsertWatcher = async (input: WatcherUpsertInput): Promise<AgentWatcher | null> => {
+    s.setBusyAction("watcher-upsert");
+    const res = await callBackendRpc<{
+      ok: boolean;
+      watcher: AgentWatcher;
+      revision_id?: string;
+    }>("watcher_upsert", { ...input });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message || "保存盯梢规则失败，请重试");
+      return null;
+    }
+    void s.refreshLivingBrainSilent();
+    void s.refreshDailyPulseSilent(true);
+    emitLiveSync(["memory", "proactive"]);
+    const revId = res.data.revision_id;
+    s.pushToast(
+      `已保存盯梢规则：${res.data.watcher.title}`,
+      revId ? { label: "撤销", onUndo: () => void undoBrainRevision(revId) } : undefined,
+    );
+    return res.data.watcher;
+  };
+
+  const deleteWatcher = async (watcherId: string): Promise<boolean> => {
+    if (!watcherId) return false;
+    s.setBusyAction(`watcher-del-${watcherId}`);
+    const res = await callBackendRpc<{ ok: boolean }>("watcher_delete", {
+      watcher_id: watcherId,
+    });
+    s.setBusyAction(null);
+    if (!res.ok) {
+      s.pushToast(res.error.message || "删除盯梢规则失败，请重试");
+      return false;
+    }
+    s.setLivingBrain((prev) =>
+      prev
+        ? { ...prev, watchers: prev.watchers.filter((w) => w.watcher_id !== watcherId) }
+        : prev,
+    );
+    void s.refreshDailyPulseSilent(true);
+    emitLiveSync(["memory", "proactive"]);
+    s.pushToast("已移除这条盯梢规则");
+    return true;
+  };
+
+  const sendPersonalAgentTurn = async (message: string): Promise<PersonalTurnResult | null> => {
+    const trimmed = message.trim();
+    if (!trimmed) return null;
+    const targetChatId = s.activeChatId || s.chiefChatId || "chat-chief-of-staff";
+    const lockKey = `personal-turn:${targetChatId}`;
+    if (!s.sendLockRef.current.tryAcquire(lockKey)) return null;
+
+    const nowTs = Math.floor(Date.now() / 1000);
+    const userTurnId = `pt-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const pendingTurnId = `pt-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const userTurn: LivingThreadTurn = {
+      turn_id: userTurnId,
+      role: "user",
+      text: trimmed,
+      created_ts: nowTs,
+      status: "done",
+    };
+    const pendingTurn: LivingThreadTurn = {
+      turn_id: pendingTurnId,
+      role: "agent",
+      text: "",
+      created_ts: nowTs,
+      status: "running",
+    };
+    s.setPersonalTurns((prev) => [...prev.slice(-38), userTurn, pendingTurn]);
+    s.afterComposerSend(targetChatId, message);
+    s.setBusyAction("personal-turn");
+
+    try {
+      const res = await callBackendRpc<PersonalTurnResult>("personal_agent_turn", {
+        message: trimmed,
+        chat_id: targetChatId,
+      });
+      if (!res.ok) {
+        s.setPersonalTurns((prev) =>
+          prev.map((t) =>
+            t.turn_id === pendingTurnId
+              ? {
+                  ...t,
+                  status: "failed",
+                  text: `${res.error.message} ${res.error.hint || "请稍后重试。"}`.trim(),
+                }
+              : t,
+          ),
+        );
+        return null;
+      }
+
+      const data = res.data;
+      const suggested = extractSuggestedReply(data.reply_text);
+      s.setPersonalTurns((prev) =>
+        prev.map((t) =>
+          t.turn_id === pendingTurnId
+            ? {
+                turn_id: data.turn_id || pendingTurnId,
+                role: "agent",
+                text: data.reply_text,
+                created_ts: Math.floor(Date.now() / 1000),
+                route: data.route,
+                status: "done",
+                diff_receipt: data.diff_receipt ?? null,
+                investigation: data.investigation ?? null,
+                delegated_chat_id: data.delegated_chat_id ?? null,
+                suggested_reply: suggested,
+              }
+            : t,
+        ),
+      );
+
+      if (data.diff_receipt) {
+        void s.refreshLivingBrainSilent();
+        emitLiveSync(["memory"]);
+      }
+      if (data.pulse_refresh_needed) {
+        void s.refreshDailyPulseSilent(true);
+        void refreshCommitmentsRadar(true);
+        emitLiveSync(["proactive", "commitments"]);
+      }
+
+      if (data.route === "deep_delegate") {
+        const delegateId = data.delegated_chat_id || targetChatId;
+        s.switchComposerChat(delegateId);
+        const sent = await callBackendRpc<{ turns: AgentChatTurn[]; chats: AgentChat[] }>(
+          "agent_chat_send",
+          { chat_id: delegateId, text: trimmed, agent: s.agentChoice },
+        );
+        if (sent.ok) {
+          s.setAgentTurns(sent.data.turns);
+          s.setAgentChats(sent.data.chats);
+          emitLiveSync(["turns"]);
+        } else {
+          s.pushToast(sent.error.message);
+        }
+      }
+      return data;
+    } finally {
+      s.sendLockRef.current.release(lockKey);
+      s.setBusyAction(null);
+    }
+  };
+
+  const completePulseCard = async (card: DailyPulseCard): Promise<void> => {
+    s.setDailyPulse((prev) =>
+      prev ? { ...prev, cards: prev.cards.filter((c) => c.card_id !== card.card_id) } : prev,
+    );
+    if (card.task_id) {
+      await s.handleCompleteAgentTask(card.task_id);
+    } else if (card.commitment_id) {
+      await closeCommitmentWithStatus(card.commitment_id, "fulfilled", "owner_pulse_done");
+    } else if (card.proactive_item_id || card.source_id) {
+      await s.handleActProactiveItem(card.proactive_item_id || card.source_id || "", "done");
+    }
+    void s.refreshDailyPulseSilent(true);
+  };
+
+  const dismissPulseCardWithLearn = async (card: DailyPulseCard): Promise<void> => {
+    s.setDailyPulse((prev) =>
+      prev
+        ? {
+            ...prev,
+            cards: prev.cards.filter(
+              (c) =>
+                c.card_id !== card.card_id &&
+                !(card.session_id && c.session_id === card.session_id && c.badge === card.badge),
+            ),
+          }
+        : prev,
+    );
+    if (card.task_id) {
+      await s.handleDismissAgentTask(card.task_id);
+    } else if (card.commitment_id) {
+      await closeCommitmentWithStatus(card.commitment_id, "closed", "owner_pulse_dismissed");
+    } else if (card.proactive_item_id || card.source_id) {
+      await s.handleActProactiveItem(card.proactive_item_id || card.source_id || "", "dismiss");
+    }
+    const targetName = card.session_title || card.contact_name || "这类消息";
+    const ruleMsg = `别再报这类提醒：${targetName}（${card.badge}）`;
+    const learned = await callBackendRpc<PersonalTurnResult>("personal_agent_turn", {
+      message: ruleMsg,
+      chat_id: s.chiefChatId || "chat-chief-of-staff",
+    });
+    if (learned.ok && learned.data.diff_receipt) {
+      const receipt = learned.data.diff_receipt;
+      s.setPersonalTurns((prev) => [
+        ...prev.slice(-39),
+        {
+          turn_id: learned.data.turn_id || `pt-learn-${Date.now()}`,
+          role: "agent",
+          text: learned.data.reply_text || `记住了，以后不再报「${targetName}」这类打扰。`,
+          created_ts: Math.floor(Date.now() / 1000),
+          route: "nl_config",
+          status: "done",
+          diff_receipt: receipt,
+        },
+      ]);
+      void s.refreshLivingBrainSilent();
+      if (receipt.revision_id) {
+        s.pushToast(`已学会：以后少报「${targetName}」这类消息`, {
+          label: "撤销",
+          onUndo: () => void undoBrainRevision(receipt.revision_id),
+        });
+      }
+    }
+    void s.refreshDailyPulseSilent(true);
+  };
+
   return {
+    refreshLivingBrain,
+    refreshDailyPulse,
+    saveLivingBrainFile,
+    undoBrainRevision,
+    runSleepTimeCompute,
+    refreshWatchers,
+    upsertWatcher,
+    deleteWatcher,
+    sendPersonalAgentTurn,
+    completePulseCard,
+    dismissPulseCardWithLearn,
     handleSanitizePersonalAgent,
     handlePollFilehelper,
     handleSendChiefDirectPrompt,
@@ -1240,6 +2123,23 @@ export function createWeSlackActions(s: StateHandle) {
     handleRetireSheetCommitment,
     handleGenerateFollowupDraft,
     handleToggleSessionPause,
+    runChiefInvestigate,
+    cancelAgentChat,
+    loadSessionDraft,
+    saveSessionDraft,
+    clearSessionDraft,
+    generateFollowupDraftPreview,
+    refreshCommitmentsRadar,
+    closeCommitmentWithStatus,
+    refreshDailyRhythmBrief,
+    refreshAgendaAvailability,
+    checkAgendaConflict,
+    resolveSessionMedia,
+    createSafeSnapshot,
+    loadTrustAndUsage,
+    saveAiBudgetConfig,
+    resetLearnedRule,
+    resolveFactConflict,
     handleCopyDraft,
     handleControlLocalRuntime,
     handleRefreshLocalRuntime,

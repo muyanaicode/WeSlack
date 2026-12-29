@@ -13,6 +13,7 @@ import { ChannelsView } from "./features/ChannelsView";
 import { ChiefOfStaffView } from "./features/ChiefOfStaffView";
 import { CommandPaletteDialog } from "./features/CommandPaletteDialog";
 import { HelpAndPlansDialogs } from "./features/HelpAndPlansDialogs";
+import { LivingBrainView } from "./features/LivingBrainView";
 import { MemoryHubView } from "./features/MemoryHubView";
 import { MemorySheet360Dialog } from "./features/MemorySheet360Dialog";
 import { OnboardingOverlay } from "./features/OnboardingOverlay";
@@ -21,7 +22,7 @@ import { createWeSlackActions } from "./hooks/useWeSlackActions";
 import { CLOUD_CATALOG, useWeSlackState } from "./hooks/useWeSlackState";
 import { callBackendRpc } from "./lib/bridge";
 import { copyTextWithFallback } from "./lib/clipboard";
-import { describeDataDestination, TRIAGE_INBOX_CHANNEL_ID } from "./lib/formatters";
+import { describeDataDestination } from "./lib/formatters";
 import { ConfirmActionDialog, UndoToastRegion } from "./ui/Primitives";
 import {
   ContextualTooltip,
@@ -83,36 +84,34 @@ export function App(): ReactElement {
     if (res.data.receipt.quote) {
       const q = res.data.receipt.quote;
       s.pushToast(
-        `已生成 CRM 报价单 ${q.quote_no}（${q.currency} ${Math.round(q.final_total).toLocaleString("en-US")}）`,
+        `已生成客户报价单 ${q.quote_no}（${q.currency} ${Math.round(q.final_total).toLocaleString("en-US")}）`,
       );
     } else {
-      s.pushToast("已生成脱敏 CRM 报价预览（可在设置填入远端接口实跑）");
+      s.pushToast("已生成隐藏隐私后的报价预览（可在设置高级选项接入报价系统）");
     }
   };
 
   const forcedOnboardingPreview =
     new URLSearchParams(window.location.search).get("onboarding") === "1";
   const showOnboarding = (!s.onboarded || forcedOnboardingPreview) && !s.loading && !s.errorState;
-  const onboardingCandidates = useMemo(
-    () =>
-      showOnboarding
-        ? s.sessions
-            .filter((sess) => !sess.blacklisted && !sess.whitelisted && sess.circle !== "family_inner")
-            .sort((x, y) => y.message_count - x.message_count)
-            .slice(0, 8)
-        : [],
-    [showOnboarding, s.sessions],
-  );
   const destination = useMemo(
     () => describeDataDestination(s.providerSettings),
     [s.providerSettings],
   );
-  const channelsBadgeCount = useMemo(() => {
-    const triageChannel = s.channels.find((c) => c.channel_id === TRIAGE_INBOX_CHANNEL_ID) ?? null;
-    return triageChannel && triageChannel.span_count > 0
-      ? triageChannel.span_count
-      : s.channels.filter((c) => c.channel_id !== TRIAGE_INBOX_CHANNEL_ID).length;
-  }, [s.channels]);
+  const pulseCount = useMemo(() => {
+    if (s.dailyPulse) return s.dailyPulse.cards.length;
+    return Math.min(
+      5,
+      s.focusItems.filter((item) => {
+        const k = item.proactive?.dedup_key ?? "";
+        return (
+          !k.startsWith("company-run:") &&
+          !k.startsWith("cloud-approval:") &&
+          !k.startsWith("decision-ledger:")
+        );
+      }).length,
+    );
+  }, [s.dailyPulse, s.focusItems]);
   const scopedMessages = useMemo(
     () =>
       s.highlightedMessageIds.size > 0
@@ -123,15 +122,12 @@ export function App(): ReactElement {
   const sheetProfile = useMemo(
     () =>
       s.sheetProfileId
-        ? (s.memoryProfiles.find((m) => m.memory_id === s.sheetProfileId) ?? null)
+        ? (s.memoryProfiles.find((m) => m.memory_id === s.sheetProfileId) ??
+            (s.sheetTransientProfile?.memory_id === s.sheetProfileId
+              ? s.sheetTransientProfile
+              : null))
         : null,
-    [s.sheetProfileId, s.memoryProfiles],
-  );
-  const pausedSessionsCount = useMemo(
-    () =>
-      s.unifiedCounters?.paused_sessions ??
-      s.sessions.filter((sess) => (sess.agent_paused_until ?? 0) > Date.now() / 1000).length,
-    [s.unifiedCounters?.paused_sessions, s.sessions],
+    [s.sheetProfileId, s.memoryProfiles, s.sheetTransientProfile],
   );
 
   // Latest-ref event bridge keeps callback identities stable so React.memo views skip unrelated re-renders.
@@ -142,74 +138,64 @@ export function App(): ReactElement {
     () => ({
       selectSession: (sid: string) => void latestRef.current.s.handleSelectSession(sid),
       selectAgentChat: (cid: string) => void latestRef.current.a.handleSelectAgentChat(cid),
-      createAgentChat: (sid: string, cid: string, spid?: string) =>
-        void latestRef.current.a.handleCreateAgentChat(sid, cid, spid),
+      createAgentChat: (sid: string, cid: string, spid?: string) => void latestRef.current.a.handleCreateAgentChat(sid, cid, spid),
       openDedicatedChats: () => latestRef.current.s.setAgentSubView("chat"),
       agentChoiceChange: (id: string) => latestRef.current.s.setAgentChoice(id),
       agentDraftChange: (text: string) => latestRef.current.s.setAgentDraft(text),
-      sendAgentMessage: (e: FormEvent<HTMLFormElement>) =>
-        void latestRef.current.a.handleSendAgentMessage(e),
-      sendChiefDirectPrompt: (txt: string) =>
-        void latestRef.current.a.handleSendChiefDirectPrompt(txt),
-      respondPermission: (d: "once" | "always" | "reject") =>
-        void latestRef.current.a.handleRespondPermission(d),
-      clearAlwaysAllowed: () => void latestRef.current.a.handleClearAlwaysAllowed(),
-      transcribeSessionVoices: (sid: string) =>
-        void latestRef.current.a.handleTranscribeSessionVoices(sid),
-      stageHandoff: (
-        m: "copy_reply" | "clipboard_file" | "reveal_finder" | "activate_wechat" | "bundle_handoff",
-        t?: string,
-        f?: string,
-        act?: boolean,
-      ) => void latestRef.current.s.handleStageAgentHandoff(m, t, f, act),
-      agentPersonaChange: (next: typeof s.agentPersona) => latestRef.current.s.setAgentPersona(next),
-      savePersona: (e: FormEvent<HTMLFormElement>) => void latestRef.current.a.handleSavePersona(e),
-      generateBrief: () => void latestRef.current.a.handleGenerateBrief(),
-      pushBrief: (target: "feishu" | "wecom" | "dingtalk") =>
-        void latestRef.current.s.handlePushPersonalBrief(target),
-      sanitizeWorkspace: () => void latestRef.current.a.handleSanitizePersonalAgent(),
-      pollFilehelper: () => void latestRef.current.a.handlePollFilehelper(),
-      selectFocusedIdx: (idx: number) => latestRef.current.s.setFocusedDecisionIdx(idx),
-      decisionFilterChange: (next: typeof s.decisionFilter) => {
-        latestRef.current.s.setDecisionFilter(next);
-        latestRef.current.s.setFocusedDecisionIdx(0);
+      sendAgentMessage: (e: FormEvent<HTMLFormElement>) => void latestRef.current.a.handleSendAgentMessage(e),
+      sendChiefDirectPrompt: (txt: string) => void latestRef.current.a.handleSendChiefDirectPrompt(txt),
+      sendPersonalTurn: (msg: string) => void latestRef.current.a.sendPersonalAgentTurn(msg),
+      saveLivingBrainFile: (key: Parameters<typeof a.saveLivingBrainFile>[0], content: string, reason?: string) =>
+        void latestRef.current.a.saveLivingBrainFile(key, content, reason),
+      undoBrainRevision: (revId: string) => void latestRef.current.a.undoBrainRevision(revId),
+      runSleepTimeCompute: () => void latestRef.current.a.runSleepTimeCompute(true),
+      refreshLivingBrain: () => void latestRef.current.a.refreshLivingBrain(),
+      refreshDailyPulse: () => void latestRef.current.a.refreshDailyPulse(true),
+      completePulseCard: (card: Parameters<typeof a.completePulseCard>[0]) =>
+        void latestRef.current.a.completePulseCard(card),
+      dismissPulseCardWithLearn: (card: Parameters<typeof a.dismissPulseCardWithLearn>[0]) =>
+        void latestRef.current.a.dismissPulseCardWithLearn(card),
+      upsertWatcher: (input: Parameters<typeof a.upsertWatcher>[0]) =>
+        void latestRef.current.a.upsertWatcher(input),
+      deleteWatcher: (watcherId: string) => void latestRef.current.a.deleteWatcher(watcherId),
+      openLivingBrain: () => {
+        latestRef.current.s.setPrimaryTab("brain");
+        latestRef.current.s.setContextExpanded(false);
+        if (!latestRef.current.s.livingBrain && !latestRef.current.s.brainLoading) {
+          void latestRef.current.a.refreshLivingBrain();
+        }
       },
-      quickCommandChange: (val: string) => latestRef.current.s.setQuickCommand(val),
-      quickCommandSubmit: (e: FormEvent<HTMLFormElement>) =>
-        void latestRef.current.s.handleQuickCommandOrReminder(e),
-      subNameChange: (val: string) => latestRef.current.s.setSubName(val),
-      subQueryChange: (val: string) => latestRef.current.s.setSubQuery(val),
-      subExcludeChange: (val: string) => latestRef.current.s.setSubExclude(val),
-      addSubscription: (e: FormEvent<HTMLFormElement>) =>
-        void latestRef.current.a.handleAddSubscription(e),
-      toggleSubscription: (sub: (typeof s.subscriptions)[number]) =>
-        void latestRef.current.a.handleToggleSubscription(sub),
-      deleteSubscription: (id: string) => void latestRef.current.a.handleDeleteSubscription(id),
+      openHistoryArchive: () => {
+        latestRef.current.s.setPrimaryTab("archive");
+        latestRef.current.s.setArchiveSubTab("memory");
+        latestRef.current.s.setMemorySubView("profiles");
+        latestRef.current.s.setContextExpanded(false);
+      },
+      clearInvestigation: () => latestRef.current.s.setFastInvestigation(null),
+      cancelAgentChat: (cid?: string) => void latestRef.current.a.cancelAgentChat(cid),
+      respondPermission: (d: "once" | "always" | "reject") => void latestRef.current.a.handleRespondPermission(d),
+      clearAlwaysAllowed: () => void latestRef.current.a.handleClearAlwaysAllowed(),
+      transcribeSessionVoices: (sid: string) => void latestRef.current.a.handleTranscribeSessionVoices(sid),
+      stageHandoff: (m: "copy_reply" | "clipboard_file" | "reveal_finder" | "activate_wechat" | "bundle_handoff", t?: string, f?: string, act?: boolean) =>
+        void latestRef.current.s.handleStageAgentHandoff(m, t, f, act),
+      generateBrief: () => void latestRef.current.a.handleGenerateBrief(),
+      closeCommitment: (id: string, status: "fulfilled" | "closed") => void latestRef.current.a.closeCommitmentWithStatus(id, status),
+      saveSessionDraft: (sid: string, text: string, kind?: string) => void latestRef.current.a.saveSessionDraft(sid, text, kind),
+      clearSessionDraft: (sid: string) => void latestRef.current.a.clearSessionDraft(sid),
+      generateFollowupPreview: (sid: string, title?: string) => latestRef.current.a.generateFollowupDraftPreview(sid, title),
+      resolveSessionMedia: (sid: string) => void latestRef.current.a.resolveSessionMedia(sid),
+      resolveFactConflict: (input: { memoryId: string; winningClaim: string }) => latestRef.current.a.resolveFactConflict(input),
       scanAll: () => void latestRef.current.s.handleScanAll(),
-      refreshTasks: () => void latestRef.current.s.handleRefreshAgentTasks(),
-      pruneTasks: () => void latestRef.current.a.handlePruneTasks(),
       approveTask: (id: string) => void latestRef.current.s.handleApproveAgentTask(id),
-      completeTask: (id: string) => void latestRef.current.s.handleCompleteAgentTask(id),
-      dismissTask: (id: string) => void latestRef.current.s.handleDismissAgentTask(id),
-      loadTaskDeliverables: (id: string) => void latestRef.current.a.handleLoadTaskDeliverables(id),
-      actProactive: (id: string, act: "done" | "dismiss" | "snooze", preset?: string) =>
-        void latestRef.current.s.handleActProactiveItem(id, act, preset),
-      muteSession: (sid: string) => void latestRef.current.a.handleMuteSession(sid),
-      stageMaterial: (
-        asset: (typeof s.materials)[number],
-        mode: "copy_text" | "clipboard_file" | "reveal_finder",
-      ) => void latestRef.current.a.handleStageMaterial(asset, mode),
+      actProactive: (id: string, act: "done" | "dismiss" | "snooze", preset?: string) => void latestRef.current.s.handleActProactiveItem(id, act, preset),
+      stageMaterial: (asset: (typeof s.materials)[number], mode: "copy_text" | "clipboard_file" | "reveal_finder") =>
+        void latestRef.current.a.handleStageMaterial(asset, mode),
       jumpToSession: (sid: string) => {
         void latestRef.current.s.handleSelectSession(sid);
-        latestRef.current.s.setTab("channels");
+        latestRef.current.s.setPrimaryTab("archive");
+        latestRef.current.s.setArchiveSubTab("channels");
         latestRef.current.s.setChannelSubView("stream");
       },
-      rehearseHardwarePod: (sid: string, reply?: string, file?: string) =>
-        void latestRef.current.a.handleRehearseHardwarePod(sid, reply, file, false),
-      toggleSessionPause: (sid: string, paused: boolean) =>
-        void latestRef.current.a.handleToggleSessionPause(sid, paused),
-      generateFollowupDraft: (sid: string, title?: string) =>
-        void latestRef.current.a.handleGenerateFollowupDraft(sid, title),
       channelSubViewChange: (next: typeof s.channelSubView) => {
         latestRef.current.s.setChannelSubView(next);
         if (next !== "clusters") latestRef.current.s.setContextExpanded(false);
@@ -220,23 +206,16 @@ export function App(): ReactElement {
       channelFilterChange: (val: string) => latestRef.current.s.setChannelFilter(val),
       newChannelNameChange: (val: string) => latestRef.current.s.setNewChannelName(val),
       newChannelDomainChange: (val: string) => latestRef.current.s.setNewChannelDomain(val),
-      createChannel: (e: FormEvent<HTMLFormElement>) =>
-        void latestRef.current.s.handleCreateChannel(e),
-      newAnchorTypeChange: (val: typeof s.newAnchorType) =>
-        latestRef.current.s.setNewAnchorType(val),
+      createChannel: (e: FormEvent<HTMLFormElement>) => void latestRef.current.s.handleCreateChannel(e),
+      newAnchorTypeChange: (val: typeof s.newAnchorType) => latestRef.current.s.setNewAnchorType(val),
       newAnchorValueChange: (val: string) => latestRef.current.s.setNewAnchorValue(val),
       addAnchor: (e: FormEvent<HTMLFormElement>) => void latestRef.current.s.handleAddAnchor(e),
       deleteAnchor: (aid: string) => void latestRef.current.s.handleDeleteAnchor(aid),
-      confirmProposedChannel: (sp: (typeof s.channelSpans)[number]) =>
-        void latestRef.current.s.handleConfirmProposedChannel(sp),
-      proposalNameChange: (sid: string, val: string) =>
-        latestRef.current.s.setProposalNames((prev) => ({ ...prev, [sid]: val })),
-      proposalBindPeopleChange: (sid: string, checked: boolean) =>
-        latestRef.current.s.setProposalBindPeople((prev) => ({ ...prev, [sid]: checked })),
-      assignSpanChannel: (sp: (typeof s.channelSpans)[number], cid: string, learn: boolean) =>
-        void latestRef.current.s.handleAssignSpanChannel(sp, cid, learn),
-      splitSpan: (spid: string, mid: string) =>
-        void latestRef.current.s.handleSplitSpan(spid, mid),
+      confirmProposedChannel: (sp: (typeof s.channelSpans)[number]) => void latestRef.current.s.handleConfirmProposedChannel(sp),
+      proposalNameChange: (sid: string, val: string) => latestRef.current.s.setProposalNames((prev) => ({ ...prev, [sid]: val })),
+      proposalBindPeopleChange: (sid: string, checked: boolean) => latestRef.current.s.setProposalBindPeople((prev) => ({ ...prev, [sid]: checked })),
+      assignSpanChannel: (sp: (typeof s.channelSpans)[number], cid: string, learn: boolean) => void latestRef.current.s.handleAssignSpanChannel(sp, cid, learn),
+      splitSpan: (spid: string, mid: string) => void latestRef.current.s.handleSplitSpan(spid, mid),
       toggleSpanExpanded: (spid: string) =>
         latestRef.current.s.setExpandedSpanIds((prev) => {
           const next = new Set(prev);
@@ -249,19 +228,15 @@ export function App(): ReactElement {
       muteChannel: (cid: string) => void latestRef.current.a.handleMuteChannel(cid),
       searchInChannel: (cid: string) => {
         latestRef.current.s.setSearchChannelId(cid);
-        latestRef.current.s.setTab("memory");
+        latestRef.current.s.setPrimaryTab("archive");
+        latestRef.current.s.setArchiveSubTab("memory");
         latestRef.current.s.setMemorySubView("search");
-        if (latestRef.current.s.searchQuery.trim()) {
-          void latestRef.current.a.handleRunHybridSearch(undefined, cid);
-        }
+        if (latestRef.current.s.searchQuery.trim()) void latestRef.current.a.handleRunHybridSearch(undefined, cid);
       },
-      transcribeVoiceMessage: (mid: string) =>
-        void latestRef.current.a.handleTranscribeVoiceMessage(mid),
+      transcribeVoiceMessage: (mid: string) => void latestRef.current.a.handleTranscribeVoiceMessage(mid),
       extractImageText: (mid: string) => void latestRef.current.a.handleExtractImageText(mid),
-      setSessionCircle: (sid: string, circle: ChatSession["circle"]) =>
-        void latestRef.current.a.handleSetSessionCircle(sid, circle),
-      setSessionRouting: (sid: string, mode: typeof s.sessions[number]["routing_mode"]) =>
-        mode && void latestRef.current.s.handleSetSessionRouting(sid, mode),
+      setSessionCircle: (sid: string, circle: ChatSession["circle"]) => void latestRef.current.a.handleSetSessionCircle(sid, circle),
+      setSessionRouting: (sid: string, mode: typeof s.sessions[number]["routing_mode"]) => mode && void latestRef.current.s.handleSetSessionRouting(sid, mode),
       syncVaultSessions: () => void latestRef.current.a.handleSyncVaultSessions(),
       syncBeeperSessions: () => void latestRef.current.a.handleSyncBeeperSessions(),
       syncBeeperHistory: () => void latestRef.current.a.handleSyncBeeperHistory(),
@@ -278,8 +253,7 @@ export function App(): ReactElement {
         cur.setContextExpanded(true);
       },
       closeContextDrawer: () => latestRef.current.s.setContextExpanded(false),
-      syncInsight: (k: "topic" | "action", id: string, prev: string) =>
-        latestRef.current.s.handleSyncInsight(k, id, prev),
+      syncInsight: (k: "topic" | "action", id: string, prev: string) => latestRef.current.s.handleSyncInsight(k, id, prev),
       toggleTodo: (t: (typeof s.todos)[number]) => void latestRef.current.a.handleToggleTodo(t),
       startEditTodo: (t: (typeof s.todos)[number]) => {
         latestRef.current.s.setEditingTodoId(t.todo_id);
@@ -289,40 +263,39 @@ export function App(): ReactElement {
       saveTodoTitle: (id: string) => void latestRef.current.a.handleSaveTodoTitle(id),
       cancelEditTodo: () => latestRef.current.s.setEditingTodoId(null),
       deleteTodo: (id: string) => void latestRef.current.a.handleDeleteTodo(id),
-      pushTodo: (id: string, target: "feishu" | "notion" | "wecom" | "dingtalk") =>
-        void latestRef.current.s.handlePushTodo(id, target),
+      pushTodo: (id: string, target: "feishu" | "notion" | "wecom" | "dingtalk") => void latestRef.current.s.handlePushTodo(id, target),
       exportTodoIcs: (id: string) => void latestRef.current.a.handleExportTodoIcs(id),
-      memorySubViewChange: (next: typeof s.memorySubView) =>
-        latestRef.current.s.setMemorySubView(next),
-      memoryKindFilterChange: (next: typeof s.memoryKindFilter) =>
-        latestRef.current.s.setMemoryKindFilter(next),
+      memorySubViewChange: (next: typeof s.memorySubView) => latestRef.current.s.setMemorySubView(next),
+      memoryKindFilterChange: (next: typeof s.memoryKindFilter) => latestRef.current.s.setMemoryKindFilter(next),
       memoryQueryChange: (val: string) => latestRef.current.s.setMemoryQuery(val),
-      memoryNoteDraftChange: (id: string, val: string) =>
-        latestRef.current.s.setMemoryNoteDrafts((prev) => ({ ...prev, [id]: val })),
+      memoryNoteDraftChange: (id: string, val: string) => latestRef.current.s.setMemoryNoteDrafts((prev) => ({ ...prev, [id]: val })),
       newMemTitleChange: (val: string) => latestRef.current.s.setNewMemTitle(val),
       newMemKindChange: (val: typeof s.newMemKind) => latestRef.current.s.setNewMemKind(val),
       newMemSubtitleChange: (val: string) => latestRef.current.s.setNewMemSubtitle(val),
       newMemSummaryChange: (val: string) => latestRef.current.s.setNewMemSummary(val),
       newMemNotesChange: (val: string) => latestRef.current.s.setNewMemNotes(val),
       synthesizeMemories: () => void latestRef.current.a.handleSynthesizeMemories(),
-      createMemoryProfile: (e: FormEvent<HTMLFormElement>) =>
-        void latestRef.current.a.handleCreateMemoryProfile(e),
-      saveMemoryNote: (prof: (typeof s.memoryProfiles)[number], pin?: boolean) =>
-        void latestRef.current.a.handleSaveMemoryNote(prof, pin),
+      createMemoryProfile: (e: FormEvent<HTMLFormElement>) => void latestRef.current.a.handleCreateMemoryProfile(e),
+      saveMemoryNote: (prof: (typeof s.memoryProfiles)[number], pin?: boolean) => void latestRef.current.a.handleSaveMemoryNote(prof, pin),
       deleteMemoryProfile: (mid: string) => void latestRef.current.a.handleDeleteMemoryProfile(mid),
       startAgentWithMemory: async (prof: (typeof s.memoryProfiles)[number]) => {
         const cur = latestRef.current;
-        await cur.a.handleCreateAgentChat(
-          prof.linked_session_ids[0] ?? cur.s.activeSessionId,
-          prof.linked_channel_id ?? cur.s.activeChannelId,
-        );
-        cur.s.setAgentDraft(
-          `结合「${prof.title}」的长期记忆与历史承诺，梳理下一步动作并拟一版人话回复。`,
-        );
+        cur.s.setPrimaryTab("today");
+        cur.s.setAgentSubView("inbox");
+        cur.s.setAgentDraft(`结合「${prof.title}」的长期记忆与历史承诺，梳理下一步动作并拟一版人话回复。`);
       },
       syncContactMoments: (sid: string) => void latestRef.current.a.handleSyncContactMoments(sid),
-      openMemorySheet: (prof: (typeof s.memoryProfiles)[number]) =>
-        latestRef.current.a.handleOpenMemorySheet(prof),
+      openMemorySheet: (prof: Parameters<typeof a.handleOpenMemorySheet>[0]) => latestRef.current.a.handleOpenMemorySheet(prof),
+      loadTrustAndUsage: () => void latestRef.current.a.loadTrustAndUsage(),
+      createSafeSnapshot: () => void latestRef.current.a.createSafeSnapshot("manual"),
+      saveAiBudget: (monthlyLimitUsd: number, enforceBlock: boolean) =>
+        void latestRef.current.a.saveAiBudgetConfig({
+          limit_micro: Math.round(monthlyLimitUsd * 1_000_000),
+          currency: "USD",
+          period: "monthly",
+          enforce_block: enforceBlock,
+        }),
+      resetLearnedRule: (ruleId: string) => void latestRef.current.a.resetLearnedRule(ruleId),
       searchMaterials: (q: string) => void latestRef.current.a.handleSearchMaterials(q),
       newMatTitleChange: (val: string) => latestRef.current.s.setNewMatTitle(val),
       newMatKindChange: (val: typeof s.newMatKind) => latestRef.current.s.setNewMatKind(val),
@@ -331,8 +304,7 @@ export function App(): ReactElement {
       newMatTagsChange: (val: string) => latestRef.current.s.setNewMatTags(val),
       scanDirInputChange: (val: string) => latestRef.current.s.setScanDirInput(val),
       addMaterial: (e: FormEvent<HTMLFormElement>) => void latestRef.current.a.handleAddMaterial(e),
-      scanMaterialDir: (e: FormEvent<HTMLFormElement>) =>
-        void latestRef.current.a.handleScanMaterialDir(e),
+      scanMaterialDir: (e: FormEvent<HTMLFormElement>) => void latestRef.current.a.handleScanMaterialDir(e),
       syncWechatFavorites: () => void latestRef.current.a.handleSyncWechatFavorites(),
       deleteMaterial: (id: string) => void latestRef.current.a.handleDeleteMaterial(id),
       pasteChatChange: (val: string) => latestRef.current.s.setPasteChat(val),
@@ -348,15 +320,12 @@ export function App(): ReactElement {
         const cur = latestRef.current;
         cur.s.setArchiveQuery(val);
         window.clearTimeout(cur.s.archiveTimerRef.current);
-        cur.s.archiveTimerRef.current = window.setTimeout(() => {
-          void cur.a.handleSearchArchiveEntries(val);
-        }, 250);
+        cur.s.archiveTimerRef.current = window.setTimeout(() => void cur.a.handleSearchArchiveEntries(val), 250);
       },
       searchArchiveEntries: (q: string) => void latestRef.current.a.handleSearchArchiveEntries(q),
       toggleEntryExpanded: (id: number | null) => latestRef.current.s.setExpandedEntryId(id),
       promoteEntryTodos: (id: number) => void latestRef.current.a.handlePromoteEntryTodos(id),
-      promoteEntryToMemory: (id: number) =>
-        void latestRef.current.a.handlePromoteEntryToMemory(id),
+      promoteEntryToMemory: (id: number) => void latestRef.current.a.handlePromoteEntryToMemory(id),
       triggerCrmQuote: (item: AnalysisEntry) => void latestRef.current.handleTriggerCrmQuote(item),
       deleteEntry: (id: number) => latestRef.current.s.handleDeleteEntry(id),
       copyDraft: (k: string, txt: string) => void latestRef.current.a.handleCopyDraft(k, txt),
@@ -365,8 +334,7 @@ export function App(): ReactElement {
         void latestRef.current.a.handleRunHybridSearch(undefined, "");
       },
       searchQueryChange: (val: string) => latestRef.current.s.setSearchQuery(val),
-      runHybridSearch: (e?: FormEvent, cid?: string) =>
-        void latestRef.current.a.handleRunHybridSearch(e, cid),
+      runHybridSearch: (e?: FormEvent, cid?: string) => void latestRef.current.a.handleRunHybridSearch(e, cid),
       toggleShellMode: () => {
         const cur = latestRef.current.s;
         cur.updateShellMode(cur.shellMode === "sidecar" ? "studio" : "sidecar");
@@ -377,40 +345,34 @@ export function App(): ReactElement {
         latestRef.current.s.setContextExpanded(false);
       },
       paletteSelectChannel: (cid: string) => {
-        latestRef.current.s.setTab("channels");
+        latestRef.current.s.setPrimaryTab("archive");
+        latestRef.current.s.setArchiveSubTab("channels");
         latestRef.current.s.setChannelSubView("stream");
         void latestRef.current.s.handleSelectChannel(cid);
       },
       paletteSelectSession: (sid: string) => {
-        latestRef.current.s.setTab("channels");
+        latestRef.current.s.setPrimaryTab("archive");
+        latestRef.current.s.setArchiveSubTab("channels");
         latestRef.current.s.setChannelSubView("clusters");
         void latestRef.current.s.handleSelectSession(sid);
       },
       paletteSelectMemory: (q: string) => {
-        latestRef.current.s.setTab("memory");
+        latestRef.current.s.setPrimaryTab("archive");
+        latestRef.current.s.setArchiveSubTab("memory");
         latestRef.current.s.setMemorySubView("profiles");
         latestRef.current.s.setMemoryQuery(q);
       },
       copyQuote: (text: string) => void latestRef.current.a.handleCopyDraft("cmd-quote", text),
       settingsChange: (next: typeof s.settings) => latestRef.current.s.setSettings(next),
-      providerDraftChange: (next: typeof s.providerDraft) =>
-        latestRef.current.s.setProviderDraft(next),
-      applyPreset: (preset: (typeof s.providerPresets)[number]) =>
-        latestRef.current.a.handleApplyProviderPreset(preset),
+      providerDraftChange: (next: typeof s.providerDraft) => latestRef.current.s.setProviderDraft(next),
+      applyPreset: (preset: (typeof s.providerPresets)[number]) => latestRef.current.a.handleApplyProviderPreset(preset),
       refreshLocalRuntime: () => void latestRef.current.a.handleRefreshLocalRuntime(),
-      controlLocalRuntime: (act: "start" | "stop", mp?: string) =>
-        void latestRef.current.a.handleControlLocalRuntime(act, mp),
-      rehearsePodFromSettings: (sid: string) =>
-        void latestRef.current.a.handleRehearseHardwarePod(sid, undefined, undefined, false),
-      proactiveSettingsChange: (next: typeof s.proactiveSettings) =>
-        latestRef.current.s.setProactiveSettings(next),
-      settingsSessionQueryChange: (val: string) =>
-        latestRef.current.s.setSettingsSessionQuery(val),
+      controlLocalRuntime: (act: "start" | "stop", mp?: string) => void latestRef.current.a.handleControlLocalRuntime(act, mp),
+      rehearsePodFromSettings: (sid: string) => void latestRef.current.a.handleRehearseHardwarePod(sid, undefined, undefined, false),
+      proactiveSettingsChange: (next: typeof s.proactiveSettings) => latestRef.current.s.setProactiveSettings(next),
+      settingsSessionQueryChange: (val: string) => latestRef.current.s.setSettingsSessionQuery(val),
       toggleSessionWhitelist: async (sid: string, whitelisted: boolean) => {
-        const wl = await callBackendRpc<{ sessions: ChatSession[] }>("set_session_whitelist", {
-          session_id: sid,
-          whitelisted,
-        });
+        const wl = await callBackendRpc<{ sessions: ChatSession[] }>("set_session_whitelist", { session_id: sid, whitelisted });
         if (wl.ok) latestRef.current.s.setSessions(wl.data.sessions);
       },
       applyDenoiseAll: () => void latestRef.current.a.handleApplyDenoiseAll(),
@@ -456,11 +418,10 @@ export function App(): ReactElement {
         <OnboardingOverlay
           step={s.onboardingStep}
           sessions={s.sessions}
-          candidates={onboardingCandidates}
-          selectedIds={s.onboardingSelected}
           busy={s.onboardingBusy}
           busyAction={s.busyAction}
-          result={s.onboardingResult}
+          ownerVoiceProfile={s.ownerVoiceProfile}
+          dailyPulse={s.dailyPulse}
           ahaHighlight={s.onboardingAhaCard}
           onSyncSessions={async () => {
             s.setBusyAction("onboarding-sync");
@@ -468,24 +429,20 @@ export function App(): ReactElement {
             await s.loadBootstrap(true);
             s.setBusyAction(null);
           }}
-          onBeginPick={() => {
-            s.setOnboardingSelected(new Set(onboardingCandidates.map((x) => x.session_id)));
+          onQuickMagicStart={async () => {
+            s.setOnboardingBusy(true);
+            await Promise.all([
+              a.refreshLivingBrain(),
+              a.refreshDailyPulse(true),
+            ]);
+            s.setOnboardingBusy(false);
             s.setOnboardingStep(1);
           }}
-          onToggleSession={(sid) =>
-            s.setOnboardingSelected((prev) => {
-              const next = new Set(prev);
-              if (next.has(sid)) next.delete(sid);
-              else next.add(sid);
-              return next;
-            })
-          }
-          onActivate={() => void a.handleOnboardingActivate()}
           onComplete={() => {
             window.localStorage.setItem("weslack_onboarded_v1", "1");
             s.setOnboarded(true);
             s.setOnboardingStep(0);
-            s.setTab("agent");
+            s.setPrimaryTab("today");
             s.setAgentSubView("inbox");
           }}
         />
@@ -498,16 +455,21 @@ export function App(): ReactElement {
             <h1 className="brand-title">WeSlack</h1>
             <span className="snap-pill" data-testid="daemon-status-pill">
               <span className="snap-live-dot" aria-hidden="true" />
-              <span>
-                {s.daemonStatus?.running ? "分身在线 · 今日待拍板 " : "待命 · 今日待拍板 "}
-                <LiveMetricNumber
-                  value={s.focusItems.length}
-                  ariaLabel={`今日待拍板 ${s.focusItems.length} 项`}
-                />
-              </span>
+              {pulseCount > 0 ? (
+                <span>
+                  {s.daemonStatus?.running ? "分身在线 · 今日 " : "待命 · 今日 "}
+                  <LiveMetricNumber
+                    value={pulseCount}
+                    ariaLabel={`今日 ${pulseCount} 件待拍板`}
+                  />
+                  {" 件待拍板"}
+                </span>
+              ) : (
+                <span>{s.daemonStatus?.running ? "分身在线 · 静默值守中" : "分身待命 · 静默值守中"}</span>
+              )}
             </span>
             {s.shellMode === "studio" && (
-              <ContextualTooltip content={`${destination.text}。点击可切换本机离线或自有密钥模型槽位。`}>
+              <ContextualTooltip content={`${destination.text}点击可切换本机离线或自己的模型账号。`}>
                 <button
                   type="button"
                   className={`trust-pill ${destination.remote ? "trust-pill-remote" : ""}`}
@@ -564,57 +526,50 @@ export function App(): ReactElement {
           </div>
         </div>
 
-        <nav className="segmented-nav" role="tablist" aria-label="主分身与底层可查账本">
+        <nav className="segmented-nav" role="tablist" aria-label="今日分身、大脑与微信档案">
           <button
             type="button"
             role="tab"
             className="tab-btn"
-            aria-selected={s.tab === "agent"}
+            aria-selected={s.primaryTab === "today"}
             data-testid="tab-agent"
             onClick={() => {
-              s.setTab("agent");
+              s.setPrimaryTab("today");
               s.setAgentSubView("inbox");
               s.setContextExpanded(false);
             }}
           >
-            <span>主分身</span>
-            <span className="count-pill">
-              <LiveMetricNumber value={s.focusItems.length} />
-            </span>
+            <span>今日分身</span>
+            {pulseCount > 0 && (
+              <span className="count-pill">
+                <LiveMetricNumber value={pulseCount} />
+              </span>
+            )}
             <span className="tab-kbd" aria-hidden="true">⌘1</span>
           </button>
           <button
             type="button"
             role="tab"
             className="tab-btn"
-            aria-selected={s.tab === "channels"}
-            data-testid="tab-channels"
-            onClick={() => {
-              s.setTab("channels");
-              s.setContextExpanded(false);
-            }}
+            aria-selected={s.primaryTab === "brain"}
+            data-testid="tab-memory"
+            onClick={cb.openLivingBrain}
           >
-            <span>脉络账本</span>
-            <span className="count-pill">
-              <LiveMetricNumber value={channelsBadgeCount} />
-            </span>
+            <span>分身大脑</span>
             <span className="tab-kbd" aria-hidden="true">⌘2</span>
           </button>
           <button
             type="button"
             role="tab"
             className="tab-btn"
-            aria-selected={s.tab === "memory"}
-            data-testid="tab-memory"
+            aria-selected={s.primaryTab === "archive"}
+            data-testid="tab-channels"
             onClick={() => {
-              s.setTab("memory");
+              s.setPrimaryTab("archive");
               s.setContextExpanded(false);
             }}
           >
-            <span>记忆账本</span>
-            <span className="count-pill">
-              <LiveMetricNumber value={s.memoryProfiles.length} />
-            </span>
+            <span>微信档案</span>
             <span className="tab-kbd" aria-hidden="true">⌘3</span>
           </button>
         </nav>
@@ -622,13 +577,13 @@ export function App(): ReactElement {
 
       {s.daemonStatus?.last_sync_error && !s.errorState && (
         <section className="status-banner" aria-live="polite">
-          <span className="body-copy">数据源同步提示：{s.daemonStatus.last_sync_error}</span>
+          <span className="body-copy">微信同步提示：{s.daemonStatus.last_sync_error}</span>
         </section>
       )}
 
       {s.loading ? (
         <section className="surface-card" aria-busy="true" data-testid="state-loading">
-          <h2 className="card-title">正在读取本地只读消息索引</h2>
+          <h2 className="card-title">正在打开你的微信分身…</h2>
           <div className="skeleton-stack" aria-hidden="true">
             <div className="skeleton-bar skeleton-bar-lg" />
             <div className="skeleton-bar" />
@@ -639,12 +594,12 @@ export function App(): ReactElement {
         <section className="status-banner status-banner-error" role="alert" data-testid="state-error">
           <div className="banner-title-row">
             <IconAlert size={16} />
-            <span>异常自愈提示（{s.errorState.error_code}）</span>
+            <span>暂时遇到一点小问题，按下面一步就能恢复</span>
           </div>
           <p className="body-copy">{s.errorState.message}</p>
           <p className="muted-copy">{s.errorState.hint}</p>
           <div className="topbar-row">
-            {s.errorState.error_code === "ERR_SESSION_NOT_WHITELISTED" && s.activeSessionId && (
+            {s.errorState.error_code === "ERR_SESSION_NOT_WHITELISTED" && s.activeSessionId ? (
               <button
                 type="button"
                 className="btn btn-primary btn-compact"
@@ -659,18 +614,31 @@ export function App(): ReactElement {
                   }
                 }}
               >
-                授权加入监听白名单
+                允许查看此聊天
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary btn-compact"
+                data-testid="error-retry-btn"
+                onClick={() => void s.loadBootstrap(true)}
+              >
+                重新连接并重试
               </button>
             )}
             <button type="button" className="btn btn-compact" onClick={() => a.openSettingsModal(false)}>
-              打开设置核查
+              打开设置
             </button>
           </div>
+          <details className="raw-details">
+            <summary className="raw-summary">查看排查编号</summary>
+            <span className="mono muted-copy">{s.errorState.error_code}</span>
+          </details>
         </section>
       ) : (
         <main className="workspace-single">
           <div className="primary-column">
-            {s.tab === "agent" && (
+            {s.primaryTab === "today" && (
               <>
                 {s.agentSubView === "chat" ? (
                   <>
@@ -709,6 +677,7 @@ export function App(): ReactElement {
                       onAgentChoiceChange={cb.agentChoiceChange}
                       onAgentDraftChange={cb.agentDraftChange}
                       onSendMessage={cb.sendAgentMessage}
+                      onCancelAgentChat={cb.cancelAgentChat}
                       onRespondPermission={cb.respondPermission}
                       onClearAlwaysAllowed={cb.clearAlwaysAllowed}
                       onTranscribeSessionVoices={cb.transcribeSessionVoices}
@@ -721,79 +690,97 @@ export function App(): ReactElement {
                     shellMode={s.shellMode}
                     chiefChatId={s.chiefChatId}
                     activeChatId={s.activeChatId}
-                    agentChats={s.agentChats}
                     agentTurns={s.agentTurns}
                     agentDraft={s.agentDraft}
-                    agentAlwaysAllowed={s.agentAlwaysAllowed}
-                    agentExecutors={s.agentExecutors}
-                    agentChoice={s.agentChoice}
+                    busyAction={s.busyAction}
+                    focusItems={s.focusItems}
+                    dailyPulse={s.dailyPulse}
+                    livingBrain={s.livingBrain}
+                    personalTurns={s.personalTurns}
                     ownerVoiceProfile={s.ownerVoiceProfile}
                     agentPersona={s.agentPersona}
-                    agentSkills={s.agentSkills}
                     personalBrief={s.personalBrief}
-                    focusItems={s.focusItems}
-                    backlogItems={s.backlogItems}
-                    liveWeChatReminders={s.liveWeChatReminders}
-                    highlightedReminderId={s.highlightedReminderId}
-                    focusedIdx={s.focusedDecisionIdx}
-                    decisionFilter={s.decisionFilter}
-                    quickCommand={s.quickCommand}
-                    taskDeliverables={s.taskDeliverables}
-                    subscriptions={s.subscriptions}
-                    subName={s.subName}
-                    subQuery={s.subQuery}
-                    subExclude={s.subExclude}
-                    busyAction={s.busyAction}
-                    onSelectChat={cb.selectAgentChat}
-                    onOpenDedicatedChats={cb.openDedicatedChats}
-                    onAgentChoiceChange={cb.agentChoiceChange}
+                    dailyRhythmBrief={s.dailyRhythmBrief}
+                    commitmentsRadar={s.commitmentsRadar}
+                    sessionDrafts={s.sessionDrafts}
+                    fastInvestigation={s.fastInvestigation}
+                    agentAlwaysAllowed={s.agentAlwaysAllowed}
+                    sessions={s.sessions}
                     onAgentDraftChange={cb.agentDraftChange}
                     onSendDirectPrompt={cb.sendChiefDirectPrompt}
+                    onSendPersonalTurn={cb.sendPersonalTurn}
+                    onUndoBrainRevision={cb.undoBrainRevision}
+                    onRefreshDailyPulse={cb.refreshDailyPulse}
+                    onCompletePulseCard={cb.completePulseCard}
+                    onDismissPulseCardWithLearn={cb.dismissPulseCardWithLearn}
+                    onOpenLivingBrain={cb.openLivingBrain}
+                    onCancelAgentChat={cb.cancelAgentChat}
                     onRespondPermission={cb.respondPermission}
                     onClearAlwaysAllowed={cb.clearAlwaysAllowed}
-                    onAgentPersonaChange={cb.agentPersonaChange}
-                    onSavePersona={cb.savePersona}
-                    onGenerateBrief={cb.generateBrief}
-                    onPushBrief={cb.pushBrief}
-                    onSanitizeWorkspace={cb.sanitizeWorkspace}
-                    onPollFilehelper={cb.pollFilehelper}
-                    onSelectFocusedIdx={cb.selectFocusedIdx}
-                    onFilterChange={cb.decisionFilterChange}
-                    onQuickCommandChange={cb.quickCommandChange}
-                    onQuickCommandSubmit={cb.quickCommandSubmit}
-                    onSubNameChange={cb.subNameChange}
-                    onSubQueryChange={cb.subQueryChange}
-                    onSubExcludeChange={cb.subExcludeChange}
-                    onAddSubscription={cb.addSubscription}
-                    onToggleSubscription={cb.toggleSubscription}
-                    onDeleteSubscription={cb.deleteSubscription}
-                    onScanAll={cb.scanAll}
-                    onRefreshTasks={cb.refreshTasks}
-                    onPruneTasks={cb.pruneTasks}
-                    onApproveTask={cb.approveTask}
-                    onCompleteTask={cb.completeTask}
-                    onDismissTask={cb.dismissTask}
-                    onLoadTaskDeliverables={cb.loadTaskDeliverables}
-                    onStageHandoff={cb.stageHandoff}
-                    onActProactive={cb.actProactive}
-                    onMuteSession={cb.muteSession}
-                    onStageMaterial={cb.stageMaterial}
+                    onClearInvestigation={cb.clearInvestigation}
+                    onCloseCommitment={cb.closeCommitment}
+                    onSaveSessionDraft={cb.saveSessionDraft}
+                    onClearSessionDraft={cb.clearSessionDraft}
+                    onGenerateFollowupPreview={cb.generateFollowupPreview}
+                    onOpenMemorySheet={cb.openMemorySheet}
                     onJumpToSession={cb.jumpToSession}
-                    onRehearseHardwarePod={cb.rehearseHardwarePod}
-                    sessions={s.sessions}
-                    awaitingReplyCount={s.unifiedCounters?.awaiting_reply_sessions ?? 0}
-                    activeCommitmentsCount={s.unifiedCounters?.active_commitments ?? 0}
-                    pausedSessionsCount={pausedSessionsCount}
-                    onToggleSessionPause={cb.toggleSessionPause}
-                    onGenerateFollowupDraft={cb.generateFollowupDraft}
+                    onApproveTask={cb.approveTask}
+                    onActProactive={cb.actProactive}
+                    onStageHandoff={cb.stageHandoff}
                     onNotify={cb.notify}
                   />
                 )}
               </>
             )}
 
-            {s.tab === "channels" && (
-              <ChannelsView
+            {s.primaryTab === "brain" && (
+              <LivingBrainView
+                shellMode={s.shellMode}
+                livingBrain={s.livingBrain}
+                ownerVoiceProfile={s.ownerVoiceProfile}
+                brainLoading={s.brainLoading}
+                sleepRunning={s.sleepRunning}
+                busyAction={s.busyAction}
+                onRefreshBrain={cb.refreshLivingBrain}
+                onSaveLivingBrainFile={cb.saveLivingBrainFile}
+                onUndoBrainRevision={cb.undoBrainRevision}
+                onRunSleepTimeCompute={cb.runSleepTimeCompute}
+                onUpsertWatcher={cb.upsertWatcher}
+                onDeleteWatcher={cb.deleteWatcher}
+                onOpenHistoryArchive={cb.openHistoryArchive}
+              />
+            )}
+
+            {s.primaryTab === "archive" && (
+              <div className="form-stack" data-testid="wechat-archive-shell">
+                <div className="archive-subnav" role="navigation" aria-label="微信档案分类">
+                  <div className="archive-subnav-tabs" role="tablist" aria-label="档案视图切换">
+                    <button
+                      type="button"
+                      role="tab"
+                      className="tab-btn"
+                      aria-selected={s.archiveSubTab === "channels"}
+                      data-testid="archive-subtab-channels"
+                      onClick={() => s.setArchiveSubTab("channels")}
+                    >
+                      <span>微信对话与脉络</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      className="tab-btn"
+                      aria-selected={s.archiveSubTab === "memory"}
+                      data-testid="archive-subtab-memory"
+                      onClick={() => s.setArchiveSubTab("memory")}
+                    >
+                      <span>历史档案与全库检索</span>
+                    </button>
+                  </div>
+                  <span className="muted-copy">按需查阅原始聊天与历史资料</span>
+                </div>
+
+                {s.archiveSubTab === "channels" && (
+                  <ChannelsView
                 shellMode={s.shellMode}
                 subView={s.channelSubView}
                 onSubViewChange={cb.channelSubViewChange}
@@ -823,6 +810,8 @@ export function App(): ReactElement {
                 scopedMessages={scopedMessages}
                 vaultStatus={s.vaultStatus}
                 busyAction={s.busyAction}
+                sessionMediaCache={s.sessionMediaCache}
+                onResolveSessionMedia={cb.resolveSessionMedia}
                 onSelectChannel={cb.selectChannel}
                 onToggleCreateChannel={cb.toggleCreateChannel}
                 onToggleAddAnchor={cb.toggleAddAnchor}
@@ -865,12 +854,12 @@ export function App(): ReactElement {
                 onCancelEditTodo={cb.cancelEditTodo}
                 onDeleteTodo={cb.deleteTodo}
                 onPushTodo={cb.pushTodo}
-                onExportTodoIcs={cb.exportTodoIcs}
-              />
-            )}
+                    onExportTodoIcs={cb.exportTodoIcs}
+                  />
+                )}
 
-            {s.tab === "memory" && (
-              <MemoryHubView
+                {s.archiveSubTab === "memory" && (
+                  <MemoryHubView
                 shellMode={s.shellMode}
                 subView={s.memorySubView}
                 onSubViewChange={cb.memorySubViewChange}
@@ -948,8 +937,10 @@ export function App(): ReactElement {
                 onClearSearchChannel={cb.clearSearchChannel}
                 onSearchQueryChange={cb.searchQueryChange}
                 onRunHybridSearch={cb.runHybridSearch}
-                busyAction={s.busyAction}
-              />
+                    busyAction={s.busyAction}
+                  />
+                )}
+              </div>
             )}
           </div>
         </main>
@@ -996,24 +987,24 @@ export function App(): ReactElement {
         journey={s.sheetJourney}
         neighbors={s.sheetNeighbors}
         noteDraft={sheetProfile ? s.memoryNoteDrafts[sheetProfile.memory_id] : undefined}
+        sessionDraft={sheetProfile?.linked_session_ids[0] ? s.sessionDrafts[sheetProfile.linked_session_ids[0]] : undefined}
         busyAction={s.busyAction}
         onClose={a.handleCloseMemorySheet}
-        onNoteDraftChange={(id, val) =>
-          s.setMemoryNoteDrafts((prev) => ({ ...prev, [id]: val }))
-        }
+        onNoteDraftChange={(id, val) => s.setMemoryNoteDrafts((prev) => ({ ...prev, [id]: val }))}
         onSaveNote={(prof, pin) => a.handleSaveMemoryNote(prof, pin)}
         onAddCommitment={(input) => a.handleAddSheetCommitment(input)}
-        onRetireCommitment={(cid, mid) => a.handleRetireSheetCommitment(cid, mid)}
+        onRetireCommitment={(cid, mid, status) => a.handleRetireSheetCommitment(cid, mid, status)}
+        onGenerateFollowupPreview={cb.generateFollowupPreview}
+        onSaveSessionDraft={cb.saveSessionDraft}
+        onResolveFactConflict={cb.resolveFactConflict}
         onCopyFollowup={async (_prof, text) => {
           const ok = await copyTextWithFallback(text);
           if (!ok) console.warn("[MemorySheet360] copyTextWithFallback returned false");
         }}
         onAskChief={async (prof) => {
           s.sheetDialogRef.current?.close();
-          await a.handleCreateAgentChat(
-            prof.linked_session_ids[0] ?? s.activeSessionId,
-            prof.linked_channel_id ?? s.activeChannelId,
-          );
+          s.setPrimaryTab("today");
+          s.setAgentSubView("inbox");
           s.setAgentDraft(`结合「${prof.title}」的 360 档案与生效约定，梳理下一步动作并拟一版人话回复。`);
         }}
         onTogglePin={(prof) => void a.handleSaveMemoryNote(prof, !prof.pinned)}
@@ -1060,6 +1051,11 @@ export function App(): ReactElement {
         cloudCatalog={CLOUD_CATALOG}
         onOpenCloudModal={cb.openCloudModal}
         onSaveSettings={cb.saveSettings}
+        trustState={s.trustState}
+        onLoadTrustAndUsage={cb.loadTrustAndUsage}
+        onCreateSnapshot={cb.createSafeSnapshot}
+        onSaveAiBudget={cb.saveAiBudget}
+        onResetLearnedRule={cb.resetLearnedRule}
         busyAction={s.busyAction}
       />
 

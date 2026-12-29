@@ -516,6 +516,8 @@ export interface BootstrapPayload {
   local_runtime?: LocalRuntimeStatus;
   hardware_pod?: HardwarePodStatus;
   unified_counters?: UnifiedCounters;
+  living_brain?: LivingBrainSnapshot;
+  daily_pulse?: DailyPulseReport;
   proactive_rev?: number;
   snap: SidecarSnapPlan;
   vault_status: VaultStatusReport;
@@ -1001,6 +1003,129 @@ export interface SnapshotInfo {
   integrity_ok: boolean;
 }
 
+export interface CommitmentsRadarCounts {
+  i_owe: number;
+  waiting_on: number;
+  overdue: number;
+  fulfilled_today: number;
+}
+
+export interface CommitmentsRadarReport {
+  i_owe: StandingCommitment[];
+  waiting_on: StandingCommitment[];
+  overdue: StandingCommitment[];
+  fulfilled_today: StandingCommitment[];
+  counts: CommitmentsRadarCounts;
+}
+
+export interface BriefActionItem {
+  item_id?: string;
+  session_id?: string;
+  session_title?: string;
+  title: string;
+  summary?: string;
+  priority?: string;
+  due_at_ts?: number | null;
+  suggested_reply?: string | null;
+}
+
+export interface AgendaConflict {
+  item_id?: string;
+  title: string;
+  start_ts: number;
+  end_ts?: number;
+  source_kind?: string;
+  session_id?: string;
+}
+
+export interface DailyRhythmBrief {
+  brief_id: string;
+  date_key: string;
+  mode: "auto" | "morning" | "evening" | string;
+  generated_at_ts: number;
+  headline: string;
+  must_decide: BriefActionItem[];
+  agenda_slots: AgendaSlot[];
+  conflicts: AgendaConflict[];
+  waiting_nudges: BriefActionItem[];
+  fact_conflicts: BriefActionItem[];
+  closed_today: string[];
+  slipped_today: BriefActionItem[];
+  family_care_local: BriefActionItem[];
+}
+
+export interface ContactDossierReport {
+  profile: MemoryProfile | null;
+  commitments_i_owe: StandingCommitment[];
+  commitments_waiting_on: StandingCommitment[];
+  recent_stalls: JourneyStallItem[];
+  kg_neighbors: GraphNodeDto[];
+  fact_conflicts: string[];
+  agenda_free_slots: AgendaSlot[];
+  suggested_draft: string;
+  sources: string[];
+}
+
+export interface LearnedPreferenceRule {
+  rule_id: string;
+  scope_kind?: string;
+  scope_id?: string;
+  session_id?: string;
+  session_title?: string;
+  kind?: string;
+  rule_type?: string;
+  reason?: string;
+  description?: string;
+  dismiss_count?: number;
+  created_at_ts?: number;
+  updated_at_ts?: number;
+  active?: boolean;
+}
+
+export interface LearnedRulesReport {
+  rules: LearnedPreferenceRule[];
+  total_feedback_events: number;
+  style_summary: string;
+}
+
+export interface AuditVerifyReport {
+  ok: boolean;
+  checked_count?: number;
+  broken_seq?: number | null;
+  reason?: string;
+}
+
+export interface TrustAndUsageState {
+  auditEvents: AuditEventRecord[];
+  auditVerified: AuditVerifyReport | null;
+  aiUsage: AiUsageSummary | null;
+  learnedRules: LearnedPreferenceRule[];
+  totalFeedbackEvents: number;
+  styleSummary: string;
+  lastSnapshotPath: string | null;
+  loading: boolean;
+}
+
+export interface SessionDraftStateEntry {
+  text: string;
+  sources: string[];
+  sourceKind?: string;
+  updatedAtTs?: number;
+}
+
+export interface ResolvedSessionMediaItem {
+  message_id: string;
+  path: string;
+  ext: string;
+  duration_ms?: number;
+  audio_url?: string;
+  preview_url?: string;
+}
+
+export type MemorySheetTarget =
+  | MemoryProfile
+  | { sessionId?: string; memoryId?: string; title?: string };
+
 export interface CloudCatalog {
   catalog_version: string;
   brand: string;
@@ -1013,4 +1138,151 @@ export interface CloudCatalog {
   compliance_pledge: string;
   scenarios: CloudScenarioOption[];
   plans: CloudPlanItem[];
+}
+
+export type LivingBrainFileKey = "soul" | "user" | "memory" | "rules" | "routines";
+export type WritableLivingBrainFileKey = "user" | "memory" | "rules" | "routines";
+
+export interface LivingBrainFile {
+  key: LivingBrainFileKey;
+  filename: string;
+  title: string;
+  content: string;
+  read_only: boolean;
+  char_count: number;
+  char_budget: number;
+  updated_at_ts: number;
+  provenance_summary?: string;
+}
+
+export interface BrainRevisionSummary {
+  revision_id: string;
+  file_key: LivingBrainFileKey | string;
+  diff_summary: string;
+  actor: string;
+  reason: string;
+  created_at_ts: number;
+  can_undo?: boolean;
+}
+
+export interface BrainDiffReceipt {
+  revision_id: string;
+  file_key: LivingBrainFileKey | string;
+  file_title?: string;
+  diff_summary: string;
+  char_count?: number;
+  char_budget?: number;
+  created_at_ts?: number;
+  can_undo?: boolean;
+}
+
+export type AgentWatcherKind =
+  | "no_reply_by"
+  | "keyword_watch"
+  | "cron_brief"
+  | "deadline_nudge";
+
+export interface AgentWatcher {
+  watcher_id: string;
+  title: string;
+  kind: AgentWatcherKind | string;
+  target_session_id?: string | null;
+  target_name?: string | null;
+  condition_text: string;
+  schedule_expr?: string | null;
+  due_at_ts?: number | null;
+  enabled: boolean;
+  last_checked_ts?: number | null;
+  last_triggered_ts?: number | null;
+  trigger_count?: number;
+  created_at_ts: number;
+  updated_at_ts: number;
+}
+
+export interface WatcherUpsertInput {
+  watcher_id?: string;
+  title: string;
+  kind: AgentWatcherKind;
+  target_session_id?: string;
+  target_name?: string;
+  condition_text: string;
+  schedule_expr?: string;
+  due_at_ts?: number;
+  enabled?: boolean;
+}
+
+export interface LivingBrainSnapshot {
+  files: LivingBrainFile[];
+  watchers: AgentWatcher[];
+  last_sleep_compute_ts: number;
+  last_heartbeat_ts: number;
+  heartbeat_status: string;
+  recent_revisions: BrainRevisionSummary[];
+}
+
+export interface SleepTimeReport {
+  ok: boolean;
+  commitments_mined: number;
+  facts_consolidated: number;
+  memory_chars: number;
+  pulse_ready: number;
+  summary: string;
+}
+
+export interface DailyPulseCard {
+  card_id: string;
+  source_kind: "proactive" | "watcher" | "commitment" | "agent_task" | string;
+  source_id?: string;
+  priority: ProactivePriority | string;
+  badge: string;
+  session_id: string;
+  session_title: string;
+  contact_name?: string;
+  verdict: string;
+  evidence_excerpt?: string;
+  suggested_reply?: string | null;
+  action_kind?: "copy_reply" | "approve_task" | "complete" | string;
+  due_at_ts?: number | null;
+  timestamp: number;
+  circle?: CircleTier;
+  task_id?: string | null;
+  proactive_item_id?: string | null;
+  commitment_id?: string | null;
+  watcher_id?: string | null;
+}
+
+export interface DailyPulseReport {
+  cards: DailyPulseCard[];
+  total_filtered_noise: number;
+  company_pending_count: number;
+  heartbeat_status: string;
+  last_heartbeat_ts: number;
+  zero_state_message: string;
+  mode: "morning" | "midday" | "evening" | string;
+}
+
+export type PersonalTurnRoute = "nl_config" | "grounded_qa" | "deep_delegate";
+
+export interface PersonalTurnResult {
+  turn_id: string;
+  route: PersonalTurnRoute | string;
+  reply_text: string;
+  diff_receipt?: BrainDiffReceipt | null;
+  investigation?: EvidenceReport | null;
+  delegated_chat_id?: string | null;
+  pulse_refresh_needed: boolean;
+}
+
+export interface LivingThreadTurn {
+  turn_id: string;
+  role: "user" | "agent";
+  text: string;
+  created_ts: number;
+  route?: PersonalTurnRoute | string;
+  status: "running" | "done" | "failed" | "needs_permission";
+  diff_receipt?: BrainDiffReceipt | null;
+  investigation?: EvidenceReport | null;
+  delegated_chat_id?: string | null;
+  suggested_reply?: string | null;
+  undone?: boolean;
 }
