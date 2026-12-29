@@ -395,8 +395,9 @@ impl WechatVaultAdapter {
             let idx = out.len();
             let needs_rich_xml = matches!(base_type, 42 | 48)
                 || (base_type == 49
-                    && (matches!(sub_type, 5 | 19 | 24 | 33 | 36 | 51 | 57 | 2000 | 2001)
-                        || content.contains("聊天记录")));
+                    && (matches!(sub_type, 5 | 6 | 19 | 24 | 33 | 36 | 51 | 57 | 2000 | 2001)
+                        || content.contains("聊天记录")
+                        || content.starts_with("[文件]")));
             if needs_rich_xml {
                 if let Ok(lid) = local_id.parse::<i64>() {
                     rich_targets.push((idx, db_tag.to_string(), lid, sub_type));
@@ -460,8 +461,9 @@ impl WechatVaultAdapter {
                 let Ok((mc, cc)) = row else {
                     continue;
                 };
-                let raw_xml = decode_sqlite_maybe_zstd(mc.as_ref())
-                    .or_else(|| decode_sqlite_maybe_zstd(cc.as_ref()));
+                let mc_str = decode_sqlite_maybe_zstd(mc.as_ref());
+                let cc_str = decode_sqlite_maybe_zstd(cc.as_ref());
+                let raw_xml = select_richest_xml_payload(mc_str, cc_str);
                 let Some(mut xml) = raw_xml else {
                     continue;
                 };
@@ -479,6 +481,14 @@ impl WechatVaultAdapter {
                         out[idx].content = outer;
                         out[idx].quoted_sender = Some(sender);
                         out[idx].quoted_preview = Some(preview);
+                    }
+                } else if sub_type == 6 || xml.contains("<appattach") {
+                    if let Some(title) = crate::wechat_xml::extract_tag_text(&xml, "title") {
+                        let clean_title = title.trim();
+                        if !clean_title.is_empty() && !out[idx].content.contains(clean_title) {
+                            out[idx].msg_type = "link_or_file".to_string();
+                            out[idx].content = format!("[文件] {}", clean_title);
+                        }
                     }
                 } else if let Some(card) = crate::wechat_xml::parse_wechat_rich_card_xml(&xml) {
                     out[idx].msg_type = card.card_kind;
@@ -930,6 +940,298 @@ pub fn resolve_decrypted_vault_dir(override_dir: Option<&Path>) -> Option<PathBu
         }
     }
     None
+}
+
+/// 优先选用包含完整富 XML（`<recorditem>` / `<refermsg>` / `<appmsg>` / `<msg`）的字段，
+/// 修复微信 4.x `message_content` 含短发送者前缀导致 `.or_else()` 跳过 `compress_content` Zstd 载荷的缺陷。
+pub fn select_richest_xml_payload(mc: Option<String>, cc: Option<String>) -> Option<String> {
+    let has_xml = |s: &str| {
+        s.contains("<recorditem")
+            || s.contains("<refermsg")
+            || s.contains("<appmsg")
+            || s.contains("<appattach")
+            || s.contains("<msg")
+    };
+    match (mc, cc) {
+        (Some(m), Some(c)) => {
+            let m_rich = has_xml(&m);
+            let c_rich = has_xml(&c);
+            if c_rich && (!m_rich || c.len() > m.len()) {
+                Some(c)
+            } else if m_rich {
+                Some(m)
+            } else if c.len() > m.len() {
+                Some(c)
+            } else {
+                Some(m)
+            }
+        }
+        (Some(m), None) => Some(m),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+pub const MAX_ATTACHMENT_EXTRACT_BYTES: usize = 25 * 1024 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AttachmentTextRecord {
+    pub message_id: String,
+    pub session_id: String,
+    pub file_name: String,
+    pub file_path: String,
+    pub extracted_text: String,
+    pub extractor: String,
+    pub updated_ts: i64,
+}
+
+/// 幂等建表：存储白名单会话微信 `[文件]` 的本机离线提取文本摘要，供 Chief of Staff 与 MCP 检索。
+pub fn ensure_attachment_text_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS attachment_texts (
+            message_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            file_name TEXT NOT NULL DEFAULT '',
+            file_path TEXT NOT NULL DEFAULT '',
+            extracted_text TEXT NOT NULL DEFAULT '',
+            extractor TEXT NOT NULL DEFAULT '',
+            updated_ts INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_attachment_texts_session_ts
+            ON attachment_texts(session_id, updated_ts DESC);",
+    )?;
+    Ok(())
+}
+
+/// 安全有界提取本地常见文档附件纯文本（强制 <=25 MiB + 拒绝符号链接 + PDF 魔数校验 + 离线执行）。
+pub fn extract_safe_attachment_text(path: &Path, max_chars: usize) -> Result<(String, String)> {
+    let bytes = crate::security::read_file_capped(path, MAX_ATTACHMENT_EXTRACT_BYTES, true)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let cap = max_chars.clamp(256, 20_000);
+
+    match ext.as_str() {
+        "txt" | "md" | "markdown" | "csv" | "json" | "yaml" | "yml" | "log" => {
+            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+            let clipped: String = text.chars().take(cap).collect();
+            Ok((clipped, "utf8-direct".to_string()))
+        }
+        "docx" | "doc" | "rtf" | "html" | "htm" => {
+            #[cfg(target_os = "macos")]
+            if Path::new("/usr/bin/textutil").is_file() {
+                if let Ok(output) = Command::new("/usr/bin/textutil")
+                    .args(["-convert", "txt", "-stdout"])
+                    .arg(path)
+                    .output()
+                {
+                    if output.status.success() {
+                        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        if !text.is_empty() {
+                            let clipped: String = text.chars().take(cap).collect();
+                            return Ok((clipped, "macos-textutil".to_string()));
+                        }
+                    }
+                }
+            }
+            Err(WeSlackError::InvalidInput(format!(
+                "当前环境无法离线解析该文档格式：{}",
+                path.display()
+            )))
+        }
+        "pdf" => {
+            if crate::security::sniff_media_ext(&bytes) != crate::security::MediaSniffKind::Pdf {
+                return Err(WeSlackError::InvalidInput(format!(
+                    "PDF 文件魔数校验失败：{}",
+                    path.display()
+                )));
+            }
+            for bin in ["/opt/homebrew/bin/pdftotext", "/usr/local/bin/pdftotext", "pdftotext"] {
+                if bin.starts_with('/') && !Path::new(bin).is_file() {
+                    continue;
+                }
+                if let Ok(output) = Command::new(bin).arg(path).arg("-").output() {
+                    if output.status.success() {
+                        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        if !text.is_empty() {
+                            let clipped: String = text.chars().take(cap).collect();
+                            return Ok((clipped, "pdftotext-local".to_string()));
+                        }
+                    }
+                }
+            }
+            Err(WeSlackError::VaultUnavailable(
+                "未检测到本机 pdftotext 工具，暂跳过 PDF 正文提取".to_string(),
+            ))
+        }
+        _ => Err(WeSlackError::InvalidInput(format!(
+            "暂不支持该附件扩展名离线正文提取：.{}",
+            ext
+        ))),
+    }
+}
+
+/// 批量索引白名单非黑名单会话近窗内 `[文件]` 消息的本地文本内容（受退避表与单轮条数保护）。
+pub fn index_whitelisted_attachment_texts(
+    store: &crate::storage::HybridStore,
+    since_ts: i64,
+    limit: usize,
+    now_ts: i64,
+) -> Result<usize> {
+    let conn = store.raw_conn();
+    ensure_attachment_text_schema(conn)?;
+    let _ = crate::wechat_ocr::ensure_perception_backoff_schema(conn);
+    let cap = limit.clamp(1, 10) as i64;
+
+    let mut stmt = conn.prepare(
+        "SELECT m.message_id, m.session_id, m.display_text
+         FROM messages m
+         JOIN sessions s ON s.session_id = m.session_id
+         WHERE s.whitelisted = 1 AND s.blacklisted = 0
+           AND m.timestamp >= ?1
+           AND (m.msg_type = 'link_or_file' OR m.display_text LIKE '[文件]%')
+           AND NOT EXISTS (SELECT 1 FROM attachment_texts atx WHERE atx.message_id = m.message_id)
+         ORDER BY m.timestamp DESC LIMIT ?2",
+    )?;
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map(rusqlite::params![since_ts, cap * 4], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let mut indexed = 0usize;
+    for (mid, sid, display_text) in rows {
+        if indexed >= cap as usize {
+            break;
+        }
+        if crate::wechat_ocr::should_skip_media_attempt(conn, &mid, "attachment", now_ts) {
+            continue;
+        }
+        let raw_name = display_text
+            .trim()
+            .strip_prefix("[文件]")
+            .map(str::trim)
+            .unwrap_or("");
+        let fname = raw_name.split(" /").next().unwrap_or("").trim();
+        let explicit_path = raw_name
+            .find(" /")
+            .map(|idx| PathBuf::from(raw_name[idx + 1..].trim()));
+        let resolved_path = explicit_path
+            .filter(|p| p.is_file())
+            .or_else(|| crate::agent_chat::resolve_wechat_attachment(fname));
+        let Some(path) = resolved_path else {
+            let _ = crate::wechat_ocr::record_media_attempt_outcome(
+                conn,
+                &mid,
+                "attachment",
+                "retry",
+                "未在本机微信文件目录找到附件",
+                now_ts,
+            );
+            continue;
+        };
+        match extract_safe_attachment_text(&path, 4000) {
+            Ok((extracted, extractor)) if !extracted.trim().is_empty() => {
+                conn.execute(
+                    "INSERT INTO attachment_texts(message_id, session_id, file_name, file_path, extracted_text, extractor, updated_ts)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(message_id) DO UPDATE SET
+                        file_name = excluded.file_name,
+                        file_path = excluded.file_path,
+                        extracted_text = excluded.extracted_text,
+                        extractor = excluded.extractor,
+                        updated_ts = excluded.updated_ts",
+                    rusqlite::params![
+                        mid,
+                        sid,
+                        fname,
+                        path.to_string_lossy().to_string(),
+                        extracted,
+                        extractor,
+                        now_ts
+                    ],
+                )?;
+                let _ = crate::wechat_ocr::record_media_attempt_outcome(
+                    conn,
+                    &mid,
+                    "attachment",
+                    "done",
+                    "",
+                    now_ts,
+                );
+                indexed += 1;
+            }
+            Ok(_) => {
+                let _ = crate::wechat_ocr::record_media_attempt_outcome(
+                    conn,
+                    &mid,
+                    "attachment",
+                    "no_text",
+                    "",
+                    now_ts,
+                );
+            }
+            Err(err) => {
+                let _ = crate::wechat_ocr::record_media_attempt_outcome(
+                    conn,
+                    &mid,
+                    "attachment",
+                    "retry",
+                    &err.to_string(),
+                    now_ts,
+                );
+            }
+        }
+    }
+    Ok(indexed)
+}
+
+/// 检索已提取的微信附件正文（严格遵守白名单与 `FamilyInner` 隐私隔离）。
+pub fn search_attachment_texts(
+    conn: &Connection,
+    query: &str,
+    include_family: bool,
+    limit: usize,
+) -> Result<Vec<AttachmentTextRecord>> {
+    ensure_attachment_text_schema(conn)?;
+    let lim = limit.clamp(1, 50) as i64;
+    let q = query.trim();
+    let pat = format!("%{}%", q);
+    let sql = if include_family {
+        "SELECT a.message_id, a.session_id, a.file_name, a.file_path, a.extracted_text, a.extractor, a.updated_ts
+         FROM attachment_texts a
+         JOIN sessions s ON s.session_id = a.session_id
+         WHERE s.whitelisted = 1 AND s.blacklisted = 0
+           AND (?1 = '' OR a.file_name LIKE ?2 OR a.extracted_text LIKE ?2)
+         ORDER BY a.updated_ts DESC LIMIT ?3"
+    } else {
+        "SELECT a.message_id, a.session_id, a.file_name, a.file_path, a.extracted_text, a.extractor, a.updated_ts
+         FROM attachment_texts a
+         JOIN sessions s ON s.session_id = a.session_id
+         WHERE s.whitelisted = 1 AND s.blacklisted = 0
+           AND s.circle != 'family_inner'
+           AND (?1 = '' OR a.file_name LIKE ?2 OR a.extracted_text LIKE ?2)
+         ORDER BY a.updated_ts DESC LIMIT ?3"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params![q, pat, lim], |r| {
+            Ok(AttachmentTextRecord {
+                message_id: r.get(0)?,
+                session_id: r.get(1)?,
+                file_name: r.get(2)?,
+                file_path: r.get(3)?,
+                extracted_text: r.get(4)?,
+                extractor: r.get(5)?,
+                updated_ts: r.get(6)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
 }
 
 fn decode_sqlite_maybe_zstd(val: Option<&rusqlite::types::Value>) -> Option<String> {

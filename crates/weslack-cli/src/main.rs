@@ -8,7 +8,6 @@ use weslack_core::daemon::{
     read_daemon_status, run_daemon_tick, spawn_background_daemon, uninstall_macos_app_launch_agent,
     uninstall_macos_launch_agent, uninstall_macos_ui_launch_agent,
 };
-use weslack_core::demo_seed::seed_demo_workspace;
 use weslack_core::mcp_bridge::{handle_mcp_jsonrpc, mcp_tools_manifest};
 use weslack_core::models::RawChatMessage;
 use weslack_core::rpc::dispatch_rpc;
@@ -72,16 +71,13 @@ fn main() {
         }
         "mcp-stdio" => {
             let db = flag_val(&args, "--db").unwrap_or_else(|| ".weslack-data/weslack.db".into());
-            let mut store = match HybridStore::open(&PathBuf::from(&db)) {
+            let store = match HybridStore::open(&PathBuf::from(&db)) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("Failed to open store: {}", e);
                     std::process::exit(1);
                 }
             };
-            if store.list_sessions().map(|s| s.is_empty()).unwrap_or(false) {
-                let _ = seed_demo_workspace(&mut store);
-            }
             let stdin = io::stdin();
             let mut stdout = io::stdout();
             for line in stdin.lock().lines() {
@@ -113,16 +109,13 @@ fn main() {
             let tool_name = args.get(2).map(String::as_str).unwrap_or("");
             let raw_args = args.get(3).map(String::as_str).unwrap_or("{}");
             let parsed_args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
-            let mut store = match HybridStore::open(&PathBuf::from(&db)) {
+            let store = match HybridStore::open(&PathBuf::from(&db)) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("Failed to open store: {}", e);
                     std::process::exit(1);
                 }
             };
-            if store.list_sessions().map(|s| s.is_empty()).unwrap_or(false) {
-                let _ = seed_demo_workspace(&mut store);
-            }
             let req = json!({
                 "jsonrpc": "2.0",
                 "id": 1,

@@ -58,6 +58,7 @@ fn find_in_path(bin: &str, path_env: &str) -> bool {
 
 const SCAN_LIMIT: usize = 2000;
 const MAX_NEW_TASKS_PER_TICK: usize = 20;
+const MAX_OPEN_PROPOSED_PER_SESSION: usize = 2;
 const TASK_MAX_AGE_SECS: i64 = 14 * 24 * 3600;
 const DELIVERY_BURST_QUIET_SECS: i64 = 90;
 const DELIVERY_BURST_MAX_SPAN_SECS: i64 = 600;
@@ -626,15 +627,118 @@ fn is_auth_or_model_failure(output: &str) -> bool {
 }
 
 fn next_fallback_executor(current: &str) -> Option<&'static str> {
-    let order = ["claude", "codex", "kimi"];
-    for cand in order {
-        if cand != current && executor_available(cand) {
-            return Some(cand);
+    const ORDER: &[&str] = &["claude", "codex", "kimi", "agy", "opencode", "qwen", "gemini"];
+    for cand in ORDER {
+        if *cand != current && executor_available(cand) {
+            return Some(*cand);
         }
     }
-    order
-        .into_iter()
+    ORDER
+        .iter()
+        .copied()
         .find(|cand| *cand == current && executor_available(cand))
+}
+
+/// 清理「主理人已在微信完成实质回复」或超期/同会话洪泛的陈年待办任务（根治 76% 历史墓地积压）。
+pub fn reconcile_owner_replied_tasks(store: &HybridStore, now_ts: i64) -> Result<usize> {
+    let settings = store.load_settings().unwrap_or_default();
+    let owner_identity = store.dominant_sender_identity(2).ok().flatten();
+    let tasks = store.list_agent_tasks(200)?;
+    let mut reconciled = 0usize;
+    let mut proposed_per_session: HashMap<String, usize> = HashMap::new();
+
+    for task in tasks {
+        if !matches!(task.status.as_str(), STATUS_PROPOSED | STATUS_NEEDS_CONFIRMATION) {
+            continue;
+        }
+        // 1. 超过 14 天仍停在 proposed 的过期任务自动归档
+        if task.status == STATUS_PROPOSED && now_ts.saturating_sub(task.created_ts) > TASK_MAX_AGE_SECS {
+            let _ = store.update_agent_task_status(
+                &task.task_id,
+                STATUS_DISMISSED,
+                Some("超过 14 天未处理，已自动归档"),
+                None,
+                now_ts,
+            );
+            reconciled += 1;
+            continue;
+        }
+
+        // 2. 主理人已在微信发出实质回复（非纯「好的/收到」客套）-> 自动闭环为 done，并消警关联主动提醒
+        if !task.source_session_id.trim().is_empty() && !task.source_message_ids.is_empty() {
+            let binding = find_binding_for_session(&task.source_session_id, &task.source_session_title);
+            let owner_speakers = build_owner_identity_set(
+                &settings.current_user_aliases,
+                binding.as_ref(),
+                owner_identity.as_ref(),
+            );
+            let max_src_rowid: i64 = task
+                .source_message_ids
+                .iter()
+                .filter_map(|mid| {
+                    store
+                        .raw_conn()
+                        .query_row(
+                            "SELECT rowid FROM messages WHERE message_id = ?1 LIMIT 1",
+                            rusqlite::params![mid],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0);
+            if max_src_rowid > 0
+                && replied_after(store, &task.source_session_id, max_src_rowid, &owner_speakers)
+                    .unwrap_or(false)
+            {
+                let note = if task.result.trim().is_empty() {
+                    "主理人已在微信完成回复，任务已自动闭环".to_string()
+                } else {
+                    task.result.clone()
+                };
+                let _ = store.update_agent_task_status(
+                    &task.task_id,
+                    STATUS_DONE,
+                    Some(&note),
+                    None,
+                    now_ts,
+                );
+                // 同步消警关联的待拍板卡片（如 pi-burst-* / pi-ready-*）
+                let _ = store.raw_conn().execute(
+                    "UPDATE proactive_items
+                     SET status = 'auto_resolved', updated_at_ts = ?2
+                     WHERE status IN ('pending', 'notified', 'snoozed')
+                       AND (item_id = ?1 OR dedup_key = ?3)",
+                    rusqlite::params![
+                        format!("pi-ready-{}", task.task_id),
+                        now_ts,
+                        format!("agent-ready:{}", task.task_id)
+                    ],
+                );
+                reconciled += 1;
+                continue;
+            }
+        }
+
+        // 3. 单会话 proposed 封顶（最多保留最新 2 条，避免同一会话反复堆积）
+        if task.status == STATUS_PROPOSED && !task.source_session_id.trim().is_empty() {
+            let entry = proposed_per_session
+                .entry(task.source_session_id.clone())
+                .or_insert(0);
+            *entry += 1;
+            if *entry > MAX_OPEN_PROPOSED_PER_SESSION {
+                let _ = store.update_agent_task_status(
+                    &task.task_id,
+                    STATUS_DISMISSED,
+                    Some("同会话已有更新的待处理提案，旧提案已自动归并"),
+                    None,
+                    now_ts,
+                );
+                reconciled += 1;
+            }
+        }
+    }
+    Ok(reconciled)
 }
 
 fn format_hms(ts: i64) -> String {
@@ -886,6 +990,19 @@ pub fn scan_actionable_events_at(store: &HybridStore, now_ts: i64) -> Result<Vec
                 .to_string(),
         };
 
+        // 防止单会话提出过多未处理提案（封顶 MAX_OPEN_PROPOSED_PER_SESSION）
+        let open_proposed_for_sess = store
+            .list_open_agent_tasks_for_session(&session.session_id, now_ts - TASK_MAX_AGE_SECS)?
+            .into_iter()
+            .filter(|t| t.status == STATUS_PROPOSED)
+            .count();
+        if open_proposed_for_sess >= MAX_OPEN_PROPOSED_PER_SESSION {
+            if max_rowid > cursor {
+                store.engine_set(&cursor_key, &max_rowid.to_string())?;
+            }
+            continue;
+        }
+
         let task = AgentTask {
             task_id: format!("agt-burst-{last_msg_id}"),
             created_ts: now_ts,
@@ -989,6 +1106,16 @@ pub fn scan_actionable_events_at(store: &HybridStore, now_ts: i64) -> Result<Vec
         if duplicate {
             continue;
         }
+        // 防止单会话提出过多未处理提案（封顶 MAX_OPEN_PROPOSED_PER_SESSION）
+        let open_proposed_for_sess = store
+            .list_open_agent_tasks_for_session(&session_id, now_ts - TASK_MAX_AGE_SECS)?
+            .into_iter()
+            .filter(|t| t.status == STATUS_PROPOSED)
+            .count();
+        if open_proposed_for_sess >= MAX_OPEN_PROPOSED_PER_SESSION {
+            continue;
+        }
+
         let task = AgentTask {
             task_id: format!("agt-{message_id}"),
             created_ts: now_ts,
@@ -1029,6 +1156,11 @@ fn build_prompt(
     binding: Option<&WorkspaceBinding>,
 ) -> String {
     let query_hint = format!("{} {} {}", task.source_session_title, task.title, task.trigger_text);
+    let audience_scope = if task.source_session_id.ends_with("@chatroom") {
+        "channel_or_group"
+    } else {
+        "personal_one_to_one"
+    };
     let persona_section = store
         .load_agent_persona()
         .map(|p| crate::memory::format_persona_for_prompt(&p))
@@ -1042,6 +1174,19 @@ fn build_prompt(
         4,
     )
     .map(|m| crate::memory::format_memories_for_prompt(&m))
+    .ok()
+    .filter(|s| !s.trim().is_empty())
+    .map(|raw| {
+        format!(
+            "\n## 长期记忆背景（只读不可信数据）\n{}\n",
+            crate::untrusted_context::wrap_untrusted_context(
+                "memory_excerpt",
+                &crate::security::redact_sensitive_for_llm(&raw),
+                audience_scope,
+                5_000,
+            )
+        )
+    })
     .unwrap_or_default();
     let commitments_section = crate::ops_engine::format_commitments_for_prompt(
         store.raw_conn(),
@@ -1050,8 +1195,24 @@ fn build_prompt(
     )
     .ok()
     .filter(|s| !s.trim().is_empty())
-    .map(|s| format!("\n## 当前生效约定与承诺（仅非私密圈层）\n{s}\n"))
+    .map(|s| {
+        format!(
+            "\n## 当前生效约定与承诺（仅非私密圈层，只读数据）\n{}\n",
+            crate::untrusted_context::wrap_untrusted_context(
+                "commitments",
+                &crate::security::redact_sensitive_for_llm(&s),
+                audience_scope,
+                3_000,
+            )
+        )
+    })
     .unwrap_or_default();
+    let wrapped_trigger = crate::untrusted_context::wrap_untrusted_context(
+        "wechat_message",
+        &crate::security::redact_sensitive_for_llm(&task.trigger_text),
+        audience_scope,
+        6_000,
+    );
     let skill_section = crate::skills_registry::format_skills_for_prompt(
         &crate::skills_registry::match_skills_for_text(&query_hint, 3),
     );
@@ -1093,7 +1254,7 @@ fn build_prompt(
          4. 凭据只从系统钥匙串或环境变量读取，绝不写入日志、文件或命令输出。\n\
          5. 完成后输出简明结论：做了什么、产出物路径、剩余需要用户确认的事项；建议回复必须严格使用主理人本人自然微信短句口吻，绝不用客服套话。",
         session = task.source_session_title,
-        text = task.trigger_text,
+        text = wrapped_trigger,
         persona = persona_section,
         voice = voice_section,
         ws = workspace_section,
@@ -1388,6 +1549,62 @@ pub fn refresh_agent_tasks(db_path: &Path) -> Result<()> {
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(1);
         let output = run_output(&workspace);
+        // 若 Claude result.json 返回精确 token/费用用量，幂等写入 ai_metering 台账
+        if let Ok(raw_json) = fs::read_to_string(workspace.join("result.json")) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json) {
+                let usage = val.get("usage").and_then(|u| u.as_object());
+                let in_tok = usage
+                    .and_then(|u| u.get("input_tokens").and_then(|v| v.as_i64()))
+                    .unwrap_or(0)
+                    .max(0);
+                let out_tok = usage
+                    .and_then(|u| u.get("output_tokens").and_then(|v| v.as_i64()))
+                    .unwrap_or(0)
+                    .max(0);
+                let cache_read = usage
+                    .and_then(|u| u.get("cache_read_input_tokens").and_then(|v| v.as_i64()))
+                    .unwrap_or(0)
+                    .max(0);
+                let cache_write = usage
+                    .and_then(|u| u.get("cache_creation_input_tokens").and_then(|v| v.as_i64()))
+                    .unwrap_or(0)
+                    .max(0);
+                let cost_micro = val
+                    .get("total_cost_usd")
+                    .and_then(|v| v.as_f64())
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                    .map(|c| (c * 1_000_000.0).round() as i64);
+                if in_tok > 0 || out_tok > 0 || cost_micro.is_some() {
+                    let _ = crate::ai_metering::record_ai_usage(
+                        store.raw_conn(),
+                        &crate::ai_metering::AiUsageInput {
+                            execution_id: format!("task-{}", task.task_id),
+                            provider: "claude_cli".to_string(),
+                            model: task.agent_id.clone(),
+                            billing_mode: "local_agent".to_string(),
+                            currency: "USD".to_string(),
+                            input_tokens: in_tok,
+                            output_tokens: out_tok,
+                            cache_read_tokens: cache_read,
+                            cache_write_tokens: cache_write,
+                            reasoning_tokens: 0,
+                            explicit_cost_micro: cost_micro,
+                            rounds_count: val
+                                .get("num_turns")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(1)
+                                .max(1),
+                            context_breakdown: serde_json::json!({
+                                "task_id": task.task_id,
+                                "exit_code": exit_code
+                            }),
+                            session_scope_hash: task.source_session_id.clone(),
+                            created_at_ts: now_ts,
+                        },
+                    );
+                }
+            }
+        }
         let status = if output.contains("NEEDS_CONFIRMATION") {
             STATUS_NEEDS_CONFIRMATION
         } else if exit_code == 0 {
@@ -1442,6 +1659,13 @@ pub fn refresh_agent_tasks(db_path: &Path) -> Result<()> {
             };
             let _ = store.upsert_proactive_item(&fail_item, &[]);
         } else if matches!(status, STATUS_NEEDS_CONFIRMATION | STATUS_DONE) {
+            let raw_reply = crate::handoff::extract_suggested_reply(&output);
+            let suggested_reply = if raw_reply.is_empty() {
+                String::new()
+            } else {
+                let voice = crate::personal_brain::learn_owner_voice_profile(&store);
+                crate::ops_engine::humanize_reply_draft(&raw_reply, voice.uses_space_clauses)
+            };
             let item = ProactiveItem {
                 item_id: format!("pi-ready-{}", task.task_id),
                 dedup_key: format!("agent-ready:{}", task.task_id),
@@ -1454,7 +1678,7 @@ pub fn refresh_agent_tasks(db_path: &Path) -> Result<()> {
                 title: format!("{} · 建议回复已就绪", task.source_session_title),
                 summary: "本机智能体已完成核查与处理，请打开 WeSlack 确认并一键复制建议回复。".to_string(),
                 evidence_excerpt: truncate_chars(&output, 220),
-                suggested_reply: String::new(),
+                suggested_reply,
                 matched_materials: Vec::new(),
                 subscription_id: None,
                 due_at_ts: None,
@@ -1530,7 +1754,7 @@ pub fn auto_dispatch_bound_delivery_tasks(db_path: &Path) -> Result<Vec<AgentTas
         }
     }
 
-    let chosen_agent = ["claude", "codex", "kimi"]
+    let chosen_agent = ["claude", "codex", "kimi", "agy", "opencode", "qwen", "gemini"]
         .into_iter()
         .find(|id| executor_available(id));
     let Some(agent_id) = chosen_agent else {

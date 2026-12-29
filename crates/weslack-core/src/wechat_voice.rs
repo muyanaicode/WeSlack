@@ -15,10 +15,96 @@ use crate::vault_adapter::resolve_decrypted_vault_dir;
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const MAX_VOICE_BYTES: usize = 25 * 1024 * 1024;
+const DEFAULT_ASR_TIMEOUT_SECS: u64 = 45;
+const MACOS_ASR_TCC_COOLDOWN: Duration = Duration::from_secs(300);
+
+fn macos_asr_tcc_denied_cache() -> &'static Mutex<Option<Instant>> {
+    static CACHE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn mark_macos_asr_tcc_denied() {
+    if let Ok(mut guard) = macos_asr_tcc_denied_cache().lock() {
+        *guard = Some(Instant::now());
+    }
+}
+
+fn is_macos_asr_tcc_recently_denied() -> bool {
+    macos_asr_tcc_denied_cache()
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|ts| ts.elapsed() < MACOS_ASR_TCC_COOLDOWN)
+        .unwrap_or(false)
+}
+
+fn asr_timeout() -> Duration {
+    let secs = std::env::var("WESLACK_ASR_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ASR_TIMEOUT_SECS)
+        .clamp(3, 180);
+    Duration::from_secs(secs)
+}
+
+/// 带硬超时与并发管道读取的子进程执行，杜绝 ASR 引擎挂死阻塞后台守护线程。
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "离线语音转写进程超时",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -470,7 +556,7 @@ fn ensure_macos_asr_helper() -> Option<PathBuf> {
     }
 }
 
-/// 100% 本机离线语音转文字（绝不将音频上传至任何外部服务器）。
+/// 100% 本机离线语音转文字（绝不将音频上传至任何外部服务器，所有子进程受有界超时保护）。
 pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
     let wav_bytes = read_file_capped(wav_path, MAX_VOICE_BYTES, true)?;
     if sniff_media_ext(&wav_bytes) != MediaSniffKind::Wav {
@@ -479,13 +565,14 @@ pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
             wav_path.display()
         )));
     }
+    let timeout = asr_timeout();
     // 1. 显式环境变量覆盖（测试与自定义离线引擎）
     if let Ok(custom) = std::env::var("WESLACK_VOICE_ASR_CMD") {
         let bin = custom.trim();
         if !bin.is_empty() {
-            let output = Command::new(bin)
-                .arg(wav_path)
-                .output()
+            let mut cmd = Command::new(bin);
+            cmd.arg(wav_path);
+            let output = run_command_with_timeout(&mut cmd, timeout)
                 .map_err(|e| WeSlackError::StorageIo(format!("启动本机语音转写命令失败: {}", e)))?;
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -515,15 +602,14 @@ pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
             if bin.starts_with('/') && !Path::new(bin).is_file() {
                 continue;
             }
-            if let Ok(output) = Command::new(bin)
-                .args([
-                    &format!("--tokens={}", tokens_file.to_string_lossy()),
-                    &format!("--sense-voice-model={}", model_file.to_string_lossy()),
-                    "--sense-voice-use-itn=1",
-                    &wav_path.to_string_lossy(),
-                ])
-                .output()
-            {
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                &format!("--tokens={}", tokens_file.to_string_lossy()),
+                &format!("--sense-voice-model={}", model_file.to_string_lossy()),
+                "--sense-voice-use-itn=1",
+                &wav_path.to_string_lossy(),
+            ]);
+            if let Ok(output) = run_command_with_timeout(&mut cmd, timeout) {
                 if output.status.success() {
                     let combined = format!(
                         "{}\n{}",
@@ -558,20 +644,19 @@ pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
             let Some(out_dir) = wav_path.parent() else {
                 continue;
             };
-            if let Ok(output) = Command::new(bin)
-                .args([
-                    &wav_path.to_string_lossy(),
-                    "--model",
-                    &mlx_dir.to_string_lossy(),
-                    "--language",
-                    "zh",
-                    "--output-format",
-                    "txt",
-                    "--output-dir",
-                    &out_dir.to_string_lossy(),
-                ])
-                .output()
-            {
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                &wav_path.to_string_lossy(),
+                "--model",
+                &mlx_dir.to_string_lossy(),
+                "--language",
+                "zh",
+                "--output-format",
+                "txt",
+                "--output-dir",
+                &out_dir.to_string_lossy(),
+            ]);
+            if let Ok(output) = run_command_with_timeout(&mut cmd, timeout) {
                 if output.status.success() {
                     let txt_path = wav_path.with_extension("txt");
                     if let Ok(raw) = fs::read_to_string(&txt_path) {
@@ -597,19 +682,18 @@ pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
             if bin.starts_with('/') && !Path::new(bin).is_file() {
                 continue;
             }
-            if let Ok(output) = Command::new(bin)
-                .args([
-                    "-m",
-                    &model_path.to_string_lossy(),
-                    "-l",
-                    "zh",
-                    "-nt",
-                    "-np",
-                    "-f",
-                    &wav_path.to_string_lossy(),
-                ])
-                .output()
-            {
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                "-m",
+                &model_path.to_string_lossy(),
+                "-l",
+                "zh",
+                "-nt",
+                "-np",
+                "-f",
+                &wav_path.to_string_lossy(),
+            ]);
+            if let Ok(output) = run_command_with_timeout(&mut cmd, timeout) {
                 if output.status.success() {
                     let text = String::from_utf8_lossy(&output.stdout)
                         .lines()
@@ -625,14 +709,20 @@ pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
         }
     }
 
-    // 5. macOS 原生端侧 SFSpeechRecognizer 辅助工具（按需编译安装至 ~/.weslack/bin/weslack-asr-macos）
+    // 5. macOS 原生端侧 SFSpeechRecognizer 辅助工具（缓存 TCC 拒绝态 5 分钟避免反复刷失败）
     #[cfg(target_os = "macos")]
-    if let Some(mac_asr) = ensure_macos_asr_helper() {
-        if let Ok(output) = Command::new(&mac_asr).arg(wav_path).arg("zh-CN").output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !text.is_empty() {
-                    return Ok((text, "macos-ondevice-speech".to_string()));
+    if !is_macos_asr_tcc_recently_denied() {
+        if let Some(mac_asr) = ensure_macos_asr_helper() {
+            let mut cmd = Command::new(&mac_asr);
+            cmd.arg(wav_path).arg("zh-CN");
+            if let Ok(output) = run_command_with_timeout(&mut cmd, timeout) {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !text.is_empty() {
+                        return Ok((text, "macos-ondevice-speech".to_string()));
+                    }
+                } else if matches!(output.status.code(), Some(4) | Some(5)) {
+                    mark_macos_asr_tcc_denied();
                 }
             }
         }
@@ -646,22 +736,21 @@ pub fn run_offline_asr(wav_path: &Path) -> Result<(String, String)> {
         let Some(out_dir) = wav_path.parent() else {
             continue;
         };
-        if let Ok(output) = Command::new(bin)
-            .args([
-                &wav_path.to_string_lossy(),
-                "--model",
-                "small",
-                "--language",
-                "zh",
-                "--fp16",
-                "False",
-                "--output_format",
-                "txt",
-                "--output_dir",
-                &out_dir.to_string_lossy(),
-            ])
-            .output()
-        {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            &wav_path.to_string_lossy(),
+            "--model",
+            "small",
+            "--language",
+            "zh",
+            "--fp16",
+            "False",
+            "--output_format",
+            "txt",
+            "--output_dir",
+            &out_dir.to_string_lossy(),
+        ]);
+        if let Ok(output) = run_command_with_timeout(&mut cmd, timeout) {
             if output.status.success() {
                 let txt_path = wav_path.with_extension("txt");
                 if let Ok(raw) = fs::read_to_string(&txt_path) {
@@ -712,15 +801,17 @@ pub fn has_fast_offline_asr() -> bool {
     {
         return true;
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if PathBuf::from(home).join(".weslack/bin/weslack-asr-macos").is_file() {
-            return true;
+    if !is_macos_asr_tcc_recently_denied() {
+        if let Ok(home) = std::env::var("HOME") {
+            if PathBuf::from(home).join(".weslack/bin/weslack-asr-macos").is_file() {
+                return true;
+            }
         }
     }
     false
 }
 
-/// 对单条已授权白名单会话的语音消息执行本机离线提取、解码、转写与检索索引回写。
+/// 对单条已授权白名单会话的语音消息执行本机离线提取、解码、转写与检索索引回写（带退避记录）。
 pub fn transcribe_voice_message(
     store: &HybridStore,
     message_id: &str,
@@ -744,11 +835,39 @@ pub fn transcribe_voice_message(
         }
     }
 
-    let dec_dir = resolve_decrypted_vault_dir(None).ok_or_else(|| {
-        WeSlackError::VaultUnavailable("未找到本机 wechat-local-vault 解密目录".to_string())
-    })?;
+    let now = now_secs();
+    let dec_dir = match resolve_decrypted_vault_dir(None) {
+        Some(d) => d,
+        None => {
+            let err = WeSlackError::VaultUnavailable(
+                "未找到本机 wechat-local-vault 解密目录".to_string(),
+            );
+            let _ = crate::wechat_ocr::record_media_attempt_outcome(
+                store.raw_conn(),
+                message_id,
+                "voice",
+                "retry",
+                &err.to_string(),
+                now,
+            );
+            return Err(err);
+        }
+    };
 
-    let blob = load_voice_blob(&dec_dir, &msg.session_id, &msg.message_id, msg.timestamp)?;
+    let blob = match load_voice_blob(&dec_dir, &msg.session_id, &msg.message_id, msg.timestamp) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = crate::wechat_ocr::record_media_attempt_outcome(
+                store.raw_conn(),
+                message_id,
+                "voice",
+                "retry",
+                &err.to_string(),
+                now,
+            );
+            return Err(err);
+        }
+    };
 
     let voice_dir = store
         .db_path()
@@ -758,9 +877,35 @@ pub fn transcribe_voice_message(
         .join("media/voice");
     ensure_secure_data_dir(&voice_dir)?;
     let wav_path = voice_dir.join(format!("{}.wav", sha256_short(&msg.message_id)));
-    let duration_ms = decode_blob_to_wav(&blob, &wav_path)?;
+    let duration_ms = match decode_blob_to_wav(&blob, &wav_path) {
+        Ok(ms) => ms,
+        Err(err) => {
+            let _ = crate::wechat_ocr::record_media_attempt_outcome(
+                store.raw_conn(),
+                message_id,
+                "voice",
+                "retry",
+                &err.to_string(),
+                now,
+            );
+            return Err(err);
+        }
+    };
 
-    let (transcript, engine) = run_offline_asr(&wav_path)?;
+    let (transcript, engine) = match run_offline_asr(&wav_path) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = crate::wechat_ocr::record_media_attempt_outcome(
+                store.raw_conn(),
+                message_id,
+                "voice",
+                "retry",
+                &err.to_string(),
+                now,
+            );
+            return Err(err);
+        }
+    };
     let rec = VoiceTranscriptRecord {
         message_id: msg.message_id.clone(),
         session_id: msg.session_id.clone(),
@@ -768,11 +913,49 @@ pub fn transcribe_voice_message(
         wav_path: wav_path.to_string_lossy().to_string(),
         transcript,
         engine,
-        created_ts: now_secs(),
+        created_ts: now,
     };
     store.upsert_voice_transcript(&rec)?;
+    let _ = crate::wechat_ocr::record_media_attempt_outcome(
+        store.raw_conn(),
+        message_id,
+        "voice",
+        "done",
+        "",
+        now,
+    );
     let updated_msg = store.get_message_by_id(message_id)?.unwrap_or(msg);
     Ok((rec, updated_msg))
+}
+
+/// 带指数退避的后台批量语音转写（供 daemon tick 调用，防止未下载音频饿死队列）。
+pub fn process_recent_untranscribed_voices_with_backoff(
+    store: &HybridStore,
+    since_ts: i64,
+    limit: usize,
+    now_ts: i64,
+) -> Result<Vec<(VoiceTranscriptRecord, NormalizedMessage)>> {
+    let _ = crate::wechat_ocr::ensure_perception_backoff_schema(store.raw_conn());
+    let cap = limit.clamp(1, 10);
+    let candidates = store.list_recent_priority_untranscribed_voices(since_ts, (cap * 4).min(20))?;
+    let mut processed = Vec::new();
+    for vmsg in candidates {
+        if processed.len() >= cap {
+            break;
+        }
+        if crate::wechat_ocr::should_skip_media_attempt(
+            store.raw_conn(),
+            &vmsg.message_id,
+            "voice",
+            now_ts,
+        ) {
+            continue;
+        }
+        if let Ok(pair) = transcribe_voice_message(store, &vmsg.message_id) {
+            processed.push(pair);
+        }
+    }
+    Ok(processed)
 }
 
 /// 批量转写指定白名单会话（或全库白名单）中尚未转写的最近语音消息。

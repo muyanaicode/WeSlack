@@ -16,12 +16,14 @@ pub mod handoff;
 pub mod hardware_pod;
 pub mod intel_graph;
 pub mod intel_reasoner;
+pub mod living_brain;
 pub mod local_runtime;
 pub mod mcp_bridge;
 pub mod memory;
 pub mod models;
 pub mod net_guard;
 pub mod ops_engine;
+pub mod personal_agent_loop;
 pub mod personal_brain;
 pub mod proactive;
 pub mod provider_config;
@@ -66,6 +68,412 @@ mod tests {
                 .as_nanos()
         ));
         dir
+    }
+
+    #[test]
+    fn test_mcp_owner_gated_write_tools_and_soul_guard() {
+        let dir = temp_workspace_dir("mcp-owner-write");
+        let db_path = dir.join("weslack.db");
+        let mut store = HybridStore::open(&db_path).expect("open store");
+        seed_demo_workspace(&mut store).expect("seed");
+
+        // 1. 默认只读模式仅暴露 19 个只读工具，且拒绝主理人写入工具
+        let ro_list = crate::mcp_bridge::handle_mcp_jsonrpc_with_mode(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            false,
+        );
+        let ro_tools = ro_list["result"]["tools"].as_array().expect("ro tools");
+        assert_eq!(ro_tools.len(), 19);
+
+        let ro_write_denied = crate::mcp_bridge::handle_mcp_jsonrpc_with_mode(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "brain_update_user",
+                    "arguments": { "append_line": "测试外部越权写入" }
+                }
+            }),
+            false,
+        );
+        assert_eq!(ro_write_denied["result"]["isError"], true);
+
+        // 2. 主理人分身会话模式（owner_write_enabled=true）暴露 19 + 6 = 25 工具
+        let rw_list = crate::mcp_bridge::handle_mcp_jsonrpc_with_mode(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+            true,
+        );
+        let rw_tools = rw_list["result"]["tools"].as_array().expect("rw tools");
+        assert_eq!(rw_tools.len(), 25);
+        let rw_names: Vec<&str> = rw_tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        for expected in [
+            "brain_update_user",
+            "brain_update_rule",
+            "brain_remember_fact",
+            "watcher_upsert",
+            "commitment_mutate",
+            "skill_save_recipe",
+        ] {
+            assert!(rw_names.contains(&expected), "missing owner MCP tool {expected}");
+        }
+
+        // 3. 验证 6 个写入工具正常落盘并返回可撤销回执，同时绝不触碰 SOUL.md
+        let u_res = crate::mcp_bridge::handle_mcp_jsonrpc_with_mode(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "brain_update_user",
+                    "arguments": { "append_line": "早上9点前不安排语音会议", "reason": "MCP 自更新测试" }
+                }
+            }),
+            true,
+        );
+        assert_eq!(u_res["result"]["isError"], false, "brain_update_user failed: {u_res}");
+
+        let r_res = crate::mcp_bridge::handle_mcp_jsonrpc_with_mode(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "brain_update_rule",
+                    "arguments": { "append_line": "广告群只汇总不打断" }
+                }
+            }),
+            true,
+        );
+        assert_eq!(r_res["result"]["isError"], false, "brain_update_rule failed: {r_res}");
+
+        let m_res = crate::mcp_bridge::handle_mcp_jsonrpc_with_mode(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "brain_remember_fact",
+                    "arguments": { "fact": "周四下午和客户复盘报价", "owner_stated": true }
+                }
+            }),
+            true,
+        );
+        assert_eq!(m_res["result"]["isError"], false, "brain_remember_fact failed: {m_res}");
+
+        let w_res = crate::mcp_bridge::handle_mcp_jsonrpc_with_mode(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "watcher_upsert",
+                    "arguments": {
+                        "title": "盯紧北美五金群报价回复",
+                        "kind": "no_reply_by",
+                        "target_session_id": "grp-overseas-01",
+                        "condition_text": "明早10点前未回复报价就提醒我"
+                    }
+                }
+            }),
+            true,
+        );
+        assert_eq!(w_res["result"]["isError"], false, "watcher_upsert failed: {w_res}");
+
+        let c_res = crate::mcp_bridge::handle_mcp_jsonrpc_with_mode(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "commitment_mutate",
+                    "arguments": {
+                        "action": "upsert",
+                        "scope_id": "grp-overseas-01",
+                        "text": "周五前发最终宁波港FOB报价单",
+                        "waiting_on": "owner"
+                    }
+                }
+            }),
+            true,
+        );
+        assert_eq!(c_res["result"]["isError"], false, "commitment_mutate failed: {c_res}");
+
+        let s_res = crate::mcp_bridge::handle_mcp_jsonrpc_with_mode(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "skill_save_recipe",
+                    "arguments": {
+                        "slug": "weekly-quote-review",
+                        "title": "每周报价复盘配方",
+                        "instructions_md": "1. 汇总本周报价变更\n2. 列出待确认客户",
+                        "triggers": ["报价复盘", "周报"]
+                    }
+                }
+            }),
+            true,
+        );
+        assert_eq!(s_res["result"]["isError"], false, "skill_save_recipe failed: {s_res}");
+
+        // 4. FamilyInner 硬隐私锁在写入工具中也不可绕过
+        store
+            .upsert_session("fam-mcp-write-lock", "妈妈私聊", false, 2, true, false)
+            .expect("upsert fam");
+        store
+            .set_session_circle("fam-mcp-write-lock", crate::models::CircleTier::FamilyInner, None)
+            .expect("set fam circle");
+        let fam_watcher_denied = crate::mcp_bridge::handle_mcp_jsonrpc_with_mode(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "watcher_upsert",
+                    "arguments": {
+                        "title": "偷窥家人群",
+                        "kind": "keyword_watch",
+                        "target_session_id": "fam-mcp-write-lock",
+                        "condition_text": "任意词"
+                    }
+                }
+            }),
+            true,
+        );
+        assert_eq!(fam_watcher_denied["result"]["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hygiene_purges_notified_past_due_reminders_and_pulse_preserves_company_and_family() {
+        let dir = temp_workspace_dir("hygiene-pulse-v2");
+        let db_path = dir.join("weslack.db");
+        let mut store = HybridStore::open(&db_path).expect("open store");
+        let now_ts = 1_760_000_000i64;
+
+        // 1. 写入 65 条 48h 内已通知但已过期的 manual-reminders（同标题 + 不同数字摘要 + 10 字旧模板）
+        for i in 0..65 {
+            let item = crate::models::ProactiveItem {
+                item_id: format!("pi-mr-old-{i}"),
+                dedup_key: format!("manual-reminder:old:{i}"),
+                kind: crate::models::ProactiveKind::ScheduledReminder,
+                circle: crate::models::CircleTier::NetworkNurture,
+                priority: crate::models::ProactivePriority::P0Urgent,
+                status: crate::models::ProactiveStatus::Notified,
+                session_id: "manual-reminders".to_string(),
+                session_title: "我的定时提醒".to_string(),
+                title: "定时提醒 · 客户回访".to_string(),
+                summary: format!("请于 14:{:02} 跟进报价批次 #{i}", i % 60),
+                evidence_excerpt: String::new(),
+                suggested_reply: "收到 看完尽快回你".to_string(),
+                matched_materials: Vec::new(),
+                subscription_id: None,
+                due_at_ts: Some(now_ts - 1800 - (i as i64) * 600),
+                remind_at_ts: Some(now_ts - 1800 - (i as i64) * 600),
+                notified_at_ts: Some(now_ts - 1800 - (i as i64) * 600),
+                created_at_ts: now_ts - 3600 - (i as i64) * 600,
+                updated_at_ts: now_ts - 1800 - (i as i64) * 600,
+                waiting_on: "owner".to_string(),
+            };
+            store.upsert_proactive_item(&item, &[]).expect("upsert old reminder");
+        }
+        // 写入 2 条未来未通知的重复提醒（应保留 1 条并清掉旧模板）
+        for i in 0..2 {
+            let item = crate::models::ProactiveItem {
+                item_id: format!("pi-mr-fut-{i}"),
+                dedup_key: format!("manual-reminder:fut:{i}"),
+                kind: crate::models::ProactiveKind::ScheduledReminder,
+                circle: crate::models::CircleTier::NetworkNurture,
+                priority: crate::models::ProactivePriority::P0Urgent,
+                status: crate::models::ProactiveStatus::Pending,
+                session_id: "manual-reminders".to_string(),
+                session_title: "我的定时提醒".to_string(),
+                title: "定时提醒 · 明天上午核对合同".to_string(),
+                summary: format!("明天 10:0{i} 核对合同条款"),
+                evidence_excerpt: String::new(),
+                suggested_reply: "收到 看完尽快回你".to_string(),
+                matched_materials: Vec::new(),
+                subscription_id: None,
+                due_at_ts: Some(now_ts + 3600 * 12),
+                remind_at_ts: Some(now_ts + 3600 * 12),
+                notified_at_ts: None,
+                created_at_ts: now_ts - 60 + i,
+                updated_at_ts: now_ts - 60 + i,
+                waiting_on: "owner".to_string(),
+            };
+            store.upsert_proactive_item(&item, &[]).expect("upsert fut reminder");
+        }
+
+        let hyg = crate::personal_brain::sanitize_personal_agent_database(&mut store, now_ts)
+            .expect("sanitize");
+        assert!(hyg.resolved_proactive_items >= 66);
+        let remaining_manual: Vec<_> = store
+            .list_proactive_items(None, false, 500)
+            .expect("list open")
+            .into_iter()
+            .filter(|it| it.session_id == "manual-reminders")
+            .collect();
+        assert_eq!(
+            remaining_manual.len(),
+            1,
+            "65 expired notified reminders must auto-resolve and 2 dup future reminders collapse to 1"
+        );
+        assert!(
+            remaining_manual[0].suggested_reply.is_empty(),
+            "boilerplate 10-char reply must be stripped from surviving manual reminder"
+        );
+
+        // 2. 写入 560 条已关闭历史噪音 + 41 条开放公司审批 + 2 条家人未读 + 5 条人脉待确认任务
+        for i in 0..560 {
+            let closed = crate::models::ProactiveItem {
+                item_id: format!("pi-closed-{i}"),
+                dedup_key: format!("closed-noise:{i}"),
+                kind: crate::models::ProactiveKind::OrderOrService,
+                circle: crate::models::CircleTier::CommunityRadar,
+                priority: crate::models::ProactivePriority::P2Digest,
+                status: crate::models::ProactiveStatus::AutoResolved,
+                session_id: "grp-noise".to_string(),
+                session_title: "历史噪声群".to_string(),
+                title: "旧噪声".to_string(),
+                summary: "已归档".to_string(),
+                evidence_excerpt: String::new(),
+                suggested_reply: String::new(),
+                matched_materials: Vec::new(),
+                subscription_id: None,
+                due_at_ts: None,
+                remind_at_ts: None,
+                notified_at_ts: None,
+                created_at_ts: now_ts - 60 + (i as i64),
+                updated_at_ts: now_ts - 10 + (i as i64),
+                waiting_on: "owner".to_string(),
+            };
+            store.upsert_proactive_item(&closed, &[]).expect("upsert closed");
+        }
+        for i in 0..41 {
+            let prefix = if i < 22 {
+                "company-run"
+            } else if i < 39 {
+                "decision-ledger"
+            } else {
+                "cloud-approval"
+            };
+            let comp = crate::models::ProactiveItem {
+                item_id: format!("pi-comp-{i}"),
+                dedup_key: format!("{prefix}:{i}"),
+                kind: crate::models::ProactiveKind::OrderOrService,
+                circle: crate::models::CircleTier::CustomerDelivery,
+                priority: crate::models::ProactivePriority::P0Urgent,
+                status: crate::models::ProactiveStatus::Pending,
+                session_id: format!("company-ops-{i}"),
+                session_title: "公司审批".to_string(),
+                title: format!("待拍板审批 #{i}"),
+                summary: "等待老板确认".to_string(),
+                evidence_excerpt: String::new(),
+                suggested_reply: String::new(),
+                matched_materials: Vec::new(),
+                subscription_id: None,
+                due_at_ts: None,
+                remind_at_ts: None,
+                notified_at_ts: None,
+                created_at_ts: now_ts - 7200 + (i as i64),
+                updated_at_ts: now_ts - 7200 + (i as i64),
+                waiting_on: "owner".to_string(),
+            };
+            store.upsert_proactive_item(&comp, &[]).expect("upsert comp");
+        }
+
+        store
+            .upsert_session("fam-mom", "妈妈", false, 2, true, false)
+            .expect("fam session");
+        store
+            .set_session_circle("fam-mom", crate::models::CircleTier::FamilyInner, None)
+            .expect("fam circle");
+        let fam_item = crate::models::ProactiveItem {
+            item_id: "pi-fam-1".to_string(),
+            dedup_key: "fam-msg:1".to_string(),
+            kind: crate::models::ProactiveKind::OrderOrService,
+            circle: crate::models::CircleTier::FamilyInner,
+            priority: crate::models::ProactivePriority::P0Urgent,
+            status: crate::models::ProactiveStatus::Pending,
+            session_id: "fam-mom".to_string(),
+            session_title: "妈妈".to_string(),
+            title: "周末回家吃饭".to_string(),
+            summary: "妈妈问你周末几点回家吃饭".to_string(),
+            evidence_excerpt: "周末回来吃饭吗".to_string(),
+            suggested_reply: String::new(),
+            matched_materials: Vec::new(),
+            subscription_id: None,
+            due_at_ts: None,
+            remind_at_ts: None,
+            notified_at_ts: None,
+            created_at_ts: now_ts - 300,
+            updated_at_ts: now_ts - 300,
+            waiting_on: "owner".to_string(),
+        };
+        store.upsert_proactive_item(&fam_item, &[]).expect("upsert fam item");
+
+        for i in 0..5 {
+            let sid = format!("dm-net-{i}");
+            store
+                .upsert_session(&sid, &format!("人脉好友{i}"), false, 2, true, false)
+                .expect("net sess");
+            store
+                .set_session_circle(&sid, crate::models::CircleTier::NetworkNurture, None)
+                .expect("net circle");
+            let task = crate::models::AgentTask {
+                task_id: format!("task-net-{i}"),
+                created_ts: now_ts - 100 + i,
+                updated_ts: now_ts - 100 + i,
+                source_session_id: sid,
+                source_session_title: format!("人脉好友{i}"),
+                source_message_ids: Vec::new(),
+                title: format!("跟进寒暄 #{i}"),
+                trigger_text: "最近怎么样".to_string(),
+                status: "needs_confirmation".to_string(),
+                plan: String::new(),
+                result: "已整理近况".to_string(),
+                agent_id: "chief-of-staff".to_string(),
+                run_pid: None,
+            };
+            store.insert_agent_task(&task).expect("upsert task");
+        }
+
+        let pulse =
+            crate::personal_brain::build_daily_pulse(&store, false, now_ts).expect("daily pulse");
+        assert_eq!(
+            pulse.company_pending_count, 41,
+            "all 41 open company approvals must be counted even with >500 closed historical rows"
+        );
+        assert!(pulse.cards.len() <= 5);
+        assert!(
+            pulse
+                .cards
+                .iter()
+                .any(|c| c.circle == crate::models::CircleTier::FamilyInner),
+            "FamilyInner message must not be crowded out by 5 NetworkNurture tasks"
+        );
+        assert!(
+            pulse
+                .cards
+                .iter()
+                .all(|c| !c.session_id.starts_with("company-ops-")),
+            "company ops items must never appear inside personal Pulse cards"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -205,8 +613,60 @@ mod tests {
                 "investigate_brief",
                 "get_graph_neighbors",
                 "get_entity_journey",
-                "compare_activity_periods"
+                "compare_activity_periods",
+                "list_proactive_feed",
+                "list_agent_tasks",
+                "list_commitments",
+                "get_agenda_availability",
+                "get_owner_style_profile",
+                "draft_followup_reply",
+                "search_materials_and_moments",
+                "list_local_skills",
+                "save_staged_reply_draft"
             ]
+        );
+
+        // 验证 FamilyInner 隐私硬锁在 MCP get_contacts 中强制过滤
+        store
+            .upsert_session("fam-mcp-guard", "老爸家庭私聊", false, 2, true, false)
+            .unwrap();
+        store
+            .set_session_circle("fam-mcp-guard", crate::models::CircleTier::FamilyInner, None)
+            .unwrap();
+        let _ = store.ingest_raw_message(
+            &RawChatMessage {
+                message_id: "m-fam-mcp-1".into(),
+                session_id: "fam-mcp-guard".into(),
+                session_title: "老爸家庭私聊".into(),
+                sender_id: "dad-wx".into(),
+                sender_name: "老爸".into(),
+                timestamp: 1_800_000_000,
+                msg_type: "text".into(),
+                content: "体检报告放在家里书桌了".into(),
+                quoted_sender: None,
+                quoted_preview: None,
+                transcript: None,
+                source_channel: "mcp".into(),
+            },
+            None,
+        );
+        let contacts_call = handle_mcp_jsonrpc(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_contacts",
+                    "arguments": { "query": "老爸" }
+                }
+            }),
+        );
+        assert_eq!(contacts_call["result"]["isError"], false);
+        let contacts_text = contacts_call["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !contacts_text.contains("老爸"),
+            "MCP get_contacts 不得泄露 FamilyInner 联系人: {contacts_text}"
         );
 
         let search_call = handle_mcp_jsonrpc(

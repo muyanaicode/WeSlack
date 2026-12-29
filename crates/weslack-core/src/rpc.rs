@@ -284,7 +284,32 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
         })),
         "agent_task_dismiss" => {
             let task_id = req_str(params, "task_id")?;
+            let existing_task = store.get_agent_task(&task_id).ok().flatten();
             dismiss_agent_task(db_path, &task_id)?;
+            if let Some(task) = existing_task {
+                let now_ts = chrono::Utc::now().timestamp();
+                let circle = store
+                    .get_session(&task.source_session_id)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.circle)
+                    .unwrap_or(CircleTier::CustomerDelivery);
+                let sender = extract_sender_hint_from_excerpt(&task.trigger_text);
+                let _ = crate::ops_engine::record_feedback_event(
+                    store.raw_conn(),
+                    "dismiss",
+                    "agent_task",
+                    &task.task_id,
+                    &task.source_session_id,
+                    "order_or_service",
+                    circle.as_str(),
+                    &sender,
+                    &task.title,
+                    "",
+                    "",
+                    now_ts,
+                );
+            }
             Ok(json!({ "tasks": store.list_agent_tasks(30)? }))
         }
         "agent_task_complete" => {
@@ -1313,6 +1338,31 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     )))
                 }
             };
+            let is_external_approval = dedup_key
+                .as_deref()
+                .map(|d| {
+                    d.starts_with("company-run:")
+                        || d.starts_with("cloud-approval:")
+                        || d.starts_with("decision-ledger:")
+                })
+                .unwrap_or(false);
+            if !is_external_approval && matches!(action.as_str(), "dismiss" | "snooze") {
+                let sender = extract_sender_hint_from_excerpt(&updated.evidence_excerpt);
+                let _ = crate::ops_engine::record_feedback_event(
+                    store.raw_conn(),
+                    action.as_str(),
+                    "proactive_item",
+                    &updated.item_id,
+                    &updated.session_id,
+                    updated.kind.as_str(),
+                    updated.circle.as_str(),
+                    &sender,
+                    &updated.title,
+                    &updated.suggested_reply,
+                    "",
+                    now_ts,
+                );
+            }
             Ok(json!({
                 "item": updated,
                 "items": store.list_proactive_items(None, false, 60)?,
@@ -2151,7 +2201,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 source_count: prev.source_count.max(1),
                 updated_ts: now_ts,
             };
-            let saved = store.upsert_memory_profile(&profile, false)?;
+            let saved = crate::memory::upsert_memory_profile_guarded(&store, &profile, false)?;
             let memories_raw = store.list_memory_profiles(None, "", true, 80)?;
             let memories: Vec<Value> =
                 crate::memory::enrich_memory_profiles_batch(&store, &memories_raw);
@@ -2224,12 +2274,73 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("copy_reply");
             let text = params.get("text").and_then(|v| v.as_str());
-            let file_path = params.get("file_path").and_then(|v| v.as_str());
+            let session_id = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut file_paths: Vec<String> = params
+                .get("file_paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(single) = params
+                .get("file_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !file_paths.iter().any(|p| p == single) {
+                    file_paths.push(single.to_string());
+                }
+            }
             let activate_wechat = params
                 .get("activate_wechat")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let staged = crate::handoff::stage_agent_handoff(mode, text, file_path, activate_wechat)?;
+            let now_ts = chrono::Utc::now().timestamp();
+            if let (Some(sid), Some(staged_body)) = (session_id, text.map(str::trim).filter(|s| !s.is_empty())) {
+                if matches!(mode, "copy_reply" | "bundle_handoff") {
+                    let baseline = find_reply_baseline_for_session(&store, sid);
+                    let circle = store
+                        .get_session(sid)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.circle)
+                        .unwrap_or(CircleTier::CustomerDelivery);
+                    let (fb_action, orig) = match baseline.as_deref() {
+                        Some(orig) if orig.trim() != staged_body => ("draft_edit", orig.trim()),
+                        Some(orig) => ("handoff_copied", orig.trim()),
+                        None => ("handoff_copied", ""),
+                    };
+                    let _ = crate::ops_engine::record_feedback_event(
+                        store.raw_conn(),
+                        fb_action,
+                        "handoff",
+                        sid,
+                        sid,
+                        "",
+                        circle.as_str(),
+                        "",
+                        "",
+                        orig,
+                        staged_body,
+                        now_ts,
+                    );
+                }
+            }
+            let staged = crate::handoff::stage_agent_handoff_multi(
+                Some(db_path),
+                session_id,
+                mode,
+                text,
+                &file_paths,
+                activate_wechat,
+            )?;
             Ok(json!({ "staged": staged }))
         }
         "provider_presets" => Ok(json!({ "presets": list_provider_presets() })),
@@ -2650,6 +2761,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("manual");
             let now_ts = chrono::Utc::now().timestamp();
+            let baseline = find_reply_baseline_for_session(&store, &sid);
             let draft = crate::ops_engine::save_session_draft(
                 store.raw_conn(),
                 &sid,
@@ -2657,6 +2769,33 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 source_kind,
                 now_ts,
             )?;
+            let trimmed_new = draft_text.trim();
+            if source_kind == "manual" && !trimmed_new.is_empty() {
+                if let Some(orig) = baseline.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if orig != trimmed_new {
+                        let circle = store
+                            .get_session(&sid)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.circle)
+                            .unwrap_or(CircleTier::CustomerDelivery);
+                        let _ = crate::ops_engine::record_feedback_event(
+                            store.raw_conn(),
+                            "draft_edit",
+                            "session_draft",
+                            &sid,
+                            &sid,
+                            "",
+                            circle.as_str(),
+                            "",
+                            "",
+                            orig,
+                            trimmed_new,
+                            now_ts,
+                        );
+                    }
+                }
+            }
             Ok(json!({ "draft": draft }))
         }
         "session_draft_clear" => {
@@ -2936,8 +3075,288 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 crate::ai_metering::get_ai_usage_summary(store.raw_conn(), 30, now_ts)?;
             Ok(json!({ "saved": true, "summary": summary }))
         }
+        "commitments_radar" => {
+            let include_fulfilled_today = params
+                .get("include_fulfilled_today")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let include_family = params
+                .get("include_family")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let now_ts = chrono::Utc::now().timestamp();
+            crate::ops_engine::get_commitments_radar(
+                &store,
+                include_fulfilled_today,
+                include_family,
+                now_ts,
+            )
+        }
+        "get_daily_rhythm_brief" => {
+            let mode = params
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto");
+            let include_family_local = params
+                .get("include_family_local")
+                .or_else(|| params.get("include_family"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let force_refresh = params
+                .get("force_refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let now_ts = chrono::Utc::now().timestamp();
+            let brief = crate::memory::build_daily_rhythm_brief(
+                &store,
+                mode,
+                now_ts,
+                include_family_local,
+                force_refresh,
+            )?;
+            Ok(serde_json::to_value(brief).unwrap_or_default())
+        }
+        "get_contact_dossier" => {
+            let session_id = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let memory_id = params
+                .get("memory_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let query = params
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let include_family = params
+                .get("include_family")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let now_ts = chrono::Utc::now().timestamp();
+            crate::ops_engine::build_contact_dossier_data(
+                &store,
+                session_id,
+                memory_id,
+                query,
+                include_family,
+                now_ts,
+            )
+        }
+        "learned_rules_list" => {
+            let mut val = crate::ops_engine::list_learned_rules(store.raw_conn())?;
+            let session_titles: std::collections::HashMap<String, String> = store
+                .list_sessions()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| (s.session_id, s.title))
+                .collect();
+            if let Some(rules) = val.get_mut("rules").and_then(|v| v.as_array_mut()) {
+                for rule in rules {
+                    if let Some(obj) = rule.as_object_mut() {
+                        let summary = obj
+                            .get("human_summary")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let sid = obj
+                            .get("session_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let rkind = obj
+                            .get("rule_kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let trig = obj
+                            .get("trigger_count")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let enabled = obj
+                            .get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let stitle = session_titles
+                            .get(&sid)
+                            .cloned()
+                            .unwrap_or_else(|| sid.clone());
+                        obj.insert("description".to_string(), json!(summary));
+                        obj.insert("reason".to_string(), json!(summary));
+                        obj.insert("session_title".to_string(), json!(stitle));
+                        obj.insert("scope_id".to_string(), json!(sid));
+                        obj.insert("rule_type".to_string(), json!(rkind));
+                        obj.insert("dismiss_count".to_string(), json!(trig));
+                        obj.insert("active".to_string(), json!(enabled));
+                    }
+                }
+            }
+            Ok(val)
+        }
+        "reset_learned_rule" => {
+            let rule_id = req_str(params, "rule_id")?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let reset = crate::ops_engine::reset_learned_rule(store.raw_conn(), &rule_id, now_ts)?;
+            Ok(json!({
+                "ok": true,
+                "reset": reset,
+                "rule_id": rule_id
+            }))
+        }
+        "resolve_fact_conflict" => {
+            let memory_id = req_str(params, "memory_id")?;
+            let fact_id = params
+                .get("fact_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let winning_claim = req_str(params, "winning_claim")?;
+            let now_ts = chrono::Utc::now().timestamp();
+            crate::memory::resolve_fact_conflict(
+                &store,
+                &memory_id,
+                fact_id,
+                &winning_claim,
+                now_ts,
+            )
+        }
+        "get_living_brain" => {
+            let snapshot = crate::living_brain::get_living_brain_snapshot(&store)?;
+            serde_json::to_value(snapshot)
+                .map_err(|e| WeSlackError::StorageIo(format!("活体大脑快照序列化失败：{e}")))
+        }
+        "save_living_brain_file" => {
+            let key = req_str(params, "key")?;
+            let content = params
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WeSlackError::InvalidInput("缺少必填参数 `content`".to_string()))?;
+            let reason = params
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("主理人手动编辑");
+            let now_ts = chrono::Utc::now().timestamp();
+            let receipt = crate::living_brain::save_living_brain_file(
+                &store, &key, content, "owner", reason, now_ts,
+            )?;
+            serde_json::to_value(receipt)
+                .map_err(|e| WeSlackError::StorageIo(format!("大脑变更回执序列化失败：{e}")))
+        }
+        "undo_brain_revision" => {
+            let revision_id = req_str(params, "revision_id")?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let (restored_key, summary) =
+                crate::living_brain::undo_brain_revision(&store, &revision_id, now_ts)?;
+            Ok(json!({
+                "ok": true,
+                "restored_key": restored_key,
+                "summary": summary
+            }))
+        }
+        "run_sleep_time_compute" => {
+            let force = params
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let now_ts = chrono::Utc::now().timestamp();
+            let report = crate::living_brain::run_sleep_time_compute(&store, force, now_ts)?;
+            serde_json::to_value(report)
+                .map_err(|e| WeSlackError::StorageIo(format!("闲时整理报告序列化失败：{e}")))
+        }
+        "get_daily_pulse" => {
+            let force_refresh = params
+                .get("force_refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let now_ts = chrono::Utc::now().timestamp();
+            let report =
+                crate::personal_brain::build_daily_pulse(&store, force_refresh, now_ts)?;
+            serde_json::to_value(report)
+                .map_err(|e| WeSlackError::StorageIo(format!("每日精选 Pulse 序列化失败：{e}")))
+        }
+        "personal_agent_turn" => {
+            let message = req_str(params, "message")?;
+            let chat_id = params
+                .get("chat_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let now_ts = chrono::Utc::now().timestamp();
+            let result = crate::personal_agent_loop::execute_personal_agent_turn(
+                &store, &message, chat_id, "owner", now_ts,
+            )?;
+            serde_json::to_value(result)
+                .map_err(|e| WeSlackError::StorageIo(format!("分身对话结果序列化失败：{e}")))
+        }
+        "watchers_list" => {
+            let now_ts = chrono::Utc::now().timestamp();
+            let _ = crate::living_brain::ensure_living_brain_bootstrapped(&store, now_ts);
+            let watchers = crate::living_brain::list_watchers(store.raw_conn())?;
+            Ok(json!({ "watchers": watchers }))
+        }
+        "watcher_upsert" => {
+            let input: crate::models::WatcherUpsertInput =
+                serde_json::from_value(params.clone()).map_err(|err| {
+                    WeSlackError::InvalidInput(format!("守望者参数格式无效：{err}"))
+                })?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let (watcher, revision_id) =
+                crate::living_brain::upsert_watcher(&store, input, "owner", now_ts)?;
+            Ok(json!({
+                "ok": true,
+                "watcher": watcher,
+                "revision_id": revision_id
+            }))
+        }
+        "watcher_delete" => {
+            let watcher_id = req_str(params, "watcher_id")?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let ok = crate::living_brain::delete_watcher(&store, &watcher_id, now_ts)?;
+            Ok(json!({ "ok": ok }))
+        }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),
     }
+}
+
+fn extract_sender_hint_from_excerpt(text: &str) -> String {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if let Some((speaker, _)) = first_line
+        .split_once('：')
+        .or_else(|| first_line.split_once(": "))
+    {
+        let clean = speaker
+            .trim()
+            .trim_start_matches(|c: char| {
+                c == '[' || c.is_ascii_digit() || c == ':' || c == ']' || c == ' '
+            })
+            .trim();
+        if !clean.is_empty() && clean.chars().count() <= 32 {
+            return clean.to_string();
+        }
+    }
+    String::new()
+}
+
+fn find_reply_baseline_for_session(store: &HybridStore, session_id: &str) -> Option<String> {
+    if let Ok(Some(prev)) = crate::ops_engine::get_session_draft(store.raw_conn(), session_id) {
+        if prev.source_kind != "manual" && !prev.draft_text.trim().is_empty() {
+            return Some(prev.draft_text);
+        }
+    }
+    if let Ok(items) = store.list_proactive_items(None, false, 80) {
+        if let Some(it) = items
+            .into_iter()
+            .find(|i| i.session_id == session_id && !i.suggested_reply.trim().is_empty())
+        {
+            return Some(it.suggested_reply);
+        }
+    }
+    None
 }
 
 fn hydrate_entry_quotes(store: &HybridStore, entries: &mut [AnalysisEntry]) {

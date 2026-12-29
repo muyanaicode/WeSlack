@@ -4,9 +4,9 @@
 //! - macOS LaunchAgent 开机自启配置管理。
 
 use crate::beeper_adapter::BeeperAdapter;
-use crate::connectors::deliver_webhook_json;
+use crate::connectors::{deliver_webhook_json, format_im_webhook_payload_for_url};
 use crate::error::{Result, WeSlackError};
-use crate::models::{DaemonRuntimeStatus, IngestionMode};
+use crate::models::{CircleTier, DaemonRuntimeStatus, IngestionMode, MaterialAsset, MaterialKind};
 use crate::proactive::{
     dispatch_due_notifications, evaluate_ambient_watchdogs, evaluate_session_proactive_events,
     NotificationPayload,
@@ -14,6 +14,7 @@ use crate::proactive::{
 use crate::security::write_secure_file;
 use crate::storage::HybridStore;
 use crate::vault_adapter::WechatVaultAdapter;
+use chrono::Timelike;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -136,12 +137,19 @@ pub fn resolve_watch_paths(staging_dir: &str) -> Vec<PathBuf> {
             "message/message_1.db",
             "message/message_2.db",
             "message/message_3.db",
+            "message/message_4.db",
+            "message/message_5.db",
+            "message/message_6.db",
+            "message/message_7.db",
+            "favorite/favorite.db",
+            "sns/sns.db",
         ] {
             let candidate = decrypted.join(rel);
             if candidate.exists() {
                 paths.push(candidate);
             }
         }
+        collect_media_db_paths(&decrypted.join("media"), false, &mut paths);
         // 读取外部 wechat-local-vault.json 定位 WAL 文件（仅 stat mtime/len，不读内容）
         let cfg_path = home_dir.join(".config/wechat-local-vault.json");
         if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
@@ -170,17 +178,51 @@ pub fn resolve_watch_paths(staging_dir: &str) -> Vec<PathBuf> {
                         "message/message_2.db-wal",
                         "message/message_3.db",
                         "message/message_3.db-wal",
+                        "message/message_4.db",
+                        "message/message_4.db-wal",
+                        "message/message_5.db",
+                        "message/message_5.db-wal",
+                        "message/message_6.db",
+                        "message/message_6.db-wal",
+                        "message/message_7.db",
+                        "message/message_7.db-wal",
+                        "favorite/favorite.db",
+                        "favorite/favorite.db-wal",
+                        "sns/sns.db",
+                        "sns/sns.db-wal",
                     ] {
                         let wal = base.join(rel);
                         if wal.exists() {
                             paths.push(wal);
                         }
                     }
+                    collect_media_db_paths(&base.join("media"), true, &mut paths);
                 }
             }
         }
     }
     paths
+}
+
+fn collect_media_db_paths(media_dir: &Path, include_wal: bool, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(media_dir) else {
+        return;
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("media_") {
+            continue;
+        }
+        if name.ends_with(".db") || (include_wal && name.ends_with(".db-wal")) {
+            found.push(path);
+        }
+    }
+    found.sort();
+    out.extend(found.into_iter().take(16));
 }
 
 fn status_file_path(db_path: &Path) -> PathBuf {
@@ -241,6 +283,7 @@ pub fn run_daemon_tick(
 ) -> Result<DaemonTickReport> {
     let mut store = HybridStore::open_pooled(db_path)?;
     let _ = crate::personal_brain::maybe_run_auto_hygiene(&mut store, now_ts);
+    let _ = crate::living_brain::ensure_living_brain_bootstrapped(&store, now_ts);
     let p_cfg = store.load_proactive_settings()?;
     let app_settings = store.load_settings()?;
     let prev_status = read_daemon_status(db_path, &store);
@@ -387,33 +430,35 @@ pub fn run_daemon_tick(
         }
     }
 
-    // 1.8 全模态后台静默感知：自动对近 48h 优先会话（私聊/文件传输助手/家人/交付群）语音转写与图片 OCR
+    // 1.8 全模态后台静默感知（毒丸免疫 + 指数退避）：近 48h 优先会话语音转写与图片 OCR
     if p_cfg.daemon_enabled {
         let recent_media_since = now_ts - 48 * 3600;
         if crate::wechat_voice::has_fast_offline_asr() {
-            if let Ok(voices) = store.list_recent_priority_untranscribed_voices(recent_media_since, 3) {
-                for vmsg in voices {
-                    if let Ok((_, updated)) =
-                        crate::wechat_voice::transcribe_voice_message(&store, &vmsg.message_id)
-                    {
-                        let _ = store.update_open_items_for_transcribed_message(
-                            &vmsg.message_id,
-                            &updated.display_text,
-                        );
-                    }
-                }
-            }
-        }
-        if let Ok(images) = store.list_recent_unocrd_image_messages(recent_media_since, 2) {
-            for imsg in images {
-                if let Ok((_, updated)) =
-                    crate::wechat_ocr::extract_message_image_ocr(&store, &imsg.message_id, None)
-                {
+            if let Ok(done_voices) = crate::wechat_voice::process_recent_untranscribed_voices_with_backoff(
+                &store,
+                recent_media_since,
+                3,
+                now_ts,
+            ) {
+                for (_, updated) in done_voices {
                     let _ = store.update_open_items_for_transcribed_message(
-                        &imsg.message_id,
+                        &updated.message_id,
                         &updated.display_text,
                     );
                 }
+            }
+        }
+        if let Ok(done_images) = crate::wechat_ocr::process_recent_unocrd_images_with_backoff(
+            &store,
+            recent_media_since,
+            2,
+            now_ts,
+        ) {
+            for (_, updated) in done_images {
+                let _ = store.update_open_items_for_transcribed_message(
+                    &updated.message_id,
+                    &updated.display_text,
+                );
             }
         }
     }
@@ -498,16 +543,185 @@ pub fn run_daemon_tick(
         new_proactive_items += evaluate_session_proactive_events(&store, session, now_ts, false)?;
     }
 
-    // 4. 运行双向 SLA、商机跟进与好友保温巡检
+    // 3.5 双向承诺自动提取与履约核销（覆盖被主理人接管暂停的会话，确保本人回复也能自动核销旧承诺或登记新答应）
+    let owners = crate::personal_brain::resolve_owner_identities(&store);
+    let mut cmt_sessions_scanned = 0usize;
+    for session in local_sessions.iter().filter(|s| {
+        s.whitelisted
+            && !s.blacklisted
+            && s.last_active_ts >= recent_cutoff
+            && s.circle != CircleTier::CommunityRadar
+            && s.session_id != "filehelper"
+            && s.session_id != "paste-archive"
+    }) {
+        if cmt_sessions_scanned >= 20 {
+            break;
+        }
+        let cursor_key = format!("cmt_reconcile_ts:{}", session.session_id);
+        let prev_ts = store
+            .engine_get(&cursor_key)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        if session.last_active_ts <= prev_ts {
+            continue;
+        }
+        if let Ok(msgs) = store.get_session_messages(&session.session_id, 24) {
+            let fresh: Vec<_> = msgs.into_iter().filter(|m| m.timestamp > prev_ts).collect();
+            if !fresh.is_empty() {
+                let latest_ts = fresh.iter().map(|m| m.timestamp).max().unwrap_or(prev_ts);
+                let _ = crate::ops_engine::extract_and_reconcile_commitments(
+                    &store,
+                    session,
+                    &fresh,
+                    &owners,
+                    now_ts,
+                );
+                let _ = store.engine_set(&cursor_key, &latest_ts.to_string());
+                cmt_sessions_scanned += 1;
+            }
+        }
+    }
+
+    // 4. 运行双向 SLA、商机跟进、承诺雷达与好友保温巡检
     new_proactive_items += evaluate_ambient_watchdogs(&store, now_ts)?;
 
-    // 4.5 事件驱动本地智能体：回收完成结果 → 扫描新消息聚合成单 → 已绑定客户交付群自动单飞派单 → 泛个人事务预办
+    // 4.2 活体大脑条件守望者与例行任务静默心跳（无触发返回 HEARTBEAT_OK，零打扰）
     if p_cfg.daemon_enabled {
+        if let Ok(hb) = crate::living_brain::evaluate_watchers_heartbeat(&store, now_ts) {
+            new_proactive_items += hb.triggered_count;
+        }
+    }
+
+    // 4.5 事件驱动本地智能体：主理人已回自动消单 → 回收完成结果 → 扫描新消息聚合成单 → 已绑定客户交付群自动单飞派单 → 泛个人事务预办
+    if p_cfg.daemon_enabled {
+        let _ = crate::agent_tasks::reconcile_owner_replied_tasks(&store, now_ts);
         let _ = crate::agent_tasks::refresh_agent_tasks(db_path);
         let _ = crate::agent_tasks::scan_actionable_events(&store);
         let _ = crate::agent_tasks::auto_dispatch_bound_delivery_tasks(db_path);
         let _ = crate::personal_brain::auto_prepare_personal_tasks(db_path, true);
         let _ = crate::agent_tasks::refresh_agent_tasks(db_path);
+    }
+
+    // 4.6 后台智能节流闭环：知识图谱增量同步（>=5m）、附件正文/收藏/非家人朋友圈同步（30m）、晨晚节奏简报预热
+    if p_cfg.daemon_enabled && !local_sessions.is_empty() {
+        let cur_rev = store.current_proactive_rev().unwrap_or(0);
+        let last_kg_ts = store
+            .engine_get("daemon_kg_last_sync_ts")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let last_kg_rev = store
+            .engine_get("daemon_kg_last_rev")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        let db_changed = cdc_synced_messages > 0
+            || new_proactive_items > 0
+            || cmt_sessions_scanned > 0
+            || cur_rev != last_kg_rev
+            || last_kg_ts == 0;
+        if db_changed && now_ts.saturating_sub(last_kg_ts) >= 300 {
+            let _ = crate::intel_graph::sync_knowledge_graph(store.raw_conn(), now_ts);
+            let _ = store.engine_set("daemon_kg_last_sync_ts", &now_ts.to_string());
+            let _ = store.engine_set("daemon_kg_last_rev", &cur_rev.to_string());
+        }
+
+        if trigger_external_sync {
+            let last_enrich_ts = store
+                .engine_get("daemon_media_enrich_last_ts")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            if now_ts.saturating_sub(last_enrich_ts) >= 1800 {
+                let _ = store.engine_set("daemon_media_enrich_last_ts", &now_ts.to_string());
+                let _ = crate::vault_adapter::index_whitelisted_attachment_texts(
+                    &store,
+                    now_ts - 7 * 24 * 3600,
+                    4,
+                    now_ts,
+                );
+                if app_settings.ingestion_mode == IngestionMode::WechatVault {
+                    let vault = WechatVaultAdapter::new(
+                        Some(app_settings.vault_cli_path.as_str()),
+                        None,
+                        Some(app_settings.windows_snapshot_dir.as_str())
+                            .filter(|s| !s.trim().is_empty()),
+                    );
+                    if vault.is_installed() {
+                        if let Ok(favorites) = vault.fetch_favorites(20, None) {
+                            for fav in &favorites {
+                                let title_preview: String = fav.summary.chars().take(36).collect();
+                                let asset = MaterialAsset {
+                                    asset_id: format!("fav-{}", fav.fav_id),
+                                    title: if title_preview.is_empty() {
+                                        format!("微信收藏 · {}", fav.fav_type)
+                                    } else {
+                                        title_preview
+                                    },
+                                    kind: if fav.summary.contains("http://")
+                                        || fav.summary.contains("https://")
+                                    {
+                                        MaterialKind::Link
+                                    } else {
+                                        MaterialKind::Snippet
+                                    },
+                                    file_path: String::new(),
+                                    content_or_url: fav.summary.clone(),
+                                    tags: format!("微信收藏,{}", fav.fav_type),
+                                    use_count: 0,
+                                    last_used_ts: 0,
+                                    updated_at: now_ts,
+                                };
+                                let _ = store.upsert_material(&asset);
+                            }
+                        }
+                        for contact in local_sessions
+                            .iter()
+                            .filter(|s| {
+                                s.whitelisted
+                                    && !s.blacklisted
+                                    && !s.is_group
+                                    && s.circle != CircleTier::FamilyInner
+                                    && s.session_id != "filehelper"
+                                    && s.session_id != "paste-archive"
+                                    && s.last_active_ts >= recent_cutoff
+                            })
+                            .take(5)
+                        {
+                            if let Ok(moments) = vault.fetch_contact_moments(
+                                &contact.session_id,
+                                &contact.title,
+                                contact.circle,
+                                3,
+                            ) {
+                                for m in &moments {
+                                    let _ = store.upsert_contact_moment(m);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 晨报（07:00–10:59）与晚间复盘（18:00–21:59）窗口按 rev 缓存预热
+        let local_hour = chrono::TimeZone::timestamp_opt(&chrono::Local, now_ts, 0)
+            .single()
+            .map(|dt| dt.hour())
+            .unwrap_or(12);
+        if (7..=10).contains(&local_hour) || (18..=21).contains(&local_hour) {
+            let _ = crate::memory::build_daily_rhythm_brief(&store, "auto", now_ts, true, false);
+        }
+
+        // 4.7 闲时睡眠反思算力（Sleep-Time Compute，内部自节流 >=4h：14天承诺回填 + 双时态图谱软淘汰 + MEMORY.md 提纯）
+        if local_sessions.iter().any(|s| s.whitelisted && !s.blacklisted) {
+            let _ = crate::living_brain::run_sleep_time_compute(&store, false, now_ts);
+        }
     }
 
     // 5. 调度到期提醒、晨晚报与反打扰通知分发
@@ -517,7 +731,7 @@ pub fn run_daemon_tick(
             deliver_os_notification(note);
             if note.urgent && !p_cfg.mobile_alert_webhook_url.trim().is_empty() {
                 if crate::proactive::can_send_mobile_alert(&store, now_ts).unwrap_or(false) {
-                    let payload = json!({
+                    let fallback_payload = json!({
                         "weslack_schema": "weslack-proactive-alert/v1",
                         "title": note.title,
                         "subtitle": note.subtitle,
@@ -525,6 +739,17 @@ pub fn run_daemon_tick(
                         "coalesced": note.coalesced,
                         "triggered_at": chrono::Utc::now().to_rfc3339(),
                     });
+                    let alert_body = if note.subtitle.trim().is_empty() {
+                        note.body.clone()
+                    } else {
+                        format!("**{}**\n{}", note.subtitle, note.body)
+                    };
+                    let payload = format_im_webhook_payload_for_url(
+                        &p_cfg.mobile_alert_webhook_url,
+                        &note.title,
+                        &alert_body,
+                        fallback_payload,
+                    );
                     if deliver_webhook_json("离席手机推送", &p_cfg.mobile_alert_webhook_url, payload).is_ok() {
                         let first_id = note.item_ids.first().map(String::as_str).unwrap_or("batch");
                         let _ = crate::ops_engine::record_mobile_alert(

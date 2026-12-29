@@ -174,32 +174,49 @@ fn resolve_desktop_db_path(app: &tauri::App) -> PathBuf {
     app_data_dir.join("weslack.db")
 }
 
+fn update_tray_badge(app: &tauri::AppHandle, pending_pulse: usize) {
+    let calm_count = pending_pulse.min(9);
+    if let Some(tray) = app.tray_by_id("weslack-tray") {
+        let tip = if calm_count > 0 {
+            format!("WeSlack 分身在线 · 今日 {} 件待拍板", calm_count)
+        } else {
+            "WeSlack 分身在线 · 静默值守中".to_string()
+        };
+        let _ = tray.set_tooltip(Some(tip));
+        #[cfg(target_os = "macos")]
+        {
+            let title = if calm_count > 0 {
+                format!("{}", calm_count)
+            } else {
+                String::new()
+            };
+            let _ = tray.set_title(Some(title));
+        }
+    }
+}
+
 pub fn run() {
     enrich_gui_process_path();
     tauri::Builder::default()
         .setup(|app| {
             let db_path = resolve_desktop_db_path(app);
-            macos_notify::init(app.handle().clone());
+            macos_notify::init(app.handle().clone(), db_path.clone());
 
             // 启动后台常驻守护线程：文件指纹静默防抖感知 + 15 秒墙钟提醒调度 + 原生 WeSlack 通知与实时前端推送
             let delta_handle = app.handle().clone();
+            let badge_db_path = db_path.clone();
             let daemon = spawn_background_daemon_with_notifications(
                 db_path.clone(),
-                move |proactive_rev, pending_total, notifications| {
+                move |proactive_rev, _raw_pending_total, notifications| {
+                    let calm_pulse_count =
+                        weslack_core::personal_brain::personal_pulse_badge_count(&badge_db_path);
                     let _ = delta_handle.emit(
                         "weslack://proactive-delta",
-                        json!({ "proactive_rev": proactive_rev, "pending_total": pending_total }),
+                        json!({ "proactive_rev": proactive_rev, "pending_total": calm_pulse_count }),
                     );
-                    macos_notify::set_dock_badge(pending_total);
+                    macos_notify::set_dock_badge(calm_pulse_count);
                     deliver_native_notifications(&delta_handle, notifications);
-                    if let Some(tray) = delta_handle.tray_by_id("weslack-tray") {
-                        let tip = if pending_total > 0 {
-                            format!("WeSlack 常驻守护中 · {} 项待关注", pending_total)
-                        } else {
-                            "WeSlack 常驻守护中 · 暂无待处理提醒".to_string()
-                        };
-                        let _ = tray.set_tooltip(Some(tip));
-                    }
+                    update_tray_badge(&delta_handle, calm_pulse_count);
                 },
             );
 
@@ -208,12 +225,13 @@ pub fn run() {
                 daemon_handle: Mutex::new(Some(daemon)),
             });
 
-            // 构建系统托盘 / macOS 菜单栏常驻图标与快捷菜单
+            // 构建系统托盘 / macOS 菜单栏常驻图标、实时待拍板数字与快捷菜单
             let show_item = MenuItemBuilder::with_id("tray_show", "打开 WeSlack 工作台").build(app)?;
+            let brief_item = MenuItemBuilder::with_id("tray_brief", "查看今日分身简报").build(app)?;
             let patrol_item = MenuItemBuilder::with_id("tray_patrol", "立即巡检新消息与提醒").build(app)?;
             let quit_item = MenuItemBuilder::with_id("tray_quit", "彻底退出 WeSlack").build(app)?;
             let tray_menu = MenuBuilder::new(app)
-                .items(&[&show_item, &patrol_item, &quit_item])
+                .items(&[&show_item, &brief_item, &patrol_item, &quit_item])
                 .build()?;
 
             let mut tray_builder = TrayIconBuilder::with_id("weslack-tray")
@@ -221,6 +239,10 @@ pub fn run() {
                 .menu(&tray_menu)
                 .on_menu_event(move |app_handle, event| match event.id().as_ref() {
                     "tray_show" => show_main_window(app_handle),
+                    "tray_brief" => {
+                        show_main_window(app_handle);
+                        let _ = app_handle.emit("weslack://open-brief", json!({ "source": "tray" }));
+                    }
                     "tray_patrol" => {
                         let app_bg = app_handle.clone();
                         let target_db = app_handle
@@ -233,14 +255,17 @@ pub fn run() {
                                 .map(|d| d.as_secs() as i64)
                                 .unwrap_or(0);
                             if let Ok(report) = run_daemon_tick(&target_db, now_ts, true, true) {
+                                let calm_pulse_count =
+                                    weslack_core::personal_brain::personal_pulse_badge_count(&target_db);
                                 let _ = app_bg.emit(
                                     "weslack://proactive-delta",
                                     json!({
                                         "proactive_rev": report.proactive_rev,
-                                        "pending_total": report.pending_total_count
+                                        "pending_total": calm_pulse_count
                                     }),
                                 );
-                                macos_notify::set_dock_badge(report.pending_total_count);
+                                macos_notify::set_dock_badge(calm_pulse_count);
+                                update_tray_badge(&app_bg, calm_pulse_count);
                                 deliver_native_notifications(&app_bg, &report.notifications);
                             }
                             let app_show = app_bg.clone();
