@@ -3742,6 +3742,200 @@ dialog.modal-sheet::backdrop {
   min-inline-size: 0;
 }
 
+/* Dual-Strategy Sales Reply Deck (P0-1, 100% design/tokens.css variables) */
+.dual-strategy-deck {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2-5);
+  border-radius: var(--radius-md);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  min-inline-size: 0;
+}
+
+.dual-deck-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+
+.dual-deck-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  min-inline-size: 0;
+}
+
+.dual-audit-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-warning);
+  background-color: var(--color-warning-soft);
+  min-inline-size: 0;
+}
+
+.dual-audit-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+}
+
+.dual-alert-icon {
+  color: var(--color-warning);
+  flex-shrink: 0;
+}
+
+.dual-danger-icon {
+  color: var(--color-danger);
+  flex-shrink: 0;
+}
+
+.dual-alert-list,
+.dual-commitment-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+  min-inline-size: 0;
+}
+
+.dual-alert-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1-5);
+  font-size: var(--font-size-xs);
+  color: var(--color-text);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+
+.dual-debt-details {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.dual-debt-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  font-size: var(--font-size-xs);
+  color: var(--color-text);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+
+.dual-debt-guidance {
+  margin: var(--space-0);
+  font-size: var(--font-size-xs);
+  color: var(--color-warning);
+  line-height: var(--line-height-body);
+}
+
+.dual-strategy-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+
+.dual-strategy-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  padding: var(--space-2-5);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface);
+  min-inline-size: 0;
+}
+
+.dual-strategy-card-recommended {
+  border-color: var(--color-accent);
+}
+
+.dual-strategy-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-1-5);
+}
+
+.dual-strategy-reply {
+  margin: var(--space-0);
+  font-size: var(--font-size-sm);
+  color: var(--color-text);
+  line-height: var(--line-height-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.dual-strategy-meaning {
+  margin: var(--space-0);
+  padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface-subtle);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+
+.dual-commitment-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-1-5);
+  padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-danger);
+  background-color: var(--color-danger-soft);
+  font-size: var(--font-size-xs);
+  color: var(--color-danger);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+
+.dual-safe-note {
+  display: inline-flex;
+  align-items: safe center;
+  gap: var(--space-1);
+  margin: var(--space-0);
+  font-size: var(--font-size-xs);
+  color: var(--color-accent);
+  line-height: var(--line-height-body);
+}
+
+.dual-strategy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  padding-block-start: var(--space-0-5);
+}
+
+.dual-meta-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-border-hairline);
+  background-color: var(--color-surface);
+  min-inline-size: 0;
+}
+
 /* Progressive superellipse curvature (modern WebKit/Chromium; graceful border-radius fallback) */
 @supports (corner-shape: squircle) {
   .topbar,

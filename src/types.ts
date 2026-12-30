@@ -1106,11 +1106,64 @@ export interface TrustAndUsageState {
   loading: boolean;
 }
 
+export interface PriceConflictAlert {
+  seq_a: number;
+  seq_b: number;
+  amounts_a: string[];
+  amounts_b: string[];
+  summary: string;
+}
+
+export interface UnseenReferenceNotice {
+  seq_no: number;
+  message_id: string;
+  kind: string;
+  notice: string;
+}
+
+export interface CommitmentWarning {
+  trigger_phrase: string;
+  kind: string;
+  warning_text: string;
+}
+
+export interface ReplyStrategyOption {
+  strategy_id: string;
+  title: string;
+  premise: string;
+  reply: string;
+  chinese_meaning: string;
+  commitment_warnings: CommitmentWarning[];
+  no_commitment_note?: string | null;
+}
+
+export interface FulfillmentDebtItem {
+  dimension: string;
+  dimension_label: string;
+  seq_nos: number[];
+  summary: string;
+  severity: string;
+  guidance?: string | null;
+}
+
+export interface DualStrategyReplyBundle {
+  suggested_reply?: string | null;
+  strategies: ReplyStrategyOption[];
+  meta_recommendation?: string | null;
+  price_conflicts: PriceConflictAlert[];
+  unseen_references: UnseenReferenceNotice[];
+  fulfillment_debts: FulfillmentDebtItem[];
+  scanned_messages: number;
+  sources: string[];
+  source_kind: string;
+}
+
 export interface SessionDraftStateEntry {
   text: string;
   sources: string[];
   sourceKind?: string;
   updatedAtTs?: number;
+  bundle?: DualStrategyReplyBundle | null;
 }
 
 export interface ResolvedSessionMediaItem {
@@ -1249,6 +1302,7 @@ export interface DailyPulseCard {
   proactive_item_id?: string | null;
   commitment_id?: string | null;
   watcher_id?: string | null;
+  dual_reply_bundle?: DualStrategyReplyBundle | null;
 }
 
 export interface DailyPulseReport {

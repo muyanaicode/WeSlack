@@ -2,6 +2,12 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-30 · Wave 1 · P0-1 WeSlack 微信销售回复大脑核心升级（`[checkpoint]` 本地已提交待集成）
+
+- **做了什么**：① 新增 `crates/weslack-core/src/sales_audit.rs` 并接入 `ops_engine.rs`/`agent_acp.rs`/`rpc.rs`，实现会话内 `#1..#N` 连续消息编号、`QuoteCollapsed`/`ImageEncrypted` 等不可见反幻觉透传与 Prompt 硬指令、150 条长窗口 6 维履约欠账扫描（含「本月/尽快」模糊交期纠偏）及确定性软硬承诺词风控审计（`audit_reply_commitments`，纯共情自动标注无承诺）；② 修复 `memory.rs` 金额提取漏检与单次 `find` 限制，支持 `2w`/`4w`/`20万`/`5k`/`1.5万`/`¥`/`$` 全量提取归一化，并上线跨消息报价矛盾检测（`#21` vs `#22`）；③ 在 `models.rs`/`rpc.rs` 扩展向后兼容 `DualStrategyReplyBundle`（保留原 `suggested_reply`、双正交策略卡、外贸「中文意思」、元决策推荐顺序，注册 `generate_dual_strategy_replies`/`session_sales_audit` 且保持 `followup_draft_generate` 向后兼容）；④ 前端新增纯令牌组件 `src/features/DualStrategyReplyDeck.tsx` 并挂载到 `DecisionReplyEditor`/`DailyPulseDeck`（`App.tsx` 行数不变 `1092<=1200`，仅剪贴板+唤微信零自动发信）。
+- **验证结果**：`sales_copilot_gap_closure` 5/5 + 全仓 Rust 159/159 PASS（`--release perf_100x_budget` PASS、`src-tauri` `cargo check` 0 错 0 警）；`npm test`（`lint-invariants` 0/19 + `--selftest` 19/19、`tsc` 0 错、`node --test` 16/16、`verify:d041` 36/36）+ `npm run build` + `design doctor --strict`（0 错 0 警）+ `verify-modern-web --changed-only`（0 发现）+ `verify-novice-readiness`（`DualStrategyReplyDeck`/`DailyPulseDeck`/`DecisionReplyEditor` 全绿，三画像 100/100/100、0 P0）。
+- **阻碍与下一步**：本机高并发下 unoptimized debug `perf_100x_budget` 存在宿主机负载抖动，release 预算实测稳定 PASS；本任务仅本地 `[checkpoint]` 提交未推送，待 Wave 1 汇合验收。
+
 ## 2026-12-29 · WeSlack 真 Personal Agent 范式重建 + 旗舰陶瓷桌面 UI + 官网与首发套件
 
 - **真 Personal Agent 内核（OpenClaw / Letta / Hermes / Pulse 范式）**：新增 `living_brain.rs` 与 `personal_agent_loop.rs`，落地 5 份本地 `0600` 活体 Markdown 大脑（`SOUL/USER/MEMORY/RULES/ROUTINES.md`，`SOUL.md` 硬不可写、`brain_revisions` 版本账本与 1 键撤销）、条件守望者与静默心跳（`agent_watchers` + `HEARTBEAT_OK`）、闲时睡眠反思算力（`run_sleep_time_compute` 14 天口语承诺回填 + 双时态 `kg_edges` 软淘汰 + 4KB 预算内保留 `[你亲口说]` 提纯 `MEMORY.md`）、统一单输入三路由（`nl_config` / `grounded_qa` / `deep_delegate`）与本地 `SKILL.md` 技能配方固化；升级 `local_runtime.rs` 能力模型排序（`>=4B` 优于 `0.8B`）、主理人门禁 MCP 自管理写入工具（默认 19 只读，仅主分身会话 `WESLACK_MCP_OWNER_SESSION=1` 解锁 6 写工具且严守 `SOUL.md`/`FamilyInner` 硬锁）、有限每日精选 Pulse（`build_daily_pulse <= 5` 卡，分离 `company_pending_count` 并保底 `FamilyInner`）、`filehelper` 随身自然语言自配置与平静 macOS Dock/托盘角标，完整注册全部 9 个锁定 RPC。

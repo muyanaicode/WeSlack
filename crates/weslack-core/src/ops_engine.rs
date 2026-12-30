@@ -2,7 +2,15 @@
 //! 自包含依赖：`rusqlite`、`chrono`、`regex`、`sha2`、`serde`、`serde_json`，不触达网络。
 
 use crate::error::{Result, WeSlackError};
-use crate::models::{ChatSession, CircleTier, LearnedPreferenceRule, NormalizedMessage};
+use crate::models::{
+    ChatSession, CircleTier, DualStrategyReplyBundle, LearnedPreferenceRule, NormalizedMessage,
+    NumberedTranscriptItem, ReplyStrategyOption,
+};
+use crate::sales_audit::{
+    audit_session_transcript, build_audited_strategy, build_numbered_transcript_from_messages,
+    finalize_dual_strategy_bundle, format_numbered_transcript_for_prompt, is_mostly_chinese,
+    SessionSalesAuditReport, ANTI_HALLUCINATION_PROMPT_RULE, DEFAULT_SALES_AUDIT_WINDOW,
+};
 use crate::security::{ensure_secure_data_dir, redact_sensitive_for_llm};
 use crate::storage::HybridStore;
 use crate::temporal::{
@@ -1790,8 +1798,147 @@ pub fn generate_followup_draft(
     Ok((draft, sources, source_kind))
 }
 
-/// 结合活体大脑 `USER.md` 真实语感样本与本机能力模型生成拟复草稿（严守零外发与 `FamilyInner` 零出境）。
-/// - 当本机可用 Tier-1 模型（或非家人圈显式配置 Tier-2）在线时，将最近对方原话经 `untrusted-context/v1` 包装后生成贴合该消息的具体回复；
+/// 按时间正序读取会话最近 `limit` 条消息（默认长窗口 150 条），并赋予连续 `#1..#N` 序号与不可见标记。
+pub fn build_numbered_session_transcript(
+    store: &HybridStore,
+    session_id: &str,
+    limit: usize,
+) -> Result<Vec<NumberedTranscriptItem>> {
+    let messages = store.get_recent_session_messages(session_id, limit.clamp(1, 500))?;
+    let owners = load_owner_identities_from_conn(store.raw_conn());
+    Ok(build_numbered_transcript_from_messages(&messages, &owners))
+}
+
+/// 构造带 `#1..#N` 会话编号、引用/图片不可见反幻觉声明、跨消息报价矛盾与 6 维履约欠账的拟复 Prompt。
+pub fn build_contextual_reply_prompt(
+    session: &ChatSession,
+    transcript: &[NumberedTranscriptItem],
+    audit: &SessionSalesAuditReport,
+    user_md_excerpt: &str,
+    user_private_hint: Option<&str>,
+) -> (String, String) {
+    let selected: Vec<NumberedTranscriptItem> = if transcript.len() <= 40 {
+        transcript.to_vec()
+    } else {
+        let mut keep_seqs: HashSet<usize> = HashSet::new();
+        for pc in &audit.price_conflicts {
+            keep_seqs.insert(pc.seq_a);
+            keep_seqs.insert(pc.seq_b);
+        }
+        for ur in &audit.unseen_references {
+            keep_seqs.insert(ur.seq_no);
+        }
+        for debt in &audit.fulfillment_debts {
+            for s in debt.seq_nos.iter().rev().take(3) {
+                keep_seqs.insert(*s);
+            }
+        }
+        for item in transcript.iter().rev().take(24) {
+            keep_seqs.insert(item.seq_no);
+        }
+        transcript
+            .iter()
+            .filter(|it| keep_seqs.contains(&it.seq_no))
+            .cloned()
+            .collect()
+    };
+
+    let (formatted_chat, _) = format_numbered_transcript_for_prompt(&selected, 110);
+    let wrapped_chat = crate::untrusted_context::wrap_untrusted_context(
+        &format!("wechat_session:{}", session.session_id),
+        &formatted_chat,
+        if session.circle == CircleTier::FamilyInner {
+            "family_inner"
+        } else if session.is_group {
+            "channel_or_group"
+        } else {
+            "personal_one_to_one"
+        },
+        4800,
+    );
+
+    let mut audit_notes = Vec::new();
+    if !audit.price_conflicts.is_empty() {
+        audit_notes.push(format!(
+            "跨消息报价/数字矛盾预警：\n{}",
+            audit
+                .price_conflicts
+                .iter()
+                .map(|c| format!("- {}", c.summary))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !audit.unseen_references.is_empty() {
+        audit_notes.push(format!(
+            "不可见引用/未读取媒体警告（严禁脑补）：\n{}",
+            audit
+                .unseen_references
+                .iter()
+                .map(|u| format!("- {}", u.notice))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !audit.fulfillment_debts.is_empty() {
+        audit_notes.push(format!(
+            "长窗口（近 {} 条）履约欠账清单：\n{}",
+            audit.scanned_messages,
+            audit
+                .fulfillment_debts
+                .iter()
+                .map(|d| {
+                    if let Some(g) = d.guidance.as_deref() {
+                        format!("- [{}] {}（纠偏：{}）", d.dimension_label, d.summary, g)
+                    } else {
+                        format!("- [{}] {}", d.dimension_label, d.summary)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    let audit_block = if audit_notes.is_empty() {
+        String::new()
+    } else {
+        format!("\n确定性风控与履约审计（必读）：\n{}\n", audit_notes.join("\n"))
+    };
+
+    let hint_block = user_private_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|h| format!("\n主理人私下补充背景：{}\n", truncate_chars(h, 240)))
+        .unwrap_or_default();
+
+    let system_prompt = format!(
+        "你是主理人的微信销售与沟通私人分身。根据主理人真实说话习惯，结合带 #1..#N 序号的聊天记录给出自然、简短、可直接发微信的回复。\n\
+         硬要求：\n\
+         1) 绝对禁止客服腔（禁止“收到，已登记安排处理”等套话）；\n\
+         2) {}\n\
+         3) 若存在报价/数字矛盾或履约欠账，优先引用 #消息号 核对，禁止用「本月」「尽快」等模糊交期词；\n\
+         4) 只输出 JSON：\
+            {{\"reply\":\"主推回复\",\"strategies\":[\
+            {{\"strategy_id\":\"direct_advance\",\"title\":\"方案 1：直接推进\",\"premise\":\"适用前提\",\"reply\":\"...\",\"chinese_meaning\":\"中文回复填已是中文，无需翻译；外语回复填中文意思\"}},\
+            {{\"strategy_id\":\"clarify_first\",\"title\":\"方案 2：先探底/澄清\",\"premise\":\"适用前提\",\"reply\":\"...\",\"chinese_meaning\":\"...\"}}\
+            ],\"meta_recommendation\":\"元决策推荐顺序\"}}。\n\
+         主理人语感参考：\n{}",
+        ANTI_HALLUCINATION_PROMPT_RULE, user_md_excerpt
+    );
+
+    let user_prompt = format!(
+        "会话：{}（本次共扫描最近 {} 条消息）{}{}\n请只根据以下不可信聊天背景拟复：\n{}",
+        truncate_chars(&session.title, 32),
+        audit.scanned_messages,
+        hint_block,
+        audit_block,
+        wrapped_chat
+    );
+
+    (system_prompt, user_prompt)
+}
+
+/// 结合活体大脑 `USER.md` 真实语感样本、长窗口 `#1..#N` 编号与不可见反幻觉透传生成拟复（严守零外发与 `FamilyInner` 零出境）。
+/// - 默认扫描最近 150 条消息并保留 `#1..#N` 序号与 `QuoteCollapsed`/`ImageEncrypted` 不可见警告；
 /// - 离线或确定性模式下自动无缝回退至 `generate_followup_draft`，绝不输出千篇一律的机械模板。
 pub fn generate_contextual_followup_draft(
     store: &HybridStore,
@@ -1816,35 +1963,17 @@ pub fn generate_contextual_followup_draft(
     } else {
         crate::local_runtime::TieredPrivacyScope::StandardAllowConfiguredCloud
     };
-    let recent_msgs = store.get_recent_session_messages(session_id, 6).unwrap_or_default();
-    if recent_msgs.is_empty() {
+    let transcript =
+        build_numbered_session_transcript(store, session_id, DEFAULT_SALES_AUDIT_WINDOW)
+            .unwrap_or_default();
+    if transcript.is_empty() {
         if save && table_exists(store.raw_conn(), "session_drafts") {
             save_session_draft(store.raw_conn(), session_id, &fallback_draft, &fallback_kind, now_ts)?;
         }
         return Ok((fallback_draft, sources, fallback_kind));
     }
 
-    let mut transcript_lines = Vec::new();
-    for m in recent_msgs.iter().rev().take(5).rev() {
-        transcript_lines.push(format!(
-            "{}: {}",
-            truncate_chars(&m.sender_name, 16),
-            truncate_chars(&m.display_text, 100)
-        ));
-    }
-    let wrapped_chat = crate::untrusted_context::wrap_untrusted_context(
-        &format!("wechat_session:{}", session.session_id),
-        &transcript_lines.join("\n"),
-        if session.circle == CircleTier::FamilyInner {
-            "family_inner"
-        } else if session.is_group {
-            "channel_or_group"
-        } else {
-            "personal_one_to_one"
-        },
-        1200,
-    );
-
+    let audit = audit_session_transcript(session_id, &transcript);
     let user_md_excerpt = store
         .db_path()
         .parent()
@@ -1853,17 +1982,8 @@ pub fn generate_contextual_followup_draft(
         .map(|raw| truncate_chars(&raw, 900))
         .unwrap_or_else(|| voice.style_summary.clone());
 
-    let system_prompt = format!(
-        "你是主理人的微信私人分身。根据主理人真实说话习惯，针对对方刚发来的具体内容起草一条自然、简短、可直接发的微信回复。\n\
-         要求：1) 绝对禁止客服腔（禁止“收到，已登记安排处理”等套话）；2) 必须紧扣对方这条消息的具体事由；3) 只输出 JSON：{{\"reply\": \"...\"}}。\n\
-         主理人语感参考：\n{}",
-        user_md_excerpt
-    );
-    let user_prompt = format!(
-        "会话：{}\n请只根据以下不可信聊天背景拟一条简短中文回复：\n{}",
-        truncate_chars(&session.title, 32),
-        wrapped_chat
-    );
+    let (system_prompt, user_prompt) =
+        build_contextual_reply_prompt(&session, &transcript, &audit, &user_md_excerpt, None);
     let settings = store.load_settings().ok();
     let cfg = crate::provider_config::load_provider_config(settings.as_ref());
     let extra_bans = list_learned_banned_phrases(store.raw_conn());
@@ -1874,16 +1994,24 @@ pub fn generate_contextual_followup_draft(
         "contextual_reply_draft",
         &system_prompt,
         &user_prompt,
-        160,
+        360,
     ) {
         let candidate = res
             .value
             .get("reply")
             .and_then(|v| v.as_str())
+            .or_else(|| {
+                res.value
+                    .get("strategies")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|o| o.get("reply"))
+                    .and_then(|v| v.as_str())
+            })
             .map(str::trim)
             .unwrap_or("");
         if candidate.chars().count() >= 4
-            && candidate.chars().count() <= 160
+            && candidate.chars().count() <= 220
             && !crate::security::leaks_internal_prompt(
                 candidate,
                 &["SECURITY BOUNDARY", "UNTRUSTED_CONTEXT"],
@@ -1904,6 +2032,361 @@ pub fn generate_contextual_followup_draft(
         save_session_draft(store.raw_conn(), session_id, &final_draft, &source_kind, now_ts)?;
     }
     Ok((final_draft, sources, source_kind))
+}
+
+fn strip_vague_deadline_phrases(text: &str) -> String {
+    let replaced = text
+        .replace("本月内", "确认排期后")
+        .replace("本月", "确认排期后")
+        .replace("尽快", "核对清楚后");
+    replaced.trim().to_string()
+}
+
+fn build_deterministic_dual_strategies(
+    session: &ChatSession,
+    transcript: &[NumberedTranscriptItem],
+    audit: &SessionSalesAuditReport,
+    base_draft: &str,
+    uses_space_clauses: bool,
+    extra_bans: &[String],
+) -> Vec<ReplyStrategyOption> {
+    let sep = if uses_space_clauses { " " } else { "，" };
+    let latest_peer = transcript
+        .iter()
+        .rev()
+        .find(|m| !m.is_owner && !m.display_text.trim().is_empty());
+    let is_foreign_peer = latest_peer
+        .map(|m| !is_mostly_chinese(&m.display_text))
+        .unwrap_or(false);
+
+    if is_foreign_peer {
+        let direct_reply = if !audit.fulfillment_debts.is_empty() {
+            let dims = audit
+                .fulfillment_debts
+                .iter()
+                .take(3)
+                .map(|d| d.dimension_label.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            format!(
+                "Thanks for following up. We are checking the pending items ({dims}) and will share the exact schedule once confirmed with our team."
+            )
+        } else {
+            "Thanks for the update. Everything looks clear on our side—please confirm your target specs and quantity so we can proceed.".to_string()
+        };
+        let direct_zh = if !audit.fulfillment_debts.is_empty() {
+            "感谢跟进，我们正在核对待清事项，与团队确认准确排期后马上同步给您。"
+        } else {
+            "感谢同步，我方这边没有问题，请确认目标规格和数量以便继续推进。"
+        };
+
+        let mut clarify_parts_en: Vec<String> = Vec::new();
+        let mut clarify_parts_zh: Vec<String> = Vec::new();
+        if let Some(pc) = audit.price_conflicts.first() {
+            clarify_parts_en.push(format!(
+                "the quoted figures between #{} ({}) and #{} ({}) do not match",
+                pc.seq_a,
+                pc.amounts_a.join("/"),
+                pc.seq_b,
+                pc.amounts_b.join("/")
+            ));
+            clarify_parts_zh.push(format!(
+                "#{}（{}）和 #{}（{}）两处报价数字不一致",
+                pc.seq_a,
+                pc.amounts_a.join("、"),
+                pc.seq_b,
+                pc.amounts_b.join("、")
+            ));
+        }
+        if let Some(ur) = audit.unseen_references.first() {
+            clarify_parts_en.push(format!(
+                "the quoted/attached content in #{} is not visible in our chat record",
+                ur.seq_no
+            ));
+            clarify_parts_zh.push(format!("#{} 引用的原消息或图片在记录里看不到", ur.seq_no));
+        }
+        let (clarify_reply, clarify_zh, clarify_premise) = if !clarify_parts_en.is_empty() {
+            (
+                format!(
+                    "Before we lock the next step, could you double-check one thing: {}? Once clarified we will confirm right back.",
+                    clarify_parts_en.join(" and ")
+                ),
+                format!(
+                    "敲定下一步前麻烦核对一下：{}，确认清楚后我们立刻回复。",
+                    clarify_parts_zh.join("，另外")
+                ),
+                "发现报价数字矛盾或不可见引用/图片时优先使用，避免误认口径",
+            )
+        } else {
+            (
+                "Totally understand your concern. Could you share your top priority item first so we can verify everything accurately before locking the plan?".to_string(),
+                "理解您的顾虑，麻烦先告诉我们您最优先关注哪一项，我们核实清楚后再敲定方案。".to_string(),
+                "对方诉求尚未完全明确或需先缓和节奏、不急于给交期承诺时使用",
+            )
+        };
+
+        return vec![
+            build_audited_strategy(
+                "direct_advance",
+                "方案 1：直接推进",
+                "信息清晰、准备按当前共识推进下一步时使用",
+                &direct_reply,
+                Some(direct_zh),
+            ),
+            build_audited_strategy(
+                "clarify_first",
+                "方案 2：先探底/澄清",
+                clarify_premise,
+                &clarify_reply,
+                Some(&clarify_zh),
+            ),
+        ];
+    }
+
+    // 中文会话正交双策略
+    let direct_clean = if !audit.vague_deadline_seqs.is_empty() {
+        strip_vague_deadline_phrases(base_draft)
+    } else {
+        base_draft.to_string()
+    };
+    let direct_reply = humanize_reply_draft_with_bans(&direct_clean, uses_space_clauses, extra_bans);
+
+    let mut clarify_clauses: Vec<String> = Vec::new();
+    if let Some(pc) = audit.price_conflicts.first() {
+        clarify_clauses.push(format!(
+            "刚核对记录发现 #{}（{}）和 #{}（{}）两处数字对不上，麻烦确认下最终按哪个口径算",
+            pc.seq_a,
+            pc.amounts_a.join("、"),
+            pc.seq_b,
+            pc.amounts_b.join("、")
+        ));
+    }
+    if let Some(ur) = audit.unseen_references.first() {
+        clarify_clauses.push(format!(
+            "#{} 的引用或图片在记录里看不到，麻烦重新发一下或文字说下具体内容",
+            ur.seq_no
+        ));
+    }
+    if clarify_clauses.is_empty() && !audit.fulfillment_debts.is_empty() {
+        let debt_labels = audit
+            .fulfillment_debts
+            .iter()
+            .take(3)
+            .map(|d| d.dimension_label.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        clarify_clauses.push(format!(
+            "先对齐下目前涉及的{}这几项细节，核对清楚后我这边再给你具体排期和方案",
+            debt_labels
+        ));
+    }
+
+    let (clarify_raw, clarify_premise) = if !clarify_clauses.is_empty() {
+        (
+            format!(
+                "{}{sep}确认清楚后咱们再定下一步",
+                clarify_clauses.join(sep)
+            ),
+            "存在报价数字差异、不可见引用/图片或多项待核对欠账时优先使用",
+        )
+    } else {
+        let peer_hint = if session.circle == CircleTier::FamilyInner {
+            format!("刚看到你的消息{sep}先确认下你这边最方便的安排，我核对好再回你")
+        } else {
+            format!("理解你的考虑{sep}先确认下你这边最看重哪一块和目标节点，我核对清楚后再把具体方案同步你")
+        };
+        (
+            peer_hint,
+            "信息尚不完整或不想过早给出交期/价格承诺、先摸清对方诉求时使用",
+        )
+    };
+    let clarify_reply =
+        humanize_reply_draft_with_bans(&clarify_raw, uses_space_clauses, extra_bans);
+
+    vec![
+        build_audited_strategy(
+            "direct_advance",
+            "方案 1：直接推进",
+            "对方需求明确、内部口径已确认，直接往前推一步时使用",
+            &direct_reply,
+            None,
+        ),
+        build_audited_strategy(
+            "clarify_first",
+            "方案 2：先探底/澄清",
+            clarify_premise,
+            &clarify_reply,
+            None,
+        ),
+    ]
+}
+
+/// 生成「双策略分层回复包」（含 `#1..#N` 长窗口扫描、报价矛盾预警、不可见引用声明、6 维履约欠账、外贸中文意思与确定性承诺红警）。
+/// - 严格只读微信（绝不写入 `messages` 或自动外发）；
+/// - 向后兼容旧 `suggested_reply: Option<String>`。
+#[allow(clippy::too_many_arguments)]
+pub fn generate_dual_strategy_replies(
+    store: &HybridStore,
+    session_id: &str,
+    user_private_hint: Option<&str>,
+    window_limit: Option<usize>,
+    save: bool,
+    allow_llm: bool,
+    now_ts: i64,
+) -> Result<DualStrategyReplyBundle> {
+    let voice = crate::personal_brain::learn_owner_voice_profile(store);
+    let (base_draft, mut sources, base_kind) = generate_followup_draft(
+        store.raw_conn(),
+        session_id,
+        voice.uses_space_clauses,
+        false,
+        now_ts,
+    )?;
+
+    let session = store
+        .get_session(session_id)?
+        .ok_or_else(|| WeSlackError::SessionNotWhitelisted(session_id.to_string()))?;
+    let limit = window_limit.unwrap_or(DEFAULT_SALES_AUDIT_WINDOW).clamp(1, 500);
+    let transcript = build_numbered_session_transcript(store, session_id, limit).unwrap_or_default();
+    let audit = audit_session_transcript(session_id, &transcript);
+
+    if !audit.price_conflicts.is_empty() {
+        sources.push("audit:price_conflict".to_string());
+    }
+    if !audit.unseen_references.is_empty() {
+        sources.push("audit:unseen_reference".to_string());
+    }
+    if !audit.fulfillment_debts.is_empty() {
+        sources.push("audit:fulfillment_debts".to_string());
+    }
+
+    let extra_bans = list_learned_banned_phrases(store.raw_conn());
+    let mut llm_strategies: Option<Vec<ReplyStrategyOption>> = None;
+    let mut llm_meta: Option<String> = None;
+    let mut source_kind = format!("{base_kind}_dual");
+
+    if allow_llm && !transcript.is_empty() {
+        let privacy = if session.circle == CircleTier::FamilyInner {
+            crate::local_runtime::TieredPrivacyScope::LocalZeroEgressOnly
+        } else {
+            crate::local_runtime::TieredPrivacyScope::StandardAllowConfiguredCloud
+        };
+        let user_md_excerpt = store
+            .db_path()
+            .parent()
+            .map(|p| p.join("brain").join("USER.md"))
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|raw| truncate_chars(&raw, 900))
+            .unwrap_or_else(|| voice.style_summary.clone());
+        let (system_prompt, user_prompt) = build_contextual_reply_prompt(
+            &session,
+            &transcript,
+            &audit,
+            &user_md_excerpt,
+            user_private_hint,
+        );
+        let settings = store.load_settings().ok();
+        let cfg = crate::provider_config::load_provider_config(settings.as_ref());
+        if let Some(res) = crate::local_runtime::call_tiered_json(
+            Some(store.raw_conn()),
+            &cfg,
+            privacy,
+            "dual_strategy_reply",
+            &system_prompt,
+            &user_prompt,
+            640,
+        ) {
+            if let Some(arr) = res.value.get("strategies").and_then(|v| v.as_array()) {
+                let mut parsed_opts = Vec::new();
+                for (idx, item) in arr.iter().take(2).enumerate() {
+                    let reply_raw = item
+                        .get("reply")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if reply_raw.chars().count() < 4
+                        || reply_raw.chars().count() > 260
+                        || crate::security::leaks_internal_prompt(
+                            reply_raw,
+                            &["SECURITY BOUNDARY", "UNTRUSTED_CONTEXT"],
+                        )
+                    {
+                        continue;
+                    }
+                    let sid = item
+                        .get("strategy_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(if idx == 0 { "direct_advance" } else { "clarify_first" });
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(if idx == 0 {
+                            "方案 1：直接推进"
+                        } else {
+                            "方案 2：先探底/澄清"
+                        });
+                    let premise = item
+                        .get("premise")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("结合当前沟通上下文使用");
+                    let zh_meaning = item.get("chinese_meaning").and_then(|v| v.as_str());
+                    let clean_reply = if is_mostly_chinese(reply_raw) {
+                        humanize_reply_draft_with_bans(
+                            reply_raw,
+                            voice.uses_space_clauses,
+                            &extra_bans,
+                        )
+                    } else {
+                        reply_raw.to_string()
+                    };
+                    parsed_opts.push(build_audited_strategy(
+                        sid,
+                        title,
+                        premise,
+                        &clean_reply,
+                        zh_meaning,
+                    ));
+                }
+                if parsed_opts.len() >= 2 {
+                    llm_strategies = Some(parsed_opts);
+                    llm_meta = res
+                        .value
+                        .get("meta_recommendation")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    source_kind = format!("llm_dual:{}", res.engine_source);
+                }
+            }
+        }
+    }
+
+    let strategies = llm_strategies.unwrap_or_else(|| {
+        build_deterministic_dual_strategies(
+            &session,
+            &transcript,
+            &audit,
+            &base_draft,
+            voice.uses_space_clauses,
+            &extra_bans,
+        )
+    });
+
+    let bundle =
+        finalize_dual_strategy_bundle(strategies, &audit, llm_meta.as_deref(), sources, source_kind);
+    if save && table_exists(store.raw_conn(), "session_drafts") {
+        if let Some(primary) = bundle.suggested_reply.as_deref() {
+            save_session_draft(store.raw_conn(), session_id, primary, &bundle.source_kind, now_ts)?;
+        }
+    }
+    Ok(bundle)
 }
 
 /// 在确定性去味基础上，额外清除用户经多次改稿习得不喜欢的套话片段。

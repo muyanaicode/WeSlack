@@ -7,7 +7,8 @@ import {
   type ReactElement,
 } from "react";
 import { IconRefresh } from "../components/Icons";
-import type { SessionDraftStateEntry } from "../types";
+import { DualStrategyReplyDeck } from "./DualStrategyReplyDeck";
+import type { DualStrategyReplyBundle, SessionDraftStateEntry } from "../types";
 
 function humanizeSourceTags(rawSources: string[]): string[] {
   const seen = new Set<string>();
@@ -45,7 +46,13 @@ export interface DecisionReplyEditorProps {
   onRegenerateDraft?: (
     sessionId: string,
     sessionTitle?: string,
-  ) => Promise<{ draft: string; sources: string[] } | null> | void;
+  ) => Promise<{ draft: string; sources: string[]; bundle?: DualStrategyReplyBundle | null } | null> | void;
+  onStageHandoff?: (
+    mode: "copy_reply" | "clipboard_file" | "reveal_finder" | "activate_wechat" | "bundle_handoff",
+    text?: string,
+    filePath?: string,
+    activateWechat?: boolean,
+  ) => void;
 }
 
 export const DecisionReplyEditor = memo(function DecisionReplyEditor({
@@ -60,6 +67,7 @@ export const DecisionReplyEditor = memo(function DecisionReplyEditor({
   onPersistDraft,
   onClearDraft,
   onRegenerateDraft,
+  onStageHandoff,
 }: DecisionReplyEditorProps): ReactElement {
   const textareaId = useId();
   const hintId = useId();
@@ -67,16 +75,18 @@ export const DecisionReplyEditor = memo(function DecisionReplyEditor({
   const [text, setText] = useState<string>(baselineText);
   const [editing, setEditing] = useState<boolean>(defaultEditing);
   const [sources, setSources] = useState<string[]>(savedDraft?.sources ?? []);
+  const [bundle, setBundle] = useState<DualStrategyReplyBundle | null>(savedDraft?.bundle ?? null);
   const saveTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     const incoming = savedDraft?.text || initialReply;
     setText(incoming);
     setSources(savedDraft?.sources ?? []);
+    setBundle(savedDraft?.bundle ?? null);
     onDraftValueChange(incoming);
     // Sync when external regenerated draft or card changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, initialReply, savedDraft?.text, savedDraft?.updatedAtTs]);
+  }, [sessionId, initialReply, savedDraft?.text, savedDraft?.updatedAtTs, savedDraft?.bundle]);
 
   useEffect(() => {
     return () => {
@@ -112,6 +122,9 @@ export const DecisionReplyEditor = memo(function DecisionReplyEditor({
     if (res && res.draft) {
       setText(res.draft);
       setSources(res.sources ?? []);
+      if (res.bundle !== undefined) {
+        setBundle(res.bundle ?? null);
+      }
       onDraftValueChange(res.draft);
     }
   };
@@ -184,6 +197,26 @@ export const DecisionReplyEditor = memo(function DecisionReplyEditor({
         <p className="handoff-reply-preview">
           {text || "暂无建议回复，点「换口吻重拟」生成一版。"}
         </p>
+      )}
+
+      {bundle && bundle.strategies.length > 0 && (
+        <DualStrategyReplyDeck
+          bundle={bundle}
+          sessionTitle={sessionTitle}
+          busy={isRegenerating}
+          onCopyToWeChat={(replyText) => {
+            if (onStageHandoff) {
+              onStageHandoff("copy_reply", replyText, undefined, true);
+            } else {
+              handleTextChange(replyText);
+            }
+          }}
+          onPickReply={(replyText) => {
+            setEditing(true);
+            handleTextChange(replyText);
+          }}
+          onRefresh={!isVirtualSession && onRegenerateDraft ? () => void handleRegenerate() : undefined}
+        />
       )}
 
       {readableSources.length > 0 && (

@@ -3,7 +3,14 @@ import { IconCheck, IconCopy, IconRefresh, IconSendExternal } from "../component
 import { isVirtualSessionId, type UnifiedDecisionItem } from "../lib/decisionStream";
 import { formatClock, type ShellMode } from "../lib/formatters";
 import { DecisionReplyEditor } from "./DecisionReplyEditor";
-import type { DailyPulseCard, DailyPulseReport, MemorySheetTarget, SessionDraftStateEntry } from "../types";
+import { DualStrategyReplyDeck } from "./DualStrategyReplyDeck";
+import type {
+  DailyPulseCard,
+  DailyPulseReport,
+  DualStrategyReplyBundle,
+  MemorySheetTarget,
+  SessionDraftStateEntry,
+} from "../types";
 
 const MAX_PULSE_CARDS = 5;
 
@@ -20,7 +27,10 @@ export interface DailyPulseDeckProps {
   onActProactive?: (itemId: string, action: "done" | "dismiss" | "snooze", snoozePreset?: string) => void;
   onSaveSessionDraft?: (sessionId: string, text: string, sourceKind?: string) => void;
   onClearSessionDraft?: (sessionId: string) => void;
-  onGenerateFollowupPreview?: (sessionId: string, sessionTitle?: string) => Promise<{ draft: string; sources: string[] } | null>;
+  onGenerateFollowupPreview?: (
+    sessionId: string,
+    sessionTitle?: string,
+  ) => Promise<{ draft: string; sources: string[]; bundle?: DualStrategyReplyBundle | null } | null>;
   onOpenMemorySheet?: (target: MemorySheetTarget) => void;
   onJumpToSession?: (sessionId: string) => void;
   onRefreshDailyPulse?: () => void;
@@ -121,6 +131,7 @@ export const DailyPulseDeck = memo(function DailyPulseDeck(props: DailyPulseDeck
               {cards.map((card) => {
                 const virtualSess = isVirtualSessionId(card.session_id);
                 const savedDraft = card.session_id ? sessionDrafts[card.session_id] : undefined;
+                const activeBundle = card.dual_reply_bundle ?? savedDraft?.bundle ?? null;
                 const currentReply = (replyOverrides[card.card_id] ?? savedDraft?.text ?? card.suggested_reply ?? "").trim();
                 const isEditing = editingCardId === card.card_id;
                 const canApprove = card.action_kind === "approve_task" && Boolean(card.task_id);
@@ -170,6 +181,25 @@ export const DailyPulseDeck = memo(function DailyPulseDeck(props: DailyPulseDeck
                         onPersistDraft={props.onSaveSessionDraft}
                         onClearDraft={props.onClearSessionDraft}
                         onRegenerateDraft={props.onGenerateFollowupPreview}
+                        onStageHandoff={props.onStageHandoff}
+                      />
+                    ) : activeBundle && activeBundle.strategies.length > 0 ? (
+                      <DualStrategyReplyDeck
+                        bundle={activeBundle}
+                        sessionTitle={label}
+                        busy={busyAction === `followup-${card.session_id}`}
+                        onCopyToWeChat={(replyText) =>
+                          props.onStageHandoff("copy_reply", replyText, undefined, true)
+                        }
+                        onPickReply={(replyText) => {
+                          setReplyOverrides((prev) => ({ ...prev, [card.card_id]: replyText }));
+                          setEditingCardId(card.card_id);
+                        }}
+                        onRefresh={
+                          !virtualSess && props.onGenerateFollowupPreview && card.session_id
+                            ? () => void props.onGenerateFollowupPreview?.(card.session_id, label)
+                            : undefined
+                        }
                       />
                     ) : (
                       currentReply && <p className="handoff-reply-preview">建议回复：{currentReply}</p>
@@ -201,7 +231,7 @@ export const DailyPulseDeck = memo(function DailyPulseDeck(props: DailyPulseDeck
                               setEditingCardId(null);
                             } else {
                               setEditingCardId(card.card_id);
-                              if (!currentReply && props.onGenerateFollowupPreview && card.session_id) {
+                              if (!activeBundle && props.onGenerateFollowupPreview && card.session_id) {
                                 void props.onGenerateFollowupPreview(card.session_id, label);
                               }
                             }

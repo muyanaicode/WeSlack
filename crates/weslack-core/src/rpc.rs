@@ -2728,21 +2728,82 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
         "followup_draft_generate" => {
             let sid = req_str(params, "session_id")?;
             let save = params.get("save").and_then(|v| v.as_bool()).unwrap_or(false);
+            let user_hint = params
+                .get("user_hint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let window_limit = params
+                .get("window_limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
             let now_ts = chrono::Utc::now().timestamp();
-            let voice = crate::personal_brain::learn_owner_voice_profile(&store);
-            // 严格只读（红线 #1）：绝不写入 messages 或外发微信
-            let (draft, sources, source_kind) = crate::ops_engine::generate_followup_draft(
-                store.raw_conn(),
+            // 严格只读（红线 #1）：绝不写入 messages 或外发微信；同时返回向后兼容的 draft 与双策略回复包
+            let bundle = crate::ops_engine::generate_dual_strategy_replies(
+                &store,
                 &sid,
-                voice.uses_space_clauses,
+                user_hint,
+                window_limit,
                 save,
+                false,
+                now_ts,
+            )?;
+            let draft = bundle.suggested_reply.clone().unwrap_or_default();
+            Ok(json!({
+                "session_id": sid,
+                "draft": draft,
+                "sources": bundle.sources,
+                "source_kind": bundle.source_kind,
+                "bundle": bundle
+            }))
+        }
+        "generate_dual_strategy_replies" => {
+            let sid = req_str(params, "session_id")?;
+            let save = params.get("save").and_then(|v| v.as_bool()).unwrap_or(false);
+            let use_llm = params
+                .get("use_llm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let user_hint = params
+                .get("user_hint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let window_limit = params
+                .get("window_limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let now_ts = chrono::Utc::now().timestamp();
+            let bundle = crate::ops_engine::generate_dual_strategy_replies(
+                &store,
+                &sid,
+                user_hint,
+                window_limit,
+                save,
+                use_llm,
                 now_ts,
             )?;
             Ok(json!({
                 "session_id": sid,
-                "draft": draft,
-                "sources": sources,
-                "source_kind": source_kind
+                "bundle": bundle
+            }))
+        }
+        "session_sales_audit" => {
+            let sid = req_str(params, "session_id")?;
+            let window_limit = params
+                .get("window_limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(crate::sales_audit::DEFAULT_SALES_AUDIT_WINDOW);
+            let transcript = crate::ops_engine::build_numbered_session_transcript(
+                &store,
+                &sid,
+                window_limit,
+            )?;
+            let report = crate::sales_audit::audit_session_transcript(&sid, &transcript);
+            Ok(json!({
+                "report": report,
+                "transcript": transcript
             }))
         }
         "session_draft_get" => {

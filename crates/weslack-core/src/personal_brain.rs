@@ -1119,6 +1119,7 @@ pub fn build_daily_pulse(
             proactive_item_id: Some(item.item_id),
             commitment_id: None,
             watcher_id,
+            dual_reply_bundle: None,
         });
     }
 
@@ -1170,6 +1171,7 @@ pub fn build_daily_pulse(
             proactive_item_id: Some(item.item_id),
             commitment_id: None,
             watcher_id: None,
+            dual_reply_bundle: None,
         });
         family_placed += 1;
     }
@@ -1264,6 +1266,7 @@ pub fn build_daily_pulse(
                 proactive_item_id: None,
                 commitment_id: None,
                 watcher_id: None,
+                dual_reply_bundle: None,
             });
         }
     }
@@ -1353,6 +1356,7 @@ pub fn build_daily_pulse(
                 proactive_item_id: None,
                 commitment_id: Some(c.commitment_id),
                 watcher_id: None,
+                dual_reply_bundle: None,
             });
         }
     }
@@ -1454,6 +1458,7 @@ pub fn build_daily_pulse(
             proactive_item_id: Some(item.item_id),
             commitment_id: None,
             watcher_id: None,
+            dual_reply_bundle: None,
         });
     }
 
@@ -1502,6 +1507,7 @@ pub fn build_daily_pulse(
             proactive_item_id: None,
             commitment_id: None,
             watcher_id: None,
+            dual_reply_bundle: None,
         });
     }
 

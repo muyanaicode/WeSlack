@@ -38,6 +38,7 @@ import type {
   DaemonRuntimeStatus,
   DailyPulseCard,
   DailyPulseReport,
+  DualStrategyReplyBundle,
   DailyRhythmBrief,
   EntityJourneyReport,
   EvidenceReport,
@@ -1480,7 +1481,7 @@ export function createWeSlackActions(s: StateHandle) {
   const generateFollowupDraftPreview = async (
     sessionId: string,
     sessionTitle?: string,
-  ): Promise<{ draft: string; sources: string[] } | null> => {
+  ): Promise<{ draft: string; sources: string[]; bundle?: DualStrategyReplyBundle | null } | null> => {
     if (!sessionId) return null;
     s.setBusyAction(`followup-${sessionId}`);
     const res = await callBackendRpc<{
@@ -1488,14 +1489,16 @@ export function createWeSlackActions(s: StateHandle) {
       draft?: string;
       sources?: string[];
       source_kind?: string;
+      bundle?: DualStrategyReplyBundle | null;
     }>("followup_draft_generate", { session_id: sessionId, save: true });
     s.setBusyAction(null);
     if (!res.ok) {
       s.pushToast(res.error.message);
       return null;
     }
-    const draft = (res.data.draft_text ?? res.data.draft ?? "").trim();
-    const sources = Array.isArray(res.data.sources) ? res.data.sources : [];
+    const bundle = res.data.bundle ?? null;
+    const draft = (res.data.draft_text ?? res.data.draft ?? bundle?.suggested_reply ?? "").trim();
+    const sources = Array.isArray(res.data.sources) ? res.data.sources : (bundle?.sources ?? []);
     if (!draft) {
       s.pushToast("暂未生成可编辑回复");
       return null;
@@ -1505,12 +1508,13 @@ export function createWeSlackActions(s: StateHandle) {
       [sessionId]: {
         text: draft,
         sources,
-        sourceKind: res.data.source_kind ?? "followup",
+        sourceKind: res.data.source_kind ?? bundle?.source_kind ?? "followup",
         updatedAtTs: Math.floor(Date.now() / 1000),
+        bundle,
       },
     }));
-    s.pushToast(`已按你的口吻为「${sessionTitle || "该聊天"}」生成回复，可先改字再复制`);
-    return { draft, sources };
+    s.pushToast(`已按你的口吻为「${sessionTitle || "该聊天"}」生成双策略建议，可先核对再复制`);
+    return { draft, sources, bundle };
   };
 
   const handleGenerateFollowupDraft = async (sessionId: string, sessionTitle?: string) => {

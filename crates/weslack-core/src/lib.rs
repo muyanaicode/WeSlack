@@ -28,6 +28,7 @@ pub mod personal_brain;
 pub mod proactive;
 pub mod provider_config;
 pub mod rpc;
+pub mod sales_audit;
 pub mod security;
 pub mod session_focus;
 pub mod skills_registry;

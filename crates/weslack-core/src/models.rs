@@ -1619,6 +1619,99 @@ pub struct DailyPulseCard {
     pub commitment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watcher_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_reply_bundle: Option<DualStrategyReplyBundle>,
+}
+
+/// 会话内带连续 `#1..#N` 编号与不可见降级标记的聊天条目（用于拟复上下文与反幻觉透传）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NumberedTranscriptItem {
+    pub seq_no: usize,
+    pub message_id: String,
+    pub timestamp: i64,
+    pub sender_name: String,
+    pub is_owner: bool,
+    pub display_text: String,
+    pub degradation: DegradationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invisible_notice: Option<String>,
+}
+
+/// 不可见引用 / 未读取图片 / 未转写语音的结构化反幻觉警告。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnseenReferenceNotice {
+    pub seq_no: usize,
+    pub message_id: String,
+    pub kind: DegradationKind,
+    pub notice: String,
+}
+
+/// 跨消息报价或数字矛盾预警（如 `#21(2w、4w)` vs `#22(4万、20万)`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PriceConflictAlert {
+    pub seq_a: usize,
+    pub seq_b: usize,
+    pub amounts_a: Vec<String>,
+    pub amounts_b: Vec<String>,
+    pub summary: String,
+}
+
+/// 回复草稿中的软硬承诺风控红警条目。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitmentWarning {
+    pub trigger_phrase: String,
+    pub kind: String,
+    pub warning_text: String,
+}
+
+/// 双策略回复中的单条正交策略卡（含外贸双语「中文意思」与承诺风控红警）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplyStrategyOption {
+    pub strategy_id: String,
+    pub title: String,
+    pub premise: String,
+    pub reply: String,
+    pub chinese_meaning: String,
+    #[serde(default)]
+    pub commitment_warnings: Vec<CommitmentWarning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_commitment_note: Option<String>,
+}
+
+/// 长窗口 6 维履约欠账单维摘要。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FulfillmentDebtItem {
+    pub dimension: String,
+    pub dimension_label: String,
+    #[serde(default)]
+    pub seq_nos: Vec<usize>,
+    pub summary: String,
+    pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+}
+
+/// 双策略分层回复包（向后兼容原 `suggested_reply: Option<String>`，并扩展正交策略卡、元决策与风险预警）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DualStrategyReplyBundle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_reply: Option<String>,
+    #[serde(default)]
+    pub strategies: Vec<ReplyStrategyOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_recommendation: Option<String>,
+    #[serde(default)]
+    pub price_conflicts: Vec<PriceConflictAlert>,
+    #[serde(default)]
+    pub unseen_references: Vec<UnseenReferenceNotice>,
+    #[serde(default)]
+    pub fulfillment_debts: Vec<FulfillmentDebtItem>,
+    #[serde(default)]
+    pub scanned_messages: usize,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub source_kind: String,
 }
 
 /// 每日有限精选 Pulse 报告（`get_daily_pulse` RPC 权威契约）。

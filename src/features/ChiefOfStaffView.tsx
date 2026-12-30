@@ -9,8 +9,8 @@ import { EvidenceAnswerCard } from "./EvidenceAnswerCard";
 import type {
   AgendaSlot, AgentChat, AgentChatTurn, AgentDeliverables, AgentExecutor, AgentSkillSummary,
   ChatSession, CommitmentsRadarReport, DailyPulseCard, DailyPulseReport, DailyRhythmBrief,
-  EvidenceReport, LivingBrainSnapshot, LivingThreadTurn, MaterialAsset, MemorySheetTarget,
-  OwnerVoiceProfile, PersonalAgentPersona, PersonalBriefReport, ProactiveItem,
+  DualStrategyReplyBundle, EvidenceReport, LivingBrainSnapshot, LivingThreadTurn, MaterialAsset,
+  MemorySheetTarget, OwnerVoiceProfile, PersonalAgentPersona, PersonalBriefReport, ProactiveItem,
   SessionDraftStateEntry, WatchSubscription,
 } from "../types";
 
@@ -66,7 +66,7 @@ export interface ChiefOfStaffViewProps {
   onGenerateFollowupPreview?: (
     sessionId: string,
     sessionTitle?: string,
-  ) => Promise<{ draft: string; sources: string[] } | null>;
+  ) => Promise<{ draft: string; sources: string[]; bundle?: DualStrategyReplyBundle | null } | null>;
   onOpenMemorySheet?: (target: MemorySheetTarget) => void;
   onJumpToSession?: (sessionId: string) => void;
   onApproveTask?: (taskId: string) => void;

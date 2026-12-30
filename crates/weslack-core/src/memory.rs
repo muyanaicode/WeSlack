@@ -187,6 +187,126 @@ fn is_superseding_fact_update(text: &str) -> bool {
     UPDATE_CUES.iter().any(|c| text.contains(c))
 }
 
+/// 从文本中抽取并归一化后的金额条目（统一处理 `2w`/`4w`/`20万`/`5k`/`1.5万`/`¥`/`$` 等中英文写法）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtractedAmount {
+    pub raw: String,
+    pub currency: String,
+    pub unit_value: f64,
+    pub normalized_key: String,
+    pub display_normalized: String,
+}
+
+fn format_numeric_canon(val: f64) -> String {
+    let rounded = (val * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format!("{}", rounded.round() as i64)
+    } else {
+        let s = format!("{rounded:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn parse_normalized_amount(raw_slice: &str) -> Option<ExtractedAmount> {
+    let compact: String = raw_slice.split_whitespace().collect::<Vec<_>>().join("");
+    if compact.is_empty() {
+        return None;
+    }
+    let lower = compact.to_ascii_lowercase();
+    let currency = if lower.starts_with("usd")
+        || lower.starts_with("us$")
+        || lower.starts_with('$')
+        || lower.ends_with("美元")
+        || lower.ends_with("美金")
+    {
+        "USD"
+    } else {
+        "CNY"
+    };
+    let multiplier = if lower.ends_with("万元") || lower.ends_with('万') || lower.ends_with('w') {
+        10_000.0
+    } else if lower.ends_with("千元") || lower.ends_with('千') || lower.ends_with('k') {
+        1_000.0
+    } else {
+        1.0
+    };
+    let num_str: String = compact
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if num_str.is_empty() || num_str == "." {
+        return None;
+    }
+    let base: f64 = num_str.parse().ok()?;
+    if !base.is_finite() || base <= 0.0 {
+        return None;
+    }
+    let unit_value = base * multiplier;
+    let canon_num = format_numeric_canon(unit_value);
+    let normalized_key = format!("{currency}:{canon_num}");
+    let symbol = if currency == "USD" { "$" } else { "¥" };
+    let display_normalized = format!("{symbol}{canon_num}");
+    Some(ExtractedAmount {
+        raw: compact,
+        currency: currency.to_string(),
+        unit_value,
+        normalized_key,
+        display_normalized,
+    })
+}
+
+/// 抽取单条消息内的全部报价/金额数字（支持 `2w` / `4w` / `20万` / `5k` / `1.5万` / `¥` / `$`），并过滤 `2week`/`5kg` 等非金额词。
+pub fn extract_all_amounts(text: &str) -> Vec<ExtractedAmount> {
+    static AMOUNT_ALL_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = AMOUNT_ALL_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:(?:¥|￥|RMB\s*|CNY\s*|USD\s*|US\$\s*|\$)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:万元|万|千元|千|[wk]))?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万|千元|千|美元|美金|元|块|[wk]))",
+        )
+        .ok()
+    }) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for m in re.find_iter(text) {
+        let matched = m.as_str();
+        let starts_digit = matched
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false);
+        if starts_digit {
+            let prev_blocked = text[..m.start()]
+                .chars()
+                .next_back()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                .unwrap_or(false);
+            if prev_blocked {
+                continue;
+            }
+        }
+        let ends_ascii_letter = matched
+            .chars()
+            .next_back()
+            .map(|c| c.is_ascii_alphabetic())
+            .unwrap_or(false);
+        if ends_ascii_letter {
+            let next_blocked = text[m.end()..]
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false);
+            if next_blocked {
+                continue;
+            }
+        }
+        if let Some(parsed) = parse_normalized_amount(matched) {
+            out.push(parsed);
+        }
+    }
+    out
+}
+
 fn extract_provenance_facts(
     memory_id: &str,
     session_id: &str,
@@ -195,42 +315,44 @@ fn extract_provenance_facts(
     text: &str,
     now_ts: i64,
 ) -> Vec<(MemoryFactClaim, bool)> {
-    static PRICE_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static DEADLINE_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let price_re = PRICE_RE.get_or_init(|| {
-        Regex::new(r"(?:(?:¥|￥|RMB\s*|USD\s*|\$)\s*\d[\d,]*(?:\.\d+)?(?:\s*万)?|\d+(?:\.\d+)?\s*(?:万元|万|元))").ok()
-    });
     let deadline_re = DEADLINE_RE.get_or_init(|| {
         Regex::new(r"(?:\d{1,2}月\d{1,2}[日号]|本月\d{1,2}[日号]|周[一二三四五六日天]\d{1,2}:\d{2})").ok()
     });
     let supersedes = is_superseding_fact_update(text);
     let mut out = Vec::new();
-    if let Some(re) = price_re.as_ref() {
-        if let Some(m) = re.find(text) {
-            let norm: String = m.as_str().split_whitespace().collect::<Vec<_>>().join("");
-            if !norm.is_empty() {
-                out.push((
-                    MemoryFactClaim {
-                        fact_id: slug_hash("fact-price", &format!("{memory_id}|{msg_id}|{norm}")),
-                        memory_id: memory_id.to_string(),
-                        category: "price".to_string(),
-                        claim_text: truncate_chars(text, 100),
-                        normalized_val: norm,
-                        source_msg_id: msg_id.to_string(),
-                        source_session_id: session_id.to_string(),
-                        source_ts: msg_ts,
-                        status: "active".to_string(),
-                        superseded_by: None,
-                        updated_at_ts: now_ts,
-                    },
-                    supersedes,
-                ));
-            }
+    let mut seen_price_keys: BTreeSet<String> = BTreeSet::new();
+    for amt in extract_all_amounts(text) {
+        if !seen_price_keys.insert(amt.normalized_key.clone()) {
+            continue;
         }
+        out.push((
+            MemoryFactClaim {
+                fact_id: slug_hash(
+                    "fact-price",
+                    &format!("{memory_id}|{msg_id}|{}", amt.normalized_key),
+                ),
+                memory_id: memory_id.to_string(),
+                category: "price".to_string(),
+                claim_text: truncate_chars(text, 100),
+                normalized_val: amt.display_normalized,
+                source_msg_id: msg_id.to_string(),
+                source_session_id: session_id.to_string(),
+                source_ts: msg_ts,
+                status: "active".to_string(),
+                superseded_by: None,
+                updated_at_ts: now_ts,
+            },
+            supersedes,
+        ));
     }
     if let Some(re) = deadline_re.as_ref() {
-        if let Some(m) = re.find(text) {
+        let mut seen_ddls: BTreeSet<String> = BTreeSet::new();
+        for m in re.find_iter(text) {
             let norm = m.as_str().to_string();
+            if !seen_ddls.insert(norm.clone()) {
+                continue;
+            }
             out.push((
                 MemoryFactClaim {
                     fact_id: slug_hash("fact-ddl", &format!("{memory_id}|{msg_id}|{norm}")),
@@ -1277,34 +1399,27 @@ pub fn detect_fact_conflicts(facts: &[String]) -> Vec<String> {
     if facts.len() < 2 {
         return Vec::new();
     }
-    static AMOUNT_RE: OnceLock<Regex> = OnceLock::new();
-    let amount_re = AMOUNT_RE.get_or_init(|| {
-        Regex::new(r"(?:(?:¥|￥|RMB\s*|USD\s*|\$)\s*\d[\d,]*(?:\.\d+)?(?:\s*万)?|\d+(?:\.\d+)?\s*(?:万元|万|元))")
-            .unwrap_or_else(|_| Regex::new(r"¥\d+").unwrap_or_else(|_| unreachable!()))
-    });
-    static DATE_RE: OnceLock<Regex> = OnceLock::new();
+    static DATE_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let date_re = DATE_RE.get_or_init(|| {
-        Regex::new(r"(?:\d{1,2}月\d{1,2}[日号]|本月\d{1,2}[日号]|周[一二三四五六日天]\d{1,2}:\d{2})")
-            .unwrap_or_else(|_| Regex::new(r"\d+号").unwrap_or_else(|_| unreachable!()))
+        Regex::new(r"(?:\d{1,2}月\d{1,2}[日号]|本月\d{1,2}[日号]|周[一二三四五六日天]\d{1,2}:\d{2})").ok()
     });
 
-    let mut amounts: BTreeSet<String> = BTreeSet::new();
+    let mut amounts_by_norm: BTreeMap<String, String> = BTreeMap::new();
     let mut deadlines: BTreeSet<String> = BTreeSet::new();
     for fact in facts {
-        for m in amount_re.find_iter(fact) {
-            let norm = m.as_str().split_whitespace().collect::<Vec<_>>().join("");
-            if !norm.is_empty() {
-                amounts.insert(norm);
-            }
+        for amt in extract_all_amounts(fact) {
+            amounts_by_norm.entry(amt.normalized_key).or_insert(amt.raw);
         }
-        for m in date_re.find_iter(fact) {
-            deadlines.insert(m.as_str().to_string());
+        if let Some(re) = date_re.as_ref() {
+            for m in re.find_iter(fact) {
+                deadlines.insert(m.as_str().to_string());
+            }
         }
     }
 
     let mut alerts = Vec::new();
-    if amounts.len() >= 2 {
-        let preview: Vec<String> = amounts.into_iter().take(4).collect();
+    if amounts_by_norm.len() >= 2 {
+        let preview: Vec<String> = amounts_by_norm.into_values().take(4).collect();
         alerts.push(format!(
             "检测到多版本金额口径（{}），请核对最新定版",
             preview.join(" / ")
