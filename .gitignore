@@ -10,8 +10,11 @@ target/
 *.db-wal
 *.db-shm
 .weslack-data/
+.weslack-data*
 .agent-context/
 staging/
+.gemini-swarm/
+.cursor/rules/egc-context.mdc
 
 # Secrets & environment
 .env
