@@ -618,11 +618,12 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         const templateAppliedMode =
           quoteReceipt.template_mode === "template_placeholder_fill" ||
           quoteReceipt.template_mode === "template_sheet_append";
-        const hasTemplateInvolved = Boolean(
-          quoteReceipt.template_used || lastSubmittedTemplatePath,
-        );
-        const templateVerified =
-          !hasTemplateInvolved || quoteReceipt.template_untouched === true;
+        // 仅当后端实际套用了模板或关联了原模板文件且 `template_untouched !== true` 时触发告警；
+        // 标准回退（built_in 且无 template_used）或缺少 template_mode 时保持正常保存状态与中性文案。
+        const templateIntegrityAlert =
+          (Boolean(quoteReceipt.template_used) || templateAppliedMode) &&
+          quoteReceipt.template_untouched !== true;
+        const templateVerified = !templateIntegrityAlert;
         const templateLabel = quoteReceipt.template_used
           ? extractFileName(quoteReceipt.template_used)
           : "";
