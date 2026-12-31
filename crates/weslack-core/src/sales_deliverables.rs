@@ -370,8 +370,14 @@ def read_safe_xlsx_zip(src_path):
                 if info.is_dir():
                     continue
                 lower_name = name.lower()
-                if lower_name.startswith("xl/externallinks/"):
-                    fail("SECURITY_ERROR", "所选模板包含外部链接对象（externalLinks），出于安全策略已拒绝处理。")
+                if (
+                    lower_name.startswith("xl/externallinks/")
+                    or lower_name == "xl/connections.xml"
+                    or lower_name.startswith("xl/querytables/")
+                    or lower_name.startswith("xl/embeddings/")
+                    or lower_name.startswith("xl/activex/")
+                ):
+                    fail("SECURITY_ERROR", "所选模板包含外部数据连接、嵌入对象或控件，出于安全策略已拒绝处理。")
                 if name in entries or lower_name in seen_lower:
                     fail("SECURITY_ERROR", "所选模板压缩包包含重复条目，已拒绝处理。")
                 seen_lower.add(lower_name)
@@ -1118,11 +1124,33 @@ def main():
     if not sheet_elems:
         fail("INVALID_XLSX", "所选 .xlsx 模板不包含任何工作表。")
 
+    # Reject external-target or dangerous data/object relationships across ALL .rels parts
+    # and reject external data sources inside pivot caches.
+    forbidden_rel_suffixes = (
+        "/externallink",
+        "/connections",
+        "/querytable",
+        "/oleobject",
+        "/package",
+        "/control",
+    )
+    for part_name, part_bytes in entries.items():
+        lower_part = part_name.lower()
+        if lower_part.endswith(".rels"):
+            rel_root = parse_xml_strict(entries, part_name)
+            for rel in rel_root.findall(f"{{{PKG_REL_NS}}}Relationship"):
+                tmode = (rel.attrib.get("TargetMode") or "").strip().lower()
+                rtype = (rel.attrib.get("Type") or "").strip().lower()
+                rtgt = (rel.attrib.get("Target") or "").strip().lower()
+                if tmode == "external" or rtype.endswith(forbidden_rel_suffixes) or "externallinks/" in rtgt:
+                    fail("SECURITY_ERROR", "所选模板包含外部链接或外部数据连接关系，出于安全策略已拒绝处理。")
+        elif lower_part.startswith("xl/pivotcache/") and lower_part.endswith(".xml"):
+            pc_text = part_bytes.decode("utf-8", errors="ignore").lower()
+            if "externaldata" in pc_text or 'type="external"' in pc_text or "type='external'" in pc_text:
+                fail("SECURITY_ERROR", "所选模板透视表包含外部数据源连接，出于安全策略已拒绝处理。")
+
     rid_to_target = {}
     for rel in wb_rels_root.findall(f"{{{PKG_REL_NS}}}Relationship"):
-        rel_type = rel.attrib.get("Type", "").lower()
-        if rel_type.endswith("/externallink") or "externallinks/" in rel.attrib.get("Target", "").lower():
-            fail("SECURITY_ERROR", "所选模板包含外部工作簿链接关系（externalLink），出于安全策略已拒绝处理。")
         rid_to_target[rel.attrib.get("Id", "")] = rel.attrib.get("Target", "")
 
     sheet_paths = []

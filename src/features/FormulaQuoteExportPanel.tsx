@@ -171,8 +171,12 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
       const res = await pickXlsxTemplateFile(
         "请选择公司报价模板或客户 Excel 询价表（只读，绝不改动原件）",
       );
-      if (quoteInFlightRef.current) return;
+      if (quoteInFlightRef.current) {
+        onNotify?.("当前正在生成报价单，此次选择的模板未覆盖，请待生成完成后重试。");
+        return;
+      }
       if (!res.supported) {
+        setQuoteError(null);
         onNotify?.("当前环境暂不支持打开系统文件选择窗口，可直接粘贴 Excel 模板路径。");
         shouldFocusTemplateInput = true;
         return;
@@ -181,6 +185,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         setQuoteReceipt(null);
         setLastSubmittedTemplatePath("");
         setQuoteError("未能打开系统文件选择窗口，请重试或直接粘贴 Excel 模板文件路径。");
+        shouldFocusTemplateInput = true;
         return;
       }
       if (res.path) {
@@ -189,12 +194,14 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
           setQuoteReceipt(null);
           setLastSubmittedTemplatePath("");
           setQuoteError("请选择标准 Excel 模板文件（.xlsx）后重试。");
+          shouldFocusTemplateInput = true;
           return;
         }
         setQuoteError(null);
         setCustomTemplatePath(picked);
         setQuoteReceipt(null);
         setLastSubmittedTemplatePath("");
+        shouldFocusTemplateInput = true;
         onNotify?.("已选择 Excel 模板，补全明细后点下方按钮即可尝试套用生成。");
       }
     } catch (err) {
@@ -658,7 +665,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched === true && quoteReceipt.template_mode === "built_in" && (
               <p className="muted-copy">
-                本次未套用该模板，已改用系统标准公式表生成报价单（原模板「{templateLabel}」完好未改动）。如需套用原模板排版，请确认模板为标准未加密的 .xlsx 文件后重试。
+                本次未套用该模板，已改用系统标准报价表生成报价单（原模板「{templateLabel}」完好未改动）。如需套用原模板排版，请确认模板为标准未加密的 Excel 文件后重试。
               </p>
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched === true && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
@@ -666,14 +673,19 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
                 已生成报价单，模板套用方式未返回（关联文件：{templateLabel}）。
               </p>
             )}
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && templateAppliedMode && (
+              <p className="muted-copy">
+                已按所选模板「{extractFileName(lastSubmittedTemplatePath)}」处理并生成报价单。
+              </p>
+            )}
             {!quoteReceipt.template_used && lastSubmittedTemplatePath && quoteReceipt.template_mode === "built_in" && (
               <p className="muted-copy">
                 本次未套用所选模板「{extractFileName(lastSubmittedTemplatePath)}」，已改用系统标准报价表生成。
               </p>
             )}
-            {!quoteReceipt.template_used && lastSubmittedTemplatePath && quoteReceipt.template_mode !== "built_in" && (
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
               <p className="muted-copy">
-                已生成报价单，所选模板「{extractFileName(lastSubmittedTemplatePath)}」的套用状态未返回。
+                已生成报价单，所选模板「{extractFileName(lastSubmittedTemplatePath)}」的套用方式未返回。
               </p>
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (
