@@ -621,7 +621,9 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         // 仅当后端实际套用了模板或关联了原模板文件且 `template_untouched !== true` 时触发告警；
         // 标准回退（built_in 且无 template_used）或缺少 template_mode 时保持正常保存状态与中性文案。
         const templateIntegrityAlert =
-          (Boolean(quoteReceipt.template_used) || templateAppliedMode) &&
+          (Boolean(quoteReceipt.template_used) ||
+            templateAppliedMode ||
+            (Boolean(lastSubmittedTemplatePath) && quoteReceipt.template_mode !== "built_in")) &&
           quoteReceipt.template_untouched !== true;
         const templateVerified = !templateIntegrityAlert;
         const templateLabel = quoteReceipt.template_used
@@ -692,9 +694,14 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
                 本次未套用所选模板「{extractFileName(lastSubmittedTemplatePath)}」，已改用系统标准报价表生成。
               </p>
             )}
-            {!quoteReceipt.template_used && lastSubmittedTemplatePath && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && quoteReceipt.template_untouched === true && (
               <p className="muted-copy">
-                已生成报价单，所选模板「{extractFileName(lastSubmittedTemplatePath)}」的套用方式未返回。
+                已生成报价单，所选模板「{extractFileName(lastSubmittedTemplatePath)}」的套用方式未返回，请打开文件核对排版。
+              </p>
+            )}
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && quoteReceipt.template_untouched !== true && (
+              <p className="body-copy">
+                注意：所选模板「{extractFileName(lastSubmittedTemplatePath)}」原件状态未能确认一致，发送前请先核对原模板文件。
               </p>
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (
