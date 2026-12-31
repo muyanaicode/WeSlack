@@ -619,7 +619,8 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
           quoteReceipt.template_mode === "template_placeholder_fill" ||
           quoteReceipt.template_mode === "template_sheet_append";
         const templateVerified =
-          !quoteReceipt.template_used || quoteReceipt.template_untouched === true;
+          quoteReceipt.template_untouched !== false &&
+          (!quoteReceipt.template_used || quoteReceipt.template_untouched === true);
         const templateLabel = quoteReceipt.template_used
           ? extractFileName(quoteReceipt.template_used)
           : "";
@@ -673,9 +674,14 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
                 已生成报价单，模板套用方式未返回（关联文件：{templateLabel}）。
               </p>
             )}
-            {!quoteReceipt.template_used && lastSubmittedTemplatePath && templateAppliedMode && (
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && templateAppliedMode && quoteReceipt.template_untouched === true && (
               <p className="muted-copy">
-                已按所选模板「{extractFileName(lastSubmittedTemplatePath)}」处理并生成报价单。
+                已只读套用所选模板「{extractFileName(lastSubmittedTemplatePath)}」，原模板完好未改动。
+              </p>
+            )}
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && templateAppliedMode && quoteReceipt.template_untouched !== true && (
+              <p className="body-copy">
+                注意：所选模板「{extractFileName(lastSubmittedTemplatePath)}」原件状态未能确认一致，发送前请先核对原模板文件。
               </p>
             )}
             {!quoteReceipt.template_used && lastSubmittedTemplatePath && quoteReceipt.template_mode === "built_in" && (
