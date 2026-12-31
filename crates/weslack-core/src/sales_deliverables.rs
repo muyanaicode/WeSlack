@@ -1122,16 +1122,6 @@ def main():
     def can_safely_shift_in_place():
         items_len = len(payload.get("items") or [])
         needs_row_shift = any(placeholder_has_item_row.get(p, False) for p in placeholder_sheets) and items_len != 1
-        if not needs_row_shift:
-            # Even without shifting, avoid mutating shared formulas on placeholder rows
-            for ws_path in placeholder_sheets:
-                ws_root = parsed_sheets[ws_path]
-                for f_el in ws_root.findall(f".//{{{MAIN_NS}}}f"):
-                    if (f_el.attrib.get("t") or "").lower() == "shared":
-                        return False
-            return True
-        if wb_root.find(f"{{{MAIN_NS}}}definedNames") is not None:
-            return False
         placeholder_names = {
             sheet_names_by_path.get(p, "").lower()
             for p in placeholder_sheets
@@ -1140,8 +1130,15 @@ def main():
         for ws_path in placeholder_sheets:
             ws_root = parsed_sheets[ws_path]
             for f_el in ws_root.findall(f".//{{{MAIN_NS}}}f"):
-                if (f_el.attrib.get("t") or "").lower() == "shared":
+                ftype = (f_el.attrib.get("t") or "").strip().lower()
+                if ftype and ftype != "normal":
                     return False
+        if not needs_row_shift:
+            return True
+        if wb_root.find(f"{{{MAIN_NS}}}definedNames") is not None:
+            return False
+        for ws_path in placeholder_sheets:
+            ws_root = parsed_sheets[ws_path]
             for dep_tag in (
                 "conditionalFormatting",
                 "dataValidations",
@@ -1154,10 +1151,9 @@ def main():
             ):
                 if ws_root.find(f"{{{MAIN_NS}}}{dep_tag}") is not None:
                     return False
-        for other_path, other_root in parsed_sheets.items():
-            if other_path in placeholder_sheets:
-                continue
-            for f_el in other_root.findall(f".//{{{MAIN_NS}}}f"):
+        # Check ALL sheets (including self-sheet qualified refs like `='报价'!E20` and cross-sheet refs)
+        for _any_path, any_root in parsed_sheets.items():
+            for f_el in any_root.findall(f".//{{{MAIN_NS}}}f"):
                 ftxt = (f_el.text or "").lower()
                 for pname in placeholder_names:
                     if f"{pname}!" in ftxt or f"'{pname}'!" in ftxt:
@@ -1165,7 +1161,12 @@ def main():
         return True
 
     original_sheet_count = len(sheet_paths)
-    if placeholder_sheets and can_safely_shift_in_place():
+    if placeholder_sheets:
+        if not can_safely_shift_in_place():
+            fail(
+                "INVALID_XLSX",
+                "模板占位符工作表包含共享/数组公式、跨表或带表名自引用、命名区域或表格对象，无法安全原位插行；请移除占位符改用「保留原表+追加明细」模式，或简化该工作表后重试。",
+            )
         mode = "template_placeholder_fill"
         any_item_row = False
         total_formulas = 0
