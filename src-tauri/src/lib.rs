@@ -270,6 +270,63 @@ async fn pick_deliverable_file(title: String) -> Result<Option<String>, String> 
 }
 
 #[tauri::command]
+async fn pick_xlsx_template_file(title: Option<String>) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("请选择公司报价模板或客户 Excel 询价表（只读，绝不改动原件）")
+            .to_string();
+        tauri::async_runtime::spawn_blocking(move || {
+            let output = std::process::Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "try",
+                    "-e",
+                    "POSIX path of (choose file with prompt (item 1 of argv) of type {\"xlsx\", \"org.openxmlformats.spreadsheetml.sheet\"})",
+                    "-e",
+                    "on error number -128",
+                    "-e",
+                    "return \"\"",
+                    "-e",
+                    "end try",
+                    "-e",
+                    "end run",
+                    "--",
+                    &prompt,
+                ])
+                .output()
+                .map_err(|e| format!("无法打开系统 Excel 模板选择窗口：{e}"))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("-128") {
+                    return Ok(None);
+                }
+                return Err(format!("打开 Excel 模板选择窗口失败：{}", stderr.trim()));
+            }
+            let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if picked.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(picked))
+            }
+        })
+        .await
+        .map_err(|e| format!("Excel 模板选择任务中断：{e}"))?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = title;
+        Err("当前系统暂不支持原生文件选择器，请直接粘贴 .xlsx 模板文件路径。".to_string())
+    }
+}
+
+#[tauri::command]
 async fn reveal_in_finder(
     state: State<'_, SidecarAppState>,
     path: String,
@@ -545,6 +602,7 @@ pub fn run() {
             focus_main_window,
             pick_directory,
             pick_deliverable_file,
+            pick_xlsx_template_file,
             reveal_in_finder
         ])
         .run(tauri::generate_context!())

@@ -12,11 +12,12 @@ import {
   IconAlert,
   IconCheck,
   IconChevronDown,
+  IconClose,
   IconFolder,
   IconPlus,
   IconTrash,
 } from "../components/Icons";
-import { callBackendRpc } from "../lib/bridge";
+import { callBackendRpc, pickXlsxTemplateFile } from "../lib/bridge";
 import type { FormulaQuoteExportReceipt } from "../types";
 
 export interface FormulaQuoteExportPanelProps {
@@ -51,6 +52,13 @@ function createEmptyRow(id: string): DraftQuoteRow {
   return { id, name: "", qty: "1", unitPrice: "", note: "" };
 }
 
+function extractFileName(rawPath: string): string {
+  const clean = rawPath.trim().replace(/[\\/]+$/, "");
+  if (!clean) return "";
+  const segments = clean.split(/[\\/]/);
+  return segments[segments.length - 1] || clean;
+}
+
 export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
   panelId,
   tabId,
@@ -67,6 +75,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
   const currencySelectId = useId();
   const fxInputId = useId();
   const taxInputId = useId();
+  const templateInputId = useId();
   const notesInputId = useId();
 
   const [customerName, setCustomerName] = useState<string>("");
@@ -75,6 +84,8 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
   const [currency, setCurrency] = useState<"CNY" | "USD" | "EUR">("CNY");
   const [fxRateDraft, setFxRateDraft] = useState<string>("");
   const [taxPercentDraft, setTaxPercentDraft] = useState<string>("0");
+  const [customTemplatePath, setCustomTemplatePath] = useState<string>("");
+  const [pickingTemplate, setPickingTemplate] = useState<boolean>(false);
   const [quoteNotes, setQuoteNotes] = useState<string>("");
   const [rows, setRows] = useState<DraftQuoteRow[]>(() => [createEmptyRow("row-1")]);
   const [quoteBusy, setQuoteBusy] = useState<boolean>(false);
@@ -84,7 +95,9 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
   const nextRowIdRef = useRef<number>(2);
   const lastSeedSignalRef = useRef<number>(0);
   const quoteInFlightRef = useRef<boolean>(false);
+  const pickingTemplateRef = useRef<boolean>(false);
   const customerInputRef = useRef<HTMLInputElement | null>(null);
+  const templateInputRef = useRef<HTMLInputElement | null>(null);
 
   // 仅在弹窗新打开（openSignal 递增）时回填默认汇率与客户名，绝不覆盖用户主动清空的操作
   useEffect(() => {
@@ -147,9 +160,48 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
     setQuoteReceipt(null);
   };
 
+  const handlePickTemplateFile = async () => {
+    if (pickingTemplateRef.current || quoteInFlightRef.current) return;
+    pickingTemplateRef.current = true;
+    setPickingTemplate(true);
+    setQuoteError(null);
+    try {
+      const res = await pickXlsxTemplateFile(
+        "请选择公司报价模板或客户 Excel 询价表（只读，绝不改动原件）",
+      );
+      if (!res.supported) {
+        onNotify?.("网页预览模式可直接粘贴 .xlsx 模板路径；在桌面版点此可弹出系统文件窗口。");
+        templateInputRef.current?.focus();
+        return;
+      }
+      if (res.error) {
+        setQuoteError(`${res.error} 请重试或直接粘贴 .xlsx 模板文件路径。`);
+        return;
+      }
+      if (res.path) {
+        setCustomTemplatePath(res.path);
+        setQuoteReceipt(null);
+        onNotify?.("已选中 Excel 模板（只读不改原件），补全明细后点下方按钮即可套用生成。");
+      }
+    } catch (err) {
+      console.error("[FormulaQuoteExportPanel] pickXlsxTemplateFile failed:", err);
+      setQuoteError("打开模板选择窗口时发生意外中断，请重试或直接粘贴 .xlsx 模板路径。");
+    } finally {
+      pickingTemplateRef.current = false;
+      setPickingTemplate(false);
+    }
+  };
+
+  const handleClearTemplate = () => {
+    if (quoteInFlightRef.current || pickingTemplateRef.current) return;
+    setCustomTemplatePath("");
+    setQuoteError(null);
+    setQuoteReceipt(null);
+  };
+
   const handleExportQuote = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (quoteInFlightRef.current) return;
+    if (quoteInFlightRef.current || pickingTemplateRef.current) return;
     setQuoteSubmitted(true);
     setQuoteError(null);
     const cleanCustomer = customerName.trim();
@@ -205,6 +257,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         usd_cny_rate: fxRaw !== "" ? fxNum : undefined,
         tax_rate_percent: taxNum,
         notes: quoteNotes.trim() || undefined,
+        template_path: customTemplatePath.trim() || undefined,
         items: parsedItems,
       });
       if (!res.ok) {
@@ -240,6 +293,54 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         生成的自动算价 Excel 报价单，打开 Excel 修改数量或单价会自动重算（含小计、税额与汇率换算），只保存到导出文件夹（
         <span className="mono">{exportDirLabel}</span>）。
       </p>
+
+      <div className="field-group">
+        <label htmlFor={templateInputId} className="field-label">
+          套用 Excel 报价模板或客户询价表（选填，原件只读绝不改动）
+        </label>
+        <div className="path-picker-row">
+          <input
+            ref={templateInputRef}
+            id={templateInputId}
+            type="text"
+            className="text-input mono"
+            placeholder="点右侧选择 .xlsx 模板，或留空自动套用模板文件夹里的模板"
+            value={customTemplatePath}
+            onChange={(e) => {
+              setCustomTemplatePath(e.target.value);
+              setQuoteError(null);
+              setQuoteReceipt(null);
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-compact"
+            data-testid="quote-pick-template-btn"
+            disabled={pickingTemplate || quoteBusy}
+            onClick={() => void handlePickTemplateFile()}
+          >
+            <IconFolder size={16} />
+            <span>{pickingTemplate ? "选择中…" : "选择 .xlsx 模板"}</span>
+          </button>
+          {customTemplatePath.trim() && (
+            <button
+              type="button"
+              className="btn btn-compact"
+              data-testid="quote-clear-template-btn"
+              disabled={pickingTemplate || quoteBusy}
+              onClick={handleClearTemplate}
+            >
+              <IconClose size={16} />
+              <span>清除</span>
+            </button>
+          )}
+        </div>
+        <p className="field-hint" data-testid="quote-template-hint">
+          {customTemplatePath.trim()
+            ? `已选择模板「${extractFileName(customTemplatePath)}」，生成时将保留原模板全部工作表且绝不改动原件。`
+            : "未单独选择时，会自动套用「模板文件夹」里的第一个 .xlsx 文件"}
+        </p>
+      </div>
 
       <div className="inline-form-grid">
         <div className="field-group">
@@ -461,55 +562,77 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
           type="submit"
           className="btn btn-primary"
           data-testid="quote-submit-btn"
-          disabled={quoteBusy}
+          disabled={quoteBusy || pickingTemplate}
         >
           <IconCheck size={16} />
           <span>{quoteBusy ? "正在生成 Excel 报价单…" : "一键生成自动算价 Excel 报价单"}</span>
         </button>
       </div>
 
-      {quoteReceipt && (
-        <section
-          className="status-banner status-banner-success"
-          role="status"
-          aria-live="polite"
-          data-testid="quote-result-card"
-        >
-          <div className="banner-title-row">
-            <IconCheck size={16} />
-            <span>已保存到导出文件夹 · 打开 Excel 修改数量或单价会自动重算</span>
-          </div>
-          <p className="body-copy">
-            已保存副本，可在访达中定位后预览或拖入微信 · {quoteReceipt.customer_name} · 共{" "}
-            {quoteReceipt.item_count} 项产品 · 合计 {quoteReceipt.currency}{" "}
-            {formatMoney(quoteReceipt.grand_total)}
-            {quoteReceipt.converted_currency && quoteReceipt.converted_total != null
-              ? `（折合 ${quoteReceipt.converted_currency} ${formatMoney(quoteReceipt.converted_total)}）`
-              : ""}
-            · 已内置 {quoteReceipt.formula_count} 处自动汇总
-          </p>
-          {quoteReceipt.template_used && quoteReceipt.template_untouched === true && (
-            <p className="muted-copy">已只读参考模板文件夹命名，原模板完好未改动。</p>
-          )}
-          {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (
-            <p className="body-copy" role="alert">
-              注意：模板文件夹原件状态未能确认一致，发送前请先核对原模板文件。
+      {quoteReceipt && (() => {
+        const templateVerified =
+          !quoteReceipt.template_used || quoteReceipt.template_untouched === true;
+        const templateLabel = quoteReceipt.template_used
+          ? extractFileName(quoteReceipt.template_used)
+          : "";
+        const preservedSheets =
+          typeof quoteReceipt.preserved_sheet_count === "number" &&
+          quoteReceipt.preserved_sheet_count > 0
+            ? quoteReceipt.preserved_sheet_count
+            : 1;
+        return (
+          <section
+            className={
+              templateVerified
+                ? "status-banner status-banner-success"
+                : "status-banner status-banner-error"
+            }
+            role={templateVerified ? "status" : "alert"}
+            aria-live={templateVerified ? "polite" : undefined}
+            data-testid="quote-result-card"
+          >
+            <div className="banner-title-row">
+              {templateVerified ? <IconCheck size={16} /> : <IconAlert size={16} />}
+              <span>
+                {templateVerified
+                  ? "已保存到导出文件夹 · 打开 Excel 修改数量或单价会自动重算"
+                  : "报价单已生成，但原模板状态未能确认一致 · 发送前请先核对"}
+              </span>
+            </div>
+            <p className="body-copy">
+              已保存副本，可在访达中定位后预览或拖入微信 · {quoteReceipt.customer_name} · 共{" "}
+              {quoteReceipt.item_count} 项产品 · 合计 {quoteReceipt.currency}{" "}
+              {formatMoney(quoteReceipt.grand_total)}
+              {quoteReceipt.converted_currency && quoteReceipt.converted_total != null
+                ? `（折合 ${quoteReceipt.converted_currency} ${formatMoney(quoteReceipt.converted_total)}）`
+                : ""}
+              · 已内置 {quoteReceipt.formula_count} 处自动汇总
             </p>
-          )}
-          <p className="muted-copy mono">{quoteReceipt.output_path}</p>
-          <div className="deliverable-actions">
-            <button
-              type="button"
-              className="btn btn-compact"
-              data-testid="quote-reveal-finder-btn"
-              onClick={() => void onRevealOrOpen(quoteReceipt.output_path, false)}
-            >
-              <IconFolder size={16} />
-              <span>在访达中显示报价单</span>
-            </button>
-          </div>
-        </section>
-      )}
+            {quoteReceipt.template_used && quoteReceipt.template_untouched === true && (
+              <p className="muted-copy">
+                已只读套用模板「{templateLabel}」（保留 {preservedSheets} 个工作表），原模板完好未改动。
+              </p>
+            )}
+            {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (
+              <p className="body-copy" role="alert">
+                注意：原模板「{templateLabel}」状态未能确认一致，发送前请先核对原模板文件。
+              </p>
+            )}
+            <p className="muted-copy mono">{quoteReceipt.output_path}</p>
+            <div className="deliverable-actions">
+              <button
+                type="button"
+                className="btn btn-compact"
+                data-testid="quote-reveal-finder-btn"
+                onClick={() => void onRevealOrOpen(quoteReceipt.output_path, false)}
+              >
+                <IconFolder size={16} />
+                <span>在访达中显示报价单</span>
+              </button>
+            </div>
+          </section>
+        );
+      })()}
     </form>
   );
 });

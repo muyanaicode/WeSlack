@@ -294,6 +294,30 @@ export async function pickDeliverableFile(
   }
 }
 
+/** 打开原生 macOS Excel 模板选择对话框，仅允许 .xlsx 文件（只读，绝不改动原件）。 */
+export async function pickXlsxTemplateFile(
+  title = "请选择公司报价模板或客户 Excel 询价表（只读，绝不改动原件）",
+): Promise<{ supported: boolean; path: string | null; error?: string }> {
+  if (!isTauriRuntime()) {
+    return { supported: false, path: null };
+  }
+  const tauriInvoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  if (!tauriInvoke) {
+    return { supported: false, path: null };
+  }
+  try {
+    const picked = await tauriInvoke<string | null>("pick_xlsx_template_file", { title });
+    return { supported: true, path: picked ?? null };
+  } catch (err) {
+    console.warn("[WeSlack Tauri] pick_xlsx_template_file failed:", err);
+    return {
+      supported: true,
+      path: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 /** 在访达中定位已导出的文件或导出文件夹（永不直接执行文件；Tauri 走原生命令，浏览器预览走受控本地 RPC）。 */
 export async function revealInFinder(
   path: string,

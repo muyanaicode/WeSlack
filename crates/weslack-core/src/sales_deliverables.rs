@@ -25,6 +25,7 @@ const SUPPORTED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 const SUPPORTED_WATERMARK_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "pdf"];
 const SAFE_OPEN_FILE_EXTS: &[&str] = &["xlsx", "pdf", "png", "jpg", "jpeg", "webp"];
 const MAX_WATERMARK_SOURCE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_XLSX_TEMPLATE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_PDF_WATERMARK_PAGES: usize = 120;
 
 #[cfg(target_os = "macos")]
@@ -199,6 +200,935 @@ finally:
     doc.close()
 "#;
 
+const INLINE_CLONE_FILL_XLSX_SCRIPT: &str = r##"
+import copy
+import io
+import json
+import posixpath
+import re
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+
+MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+XML_NS = "http://www.w3.org/XML/1998/namespace"
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+WS_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+WS_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+
+MAX_ENTRIES = 120
+MAX_TOTAL_UNCOMPRESSED = 24 * 1024 * 1024
+MAX_COMPRESSION_RATIO = 50.0
+
+XXE_BYTES_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+XXE_TEXT_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+CELL_REF_RE = re.compile(r"^([A-Z]{1,3})(\d+)$")
+FORMULA_TOKEN_RE = re.compile(
+    r'"(?:[^"]|"")*"'
+    r"|(?:'(?:[^']|'')*'|[A-Za-z0-9_\u4e00-\u9fff]+)!(?:\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?)"
+    r"|(?<![A-Za-z0-9_!])(\$?[A-Z]{1,3})(\$?)(\d+):(\$?[A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])"
+    r"|(?<![A-Za-z0-9_!:])(\$?[A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(:])"
+)
+BIDI_CODEPOINTS = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A)) | {0x200E, 0x200F, 0x061C}
+
+
+def fail(code, msg):
+    sys.stderr.write(f"{code}: {msg}\n")
+    sys.exit(2)
+
+
+def is_valid_xml_1_0_char(ch):
+    code = ord(ch)
+    return (
+        code in (0x09, 0x0A, 0x0D)
+        or (0x20 <= code <= 0xD7FF)
+        or (0xE000 <= code <= 0xFFFD)
+        or (0x10000 <= code <= 0x10FFFF)
+    )
+
+
+def clean_xml_text(raw):
+    if raw is None:
+        return ""
+    return "".join(
+        ch for ch in str(raw) if is_valid_xml_1_0_char(ch) and ord(ch) not in BIDI_CODEPOINTS
+    )
+
+
+def neutralize_excel_formula(raw):
+    s = clean_xml_text(raw)
+    dangerous = ("=", "+", "-", "@", "\t", "\r")
+    if s.startswith(dangerous) or s.lstrip().startswith(dangerous):
+        return "'" + s
+    return s
+
+
+def col_to_num(col):
+    n = 0
+    for ch in col:
+        n = n * 26 + (ord(ch) - ord("A") + 1)
+    return n
+
+
+def num_to_col(n):
+    chars = []
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
+def extract_ns_map(xml_bytes):
+    ns_map = {}
+    for _ev, (prefix, uri) in ET.iterparse(io.BytesIO(xml_bytes), events=("start-ns",)):
+        if prefix not in ns_map:
+            ns_map[prefix] = uri
+    return ns_map
+
+
+def serialize_xml(root, default_ns, ns_map=None):
+    ET.register_namespace("", default_ns)
+    if ns_map:
+        for prefix, uri in ns_map.items():
+            if prefix and uri != default_ns:
+                ET.register_namespace(prefix, uri)
+    if default_ns == MAIN_NS:
+        ET.register_namespace("r", REL_NS)
+    ign_key = f"{{{MC_NS}}}Ignorable"
+    raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    if ign_key in root.attrib:
+        head = raw.split(b">", 1)[0].decode("utf-8", errors="ignore")
+        prefixes = [p for p in root.attrib[ign_key].split() if f"xmlns:{p}=" in head]
+        if prefixes:
+            root.set(ign_key, " ".join(prefixes))
+        else:
+            del root.attrib[ign_key]
+        raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return raw
+
+
+def check_xxe_bytes(name, data):
+    lower_name = name.lower()
+    looks_xml = lower_name.endswith(".xml") or lower_name.endswith(".rels") or data.lstrip().startswith(b"<")
+    if not looks_xml:
+        return
+    if XXE_BYTES_RE.search(data):
+        fail("SECURITY_ERROR", f"模板 XML 条目（{name}）包含不安全的 DTD/ENTITY 声明，已拒绝处理。")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        decoded = data.decode("utf-16", errors="ignore")
+        if XXE_TEXT_RE.search(decoded):
+            fail("SECURITY_ERROR", f"模板 XML 条目（{name}）包含不安全的 DTD/ENTITY 声明，已拒绝处理。")
+
+
+def read_safe_xlsx_zip(src_path):
+    if not zipfile.is_zipfile(src_path):
+        fail("INVALID_XLSX", "所选模板文件不是有效的 Excel (.xlsx) 压缩包，请确认文件未损坏后重试。")
+    entries = {}
+    entry_order = []
+    total_uncompressed = 0
+    try:
+        with zipfile.ZipFile(src_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) == 0:
+                fail("INVALID_XLSX", "所选模板压缩包为空，无法套用。")
+            if len(infos) > MAX_ENTRIES:
+                fail("SECURITY_ERROR", "所选模板内部条目数超过 120 安全上限，已拒绝处理。")
+            for info in infos:
+                name = info.filename
+                if (
+                    not name
+                    or name.startswith("/")
+                    or "\\" in name
+                    or "\x00" in name
+                    or ":" in name
+                    or ".." in name.split("/")
+                ):
+                    fail("SECURITY_ERROR", "所选模板包含非法或目录穿越条目路径，已拒绝处理。")
+                unix_mode = (info.external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    fail("SECURITY_ERROR", "所选模板压缩包内含符号链接条目，已拒绝处理。")
+                if info.is_dir():
+                    continue
+                if name in entries:
+                    fail("SECURITY_ERROR", "所选模板压缩包包含重复条目，已拒绝处理。")
+                if info.file_size > MAX_TOTAL_UNCOMPRESSED:
+                    fail("SECURITY_ERROR", "所选模板解压体积超过 24 MB 安全上限，已拒绝处理。")
+                if info.file_size > 0 and info.compress_size == 0:
+                    fail("SECURITY_ERROR", "所选模板压缩元数据异常，已拒绝处理。")
+                if (
+                    info.file_size > 0
+                    and info.compress_size > 0
+                    and (info.file_size / info.compress_size) > MAX_COMPRESSION_RATIO
+                ):
+                    fail("SECURITY_ERROR", "所选模板压缩比超过 50 倍安全上限，已拒绝处理。")
+                chunks = []
+                entry_len = 0
+                with zf.open(info, "r") as fp:
+                    while True:
+                        chunk = fp.read(65536)
+                        if not chunk:
+                            break
+                        entry_len += len(chunk)
+                        total_uncompressed += len(chunk)
+                        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED:
+                            fail("SECURITY_ERROR", "所选模板解压总大小超过 24 MB 安全上限，已拒绝处理。")
+                        chunks.append(chunk)
+                data = b"".join(chunks)
+                if (
+                    entry_len > 0
+                    and info.compress_size > 0
+                    and (entry_len / info.compress_size) > MAX_COMPRESSION_RATIO
+                ):
+                    fail("SECURITY_ERROR", "所选模板实际压缩比超过 50 倍安全上限，已拒绝处理。")
+                check_xxe_bytes(name, data)
+                entries[name] = data
+                entry_order.append(name)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        fail("INVALID_XLSX", f"无法解析所选 .xlsx 模板文件（可能已损坏）：{exc}")
+    return entries, entry_order
+
+
+def parse_xml_strict(entries, path):
+    if path not in entries:
+        fail("INVALID_XLSX", f"所选 .xlsx 模板缺少关键结构文件：{path}")
+    try:
+        return ET.fromstring(entries[path])
+    except Exception as exc:
+        fail("INVALID_XLSX", f"所选 .xlsx 模板 XML 结构损坏（{path}）：{exc}")
+
+
+def resolve_rel_target(base_dir, target):
+    t = (target or "").strip()
+    if not t or "\\" in t or "\x00" in t:
+        fail("SECURITY_ERROR", "模板关系目标路径无效，已拒绝处理。")
+    if t.startswith("/"):
+        norm = posixpath.normpath(t.lstrip("/"))
+    else:
+        norm = posixpath.normpath(posixpath.join(base_dir, t)) if base_dir else posixpath.normpath(t)
+    if norm.startswith("..") or "/../" in f"/{norm}/":
+        fail("SECURITY_ERROR", "模板关系目标存在路径穿越，已拒绝处理。")
+    return norm
+
+
+def load_shared_strings(entries, wb_dir, wb_rels_root):
+    ss_path = None
+    for rel in wb_rels_root.findall(f"{{{PKG_REL_NS}}}Relationship"):
+        if rel.attrib.get("Type", "").endswith("/sharedStrings"):
+            ss_path = resolve_rel_target(wb_dir, rel.attrib.get("Target", ""))
+            break
+    if ss_path is None and "xl/sharedStrings.xml" in entries:
+        ss_path = "xl/sharedStrings.xml"
+    if ss_path is None or ss_path not in entries:
+        return []
+    ss_root = parse_xml_strict(entries, ss_path)
+    out = []
+    for si in ss_root.findall(f"{{{MAIN_NS}}}si"):
+        parts = [t.text or "" for t in si.findall(f".//{{{MAIN_NS}}}t")]
+        out.append("".join(parts))
+    return out
+
+
+def get_cell_text(c_elem, shared_strings):
+    t_attr = c_elem.attrib.get("t", "")
+    if t_attr == "s":
+        v = c_elem.find(f"{{{MAIN_NS}}}v")
+        if v is not None and v.text is not None:
+            try:
+                idx = int(v.text.strip())
+                if 0 <= idx < len(shared_strings):
+                    return shared_strings[idx]
+            except ValueError:
+                return None
+        return None
+    if t_attr == "inlineStr":
+        return "".join(t.text or "" for t in c_elem.findall(f".//{{{MAIN_NS}}}t"))
+    if t_attr == "str":
+        v = c_elem.find(f"{{{MAIN_NS}}}v")
+        return v.text or "" if v is not None else ""
+    return None
+
+
+def set_cell_inline_str(c_elem, text):
+    safe = neutralize_excel_formula(text)
+    style = c_elem.attrib.get("s")
+    ref = c_elem.attrib.get("r", "")
+    c_elem.clear()
+    if ref:
+        c_elem.set("r", ref)
+    if style is not None:
+        c_elem.set("s", style)
+    c_elem.set("t", "inlineStr")
+    is_el = ET.SubElement(c_elem, f"{{{MAIN_NS}}}is")
+    t_el = ET.SubElement(is_el, f"{{{MAIN_NS}}}t")
+    if safe.startswith(" ") or safe.endswith(" ") or "\n" in safe:
+        t_el.set(f"{{{XML_NS}}}space", "preserve")
+    t_el.text = safe
+
+
+def set_cell_number(c_elem, num_val):
+    style = c_elem.attrib.get("s")
+    ref = c_elem.attrib.get("r", "")
+    c_elem.clear()
+    if ref:
+        c_elem.set("r", ref)
+    if style is not None:
+        c_elem.set("s", style)
+    v_el = ET.SubElement(c_elem, f"{{{MAIN_NS}}}v")
+    v_el.text = f"{float(num_val):.6f}"
+
+
+def set_cell_formula(c_elem, formula, cached_val=None):
+    clean_f = formula.lstrip("=")
+    if "#REF!" in clean_f or "#VALUE!" in clean_f:
+        fail("INVALID_XLSX", "模板公式重算后出现无效引用，已中止生成。")
+    style = c_elem.attrib.get("s")
+    ref = c_elem.attrib.get("r", "")
+    c_elem.clear()
+    if ref:
+        c_elem.set("r", ref)
+    if style is not None:
+        c_elem.set("s", style)
+    f_el = ET.SubElement(c_elem, f"{{{MAIN_NS}}}f")
+    f_el.text = clean_f
+    if cached_val is not None:
+        v_el = ET.SubElement(c_elem, f"{{{MAIN_NS}}}v")
+        v_el.text = f"{float(cached_val):.6f}"
+
+
+def shift_formula_for_insert(formula, tpl_row, delta):
+    clean = (formula or "").lstrip("=")
+    if delta == 0:
+        return clean
+
+    def repl(m):
+        if m.group(1) is not None:
+            c1, d1, r1s, c2, d2, r2s = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
+            r1, r2 = int(r1s), int(r2s)
+            if r1 == tpl_row and r2 == tpl_row:
+                r2 = tpl_row + delta
+            elif r1 <= tpl_row <= r2:
+                r2 += delta
+            elif r1 > tpl_row and r2 > tpl_row:
+                r1 += delta
+                r2 += delta
+            return f"{c1}{d1}{r1}:{c2}{d2}{r2}"
+        if m.group(7) is not None:
+            c1, d1, r1s = m.group(7), m.group(8), m.group(9)
+            r1 = int(r1s)
+            if r1 > tpl_row:
+                r1 += delta
+            return f"{c1}{d1}{r1}"
+        return m.group(0)
+
+    return FORMULA_TOKEN_RE.sub(repl, clean)
+
+
+def rewrite_formula_for_cloned_row(formula, tpl_row, target_row):
+    clean = (formula or "").lstrip("=")
+    if target_row == tpl_row:
+        return clean
+
+    def repl(m):
+        if m.group(1) is not None:
+            c1, d1, r1s, c2, d2, r2s = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
+            r1 = target_row if int(r1s) == tpl_row else int(r1s)
+            r2 = target_row if int(r2s) == tpl_row else int(r2s)
+            return f"{c1}{d1}{r1}:{c2}{d2}{r2}"
+        if m.group(7) is not None:
+            c1, d1, r1s = m.group(7), m.group(8), m.group(9)
+            r1 = target_row if int(r1s) == tpl_row else int(r1s)
+            return f"{c1}{d1}{r1}"
+        return m.group(0)
+
+    return FORMULA_TOKEN_RE.sub(repl, clean)
+
+
+def shift_ref_range(ref_str, tpl_row, delta):
+    if delta == 0 or not ref_str:
+        return ref_str
+    parts = ref_str.split(":")
+    if len(parts) != 2:
+        m = CELL_REF_RE.match(ref_str)
+        if m and int(m.group(2)) > tpl_row:
+            return f"{m.group(1)}{int(m.group(2)) + delta}"
+        return ref_str
+    m1 = CELL_REF_RE.match(parts[0])
+    m2 = CELL_REF_RE.match(parts[1])
+    if not m1 or not m2:
+        return ref_str
+    r1, r2 = int(m1.group(2)), int(m2.group(2))
+    if r1 == tpl_row and r2 == tpl_row:
+        r2 = tpl_row + delta
+    elif r1 <= tpl_row <= r2:
+        r2 += delta
+    elif r1 > tpl_row and r2 > tpl_row:
+        r1 += delta
+        r2 += delta
+    return f"{m1.group(1)}{r1}:{m2.group(1)}{r2}"
+
+
+def build_scalar_map(payload):
+    fx = payload.get("usd_cny_rate")
+    tax_dec = float(payload.get("tax_decimal", 0.0))
+    return {
+        "{{customer_name}}": str(payload.get("customer_name", "")),
+        "{{quote_title}}": str(payload.get("quote_title", "")),
+        "{{date}}": str(payload.get("date_str", "")),
+        "{{quote_date}}": str(payload.get("date_str", "")),
+        "{{currency}}": str(payload.get("currency", "CNY")),
+        "{{notes}}": str(payload.get("notes", "")),
+        "{{usd_cny_rate}}": f"{fx}" if fx is not None else "未设置",
+        "{{fx_rate}}": f"{fx}" if fx is not None else "未设置",
+        "{{tax_rate}}": f"{tax_dec * 100.0:.1f}%",
+        "{{subtotal}}": f"{float(payload.get('subtotal', 0.0)):.2f}",
+        "{{tax_amount}}": f"{float(payload.get('tax_amount', 0.0)):.2f}",
+        "{{grand_total}}": f"{float(payload.get('grand_total', 0.0)):.2f}",
+    }
+
+
+def fill_placeholder_worksheet(ws_root, shared_strings, payload):
+    sheet_data = ws_root.find(f"{{{MAIN_NS}}}sheetData")
+    if sheet_data is None:
+        return False, 0
+
+    items = payload["items"]
+    scalar_map = build_scalar_map(payload)
+    rows = list(sheet_data.findall(f"{{{MAIN_NS}}}row"))
+
+    # Locate repeating template row containing {{item.name}} (or fallback any {{item.*}})
+    tpl_row_idx = None
+    tpl_row_num = None
+    for idx, row in enumerate(rows):
+        r_num = int(row.attrib.get("r", str(idx + 1)))
+        row_texts = [get_cell_text(c, shared_strings) or "" for c in row.findall(f"{{{MAIN_NS}}}c")]
+        if any("{{item.name}}" in t for t in row_texts):
+            tpl_row_idx = idx
+            tpl_row_num = r_num
+            break
+    if tpl_row_idx is None:
+        for idx, row in enumerate(rows):
+            r_num = int(row.attrib.get("r", str(idx + 1)))
+            row_texts = [get_cell_text(c, shared_strings) or "" for c in row.findall(f"{{{MAIN_NS}}}c")]
+            if any("{{item." in t for t in row_texts):
+                tpl_row_idx = idx
+                tpl_row_num = r_num
+                break
+
+    had_item_row = tpl_row_idx is not None
+    if had_item_row:
+        tpl_row_elem = rows[tpl_row_idx]
+        delta = len(items) - 1
+
+        # Detect qty & unit_price columns and whether row already has formula/total placeholder
+        qty_col = None
+        price_col = None
+        has_row_formula = False
+        for c_idx, c in enumerate(tpl_row_elem.findall(f"{{{MAIN_NS}}}c")):
+            ref = c.attrib.get("r", "")
+            m = CELL_REF_RE.match(ref)
+            col = m.group(1) if m else num_to_col(c_idx + 1)
+            if c.find(f"{{{MAIN_NS}}}f") is not None:
+                has_row_formula = True
+            txt = (get_cell_text(c, shared_strings) or "").strip()
+            if txt == "{{item.qty}}":
+                qty_col = col
+            elif txt == "{{item.unit_price}}":
+                price_col = col
+            elif txt in ("{{item.total}}", "{{item.subtotal}}", "{{item.amount}}"):
+                has_row_formula = True
+
+        # Shift rows > tpl_row_num downward and update all formulas outside tpl_row_num
+        if delta > 0:
+            for row in rows:
+                r_num = int(row.attrib.get("r", "0"))
+                if r_num == tpl_row_num:
+                    continue
+                new_r = r_num + delta if r_num > tpl_row_num else r_num
+                if new_r != r_num:
+                    row.set("r", str(new_r))
+                for c in row.findall(f"{{{MAIN_NS}}}c"):
+                    if new_r != r_num:
+                        ref = c.attrib.get("r", "")
+                        m = CELL_REF_RE.match(ref)
+                        if m:
+                            c.set("r", f"{m.group(1)}{new_r}")
+                    f_el = c.find(f"{{{MAIN_NS}}}f")
+                    if f_el is not None and f_el.text:
+                        shifted = shift_formula_for_insert(f_el.text, tpl_row_num, delta)
+                        if "#REF!" in shifted:
+                            fail("INVALID_XLSX", "扩展明细行后公式出现无效引用，已中止生成。")
+                        f_el.text = shifted
+                        for attr in ("t", "si", "ref", "ca"):
+                            f_el.attrib.pop(attr, None)
+                        v_el = c.find(f"{{{MAIN_NS}}}v")
+                        if v_el is not None:
+                            c.remove(v_el)
+
+            # Shift mergeCells & dimension if present
+            merge_cells = ws_root.find(f"{{{MAIN_NS}}}mergeCells")
+            if merge_cells is not None:
+                for mc in merge_cells.findall(f"{{{MAIN_NS}}}mergeCell"):
+                    if "ref" in mc.attrib:
+                        mc.set("ref", shift_ref_range(mc.attrib["ref"], tpl_row_num, delta))
+            dim = ws_root.find(f"{{{MAIN_NS}}}dimension")
+            if dim is not None and "ref" in dim.attrib:
+                dim.set("ref", shift_ref_range(dim.attrib["ref"], tpl_row_num, delta))
+
+        # Clone template row for every item
+        cloned_rows = []
+        for item_idx, item in enumerate(items):
+            target_r = tpl_row_num + item_idx
+            new_row = copy.deepcopy(tpl_row_elem)
+            new_row.set("r", str(target_r))
+            line_total = float(item["qty"]) * float(item["unit_price"])
+            item_tokens = {
+                "{{item.index}}": str(item_idx + 1),
+                "{{item.no}}": str(item_idx + 1),
+                "{{item.name}}": str(item["name"]),
+                "{{item.qty}}": str(item["qty"]),
+                "{{item.unit_price}}": str(item["unit_price"]),
+                "{{item.note}}": str(item.get("note") or ""),
+            }
+            occupied_cols = set()
+            for c_idx, c in enumerate(new_row.findall(f"{{{MAIN_NS}}}c")):
+                ref = c.attrib.get("r", "")
+                m = CELL_REF_RE.match(ref)
+                col = m.group(1) if m else num_to_col(c_idx + 1)
+                c.set("r", f"{col}{target_r}")
+                occupied_cols.add(col)
+
+                f_el = c.find(f"{{{MAIN_NS}}}f")
+                if f_el is not None and f_el.text:
+                    rewritten = rewrite_formula_for_cloned_row(f_el.text, tpl_row_num, target_r)
+                    set_cell_formula(c, rewritten, line_total if (qty_col and price_col and qty_col in rewritten and price_col in rewritten and "*" in rewritten) else None)
+                    continue
+
+                txt = get_cell_text(c, shared_strings)
+                if txt is None:
+                    continue
+                stripped = txt.strip()
+                if stripped in ("{{item.index}}", "{{item.no}}"):
+                    set_cell_number(c, item_idx + 1)
+                elif stripped == "{{item.qty}}":
+                    set_cell_number(c, item["qty"])
+                elif stripped == "{{item.unit_price}}":
+                    set_cell_number(c, item["unit_price"])
+                elif stripped in ("{{item.total}}", "{{item.subtotal}}", "{{item.amount}}"):
+                    qc = qty_col or "C"
+                    pc = price_col or "D"
+                    set_cell_formula(c, f"{qc}{target_r}*{pc}{target_r}", line_total)
+                elif stripped == "{{item.name}}":
+                    set_cell_inline_str(c, item["name"])
+                elif stripped == "{{item.note}}":
+                    set_cell_inline_str(c, item.get("note") or "")
+                elif "{{" in txt:
+                    replaced = txt
+                    for k, v in item_tokens.items():
+                        replaced = replaced.replace(k, v)
+                    for k, v in scalar_map.items():
+                        replaced = replaced.replace(k, v)
+                    set_cell_inline_str(c, replaced)
+
+            if not has_row_formula and qty_col and price_col:
+                next_col = num_to_col(max(col_to_num(qty_col), col_to_num(price_col)) + 1)
+                if next_col not in occupied_cols:
+                    fc = ET.SubElement(new_row, f"{{{MAIN_NS}}}c", {"r": f"{next_col}{target_r}"})
+                    set_cell_formula(fc, f"{qty_col}{target_r}*{price_col}{target_r}", line_total)
+
+            cloned_rows.append(new_row)
+
+        # Replace tpl_row_elem in sheetData at exact position
+        children = list(sheet_data)
+        pos = children.index(tpl_row_elem)
+        sheet_data.remove(tpl_row_elem)
+        for offset, cr in enumerate(cloned_rows):
+            sheet_data.insert(pos + offset, cr)
+
+    # Substitute scalar placeholders across all non-formula cells in this sheet
+    fx = payload.get("usd_cny_rate")
+    tax_dec = float(payload.get("tax_decimal", 0.0))
+    for row in sheet_data.findall(f"{{{MAIN_NS}}}row"):
+        for c in row.findall(f"{{{MAIN_NS}}}c"):
+            if c.find(f"{{{MAIN_NS}}}f") is not None:
+                continue
+            txt = get_cell_text(c, shared_strings)
+            if not txt or "{{" not in txt:
+                continue
+            stripped = txt.strip()
+            if stripped in ("{{usd_cny_rate}}", "{{fx_rate}}") and fx is not None:
+                set_cell_number(c, fx)
+            elif stripped == "{{tax_rate}}":
+                set_cell_number(c, tax_dec)
+            elif stripped == "{{subtotal}}":
+                set_cell_number(c, payload["subtotal"])
+            elif stripped == "{{tax_amount}}":
+                set_cell_number(c, payload["tax_amount"])
+            elif stripped == "{{grand_total}}":
+                set_cell_number(c, payload["grand_total"])
+            else:
+                replaced = txt
+                for k, v in scalar_map.items():
+                    replaced = replaced.replace(k, v)
+                set_cell_inline_str(c, replaced)
+
+    # Verify zero #REF! and count real formulas in this sheet
+    formula_count = 0
+    for f_el in sheet_data.findall(f".//{{{MAIN_NS}}}f"):
+        ftxt = (f_el.text or "").strip()
+        if ftxt:
+            if "#REF!" in ftxt or "#VALUE!" in ftxt:
+                fail("INVALID_XLSX", "模板公式检查发现无效引用，已中止生成。")
+            formula_count += 1
+
+    return had_item_row, formula_count
+
+
+def build_appended_quote_sheet(payload):
+    ws = ET.Element(f"{{{MAIN_NS}}}worksheet")
+    cols = ET.SubElement(ws, f"{{{MAIN_NS}}}cols")
+    for idx, width in ((1, "10"), (2, "34"), (3, "14"), (4, "20"), (5, "20"), (6, "26")):
+        ET.SubElement(cols, f"{{{MAIN_NS}}}col", {"min": str(idx), "max": str(idx), "width": width, "customWidth": "1"})
+    sd = ET.SubElement(ws, f"{{{MAIN_NS}}}sheetData")
+
+    def add_row(r_num, ht=None):
+        attrs = {"r": str(r_num)}
+        if ht is not None:
+            attrs["ht"] = str(ht)
+            attrs["customHeight"] = "1"
+        return ET.SubElement(sd, f"{{{MAIN_NS}}}row", attrs)
+
+    def add_str(row_el, ref, text, user_text=False):
+        c = ET.SubElement(row_el, f"{{{MAIN_NS}}}c", {"r": ref, "t": "inlineStr"})
+        safe = neutralize_excel_formula(text) if user_text else clean_xml_text(text)
+        is_el = ET.SubElement(c, f"{{{MAIN_NS}}}is")
+        t_el = ET.SubElement(is_el, f"{{{MAIN_NS}}}t")
+        if safe.startswith(" ") or safe.endswith(" ") or "\n" in safe:
+            t_el.set(f"{{{XML_NS}}}space", "preserve")
+        t_el.text = safe
+
+    def add_num(row_el, ref, val):
+        c = ET.SubElement(row_el, f"{{{MAIN_NS}}}c", {"r": ref})
+        v = ET.SubElement(c, f"{{{MAIN_NS}}}v")
+        v.text = f"{float(val):.6f}"
+
+    def add_formula(row_el, ref, formula, cached_val):
+        c = ET.SubElement(row_el, f"{{{MAIN_NS}}}c", {"r": ref})
+        f_el = ET.SubElement(c, f"{{{MAIN_NS}}}f")
+        f_el.text = formula
+        v_el = ET.SubElement(c, f"{{{MAIN_NS}}}v")
+        v_el.text = f"{float(cached_val):.6f}"
+
+    currency = payload["currency"]
+    fx = payload.get("usd_cny_rate")
+    tax_dec = float(payload.get("tax_decimal", 0.0))
+
+    r1 = add_row(1, 26)
+    add_str(r1, "A1", payload["quote_title"], user_text=True)
+
+    r2 = add_row(2)
+    add_str(r2, "A2", "客户名称")
+    add_str(r2, "B2", payload["customer_name"], user_text=True)
+    add_str(r2, "C2", "报价日期")
+    add_str(r2, "D2", payload["date_str"])
+
+    r3 = add_row(3)
+    add_str(r3, "A3", "报价币种")
+    add_str(r3, "B3", currency)
+    add_str(r3, "C3", "美元汇率 (1 USD = CNY)")
+    if fx is not None:
+        add_num(r3, "D3", fx)
+    else:
+        add_str(r3, "D3", "未设置")
+
+    r4 = add_row(4)
+    add_str(r4, "A4", "税率")
+    add_num(r4, "B4", tax_dec)
+    add_str(r4, "C4", "备注说明")
+    add_str(r4, "D4", f"套用只读模板：{payload['template_stem']}（原工作表与原模板均完好未改动）", user_text=True)
+
+    r6 = add_row(6, 22)
+    add_str(r6, "A6", "序号")
+    add_str(r6, "B6", "产品名称 / 规格")
+    add_str(r6, "C6", "数量")
+    add_str(r6, "D6", f"单价 ({currency})")
+    add_str(r6, "E6", f"小计 ({currency})")
+    add_str(r6, "F6", "备注")
+
+    first_item_row = 7
+    formula_count = 0
+    items = payload["items"]
+    for idx, item in enumerate(items):
+        r = first_item_row + idx
+        line_total = float(item["qty"]) * float(item["unit_price"])
+        row_el = add_row(r)
+        add_num(row_el, f"A{r}", idx + 1)
+        add_str(row_el, f"B{r}", item["name"], user_text=True)
+        add_num(row_el, f"C{r}", item["qty"])
+        add_num(row_el, f"D{r}", item["unit_price"])
+        add_formula(row_el, f"E{r}", f"C{r}*D{r}", line_total)
+        add_str(row_el, f"F{r}", item.get("note") or "", user_text=True)
+        formula_count += 1
+
+    last_item_row = first_item_row + len(items) - 1
+    sub_row = last_item_row + 1
+    tax_row = sub_row + 1
+    grand_row = tax_row + 1
+
+    r_sub = add_row(sub_row)
+    add_str(r_sub, f"D{sub_row}", "小计 (Subtotal)")
+    add_formula(r_sub, f"E{sub_row}", f"SUM(E{first_item_row}:E{last_item_row})", payload["subtotal"])
+    formula_count += 1
+
+    r_tax = add_row(tax_row)
+    add_str(r_tax, f"D{tax_row}", "税额 (Tax)")
+    add_formula(r_tax, f"E{tax_row}", f"E{sub_row}*$B$4", payload["tax_amount"])
+    formula_count += 1
+
+    r_grand = add_row(grand_row, 22)
+    add_str(r_grand, f"D{grand_row}", f"总计 ({currency})")
+    add_formula(r_grand, f"E{grand_row}", f"E{sub_row}+E{tax_row}", payload["grand_total"])
+    formula_count += 1
+
+    next_row = grand_row + 1
+    conv_cur = payload.get("converted_currency")
+    conv_val = payload.get("converted_total")
+    if conv_cur == "USD" and conv_val is not None:
+        r_fx = add_row(next_row)
+        add_str(r_fx, f"D{next_row}", "折合美元 (USD)")
+        add_formula(r_fx, f"E{next_row}", f"E{grand_row}/$D$3", conv_val)
+        formula_count += 1
+        next_row += 1
+    elif conv_cur == "CNY" and conv_val is not None:
+        r_fx = add_row(next_row)
+        add_str(r_fx, f"D{next_row}", "折合人民币 (CNY)")
+        add_formula(r_fx, f"E{next_row}", f"E{grand_row}*$D$3", conv_val)
+        formula_count += 1
+        next_row += 1
+
+    notes = (payload.get("notes") or "").strip()
+    if notes:
+        next_row += 1
+        r_note = add_row(next_row)
+        add_str(r_note, f"A{next_row}", "条款说明")
+        add_str(r_note, f"B{next_row}", notes, user_text=True)
+
+    return serialize_xml(ws, MAIN_NS), formula_count
+
+
+def append_new_worksheet(entries, entry_order, wb_root, wb_dir, wb_rels_root, ct_root, payload):
+    sheets_el = wb_root.find(f"{{{MAIN_NS}}}sheets")
+    existing_sheets = list(sheets_el.findall(f"{{{MAIN_NS}}}sheet"))
+    existing_names_lower = {(s.attrib.get("name") or "").lower() for s in existing_sheets}
+    existing_ids = []
+    for s in existing_sheets:
+        try:
+            existing_ids.append(int(s.attrib.get("sheetId", "0")))
+        except ValueError:
+            pass
+    new_sheet_id = max(existing_ids, default=0) + 1
+
+    existing_rids = set()
+    max_rid_num = 0
+    for rel in wb_rels_root.findall(f"{{{PKG_REL_NS}}}Relationship"):
+        rid = rel.attrib.get("Id", "")
+        existing_rids.add(rid)
+        m = re.match(r"^rId(\d+)$", rid)
+        if m:
+            max_rid_num = max(max_rid_num, int(m.group(1)))
+    rid_num = max_rid_num + 1
+    while f"rId{rid_num}" in existing_rids:
+        rid_num += 1
+    new_rid = f"rId{rid_num}"
+
+    sheet_num = len(existing_sheets) + 1
+    ws_rel_target = f"worksheets/sheet{sheet_num}.xml"
+    ws_zip_path = posixpath.join(wb_dir, ws_rel_target) if wb_dir else ws_rel_target
+    while ws_zip_path in entries:
+        sheet_num += 1
+        ws_rel_target = f"worksheets/sheet{sheet_num}.xml"
+        ws_zip_path = posixpath.join(wb_dir, ws_rel_target) if wb_dir else ws_rel_target
+
+    base_name = "自动算价明细"
+    cand_name = base_name
+    suffix = 2
+    while cand_name.lower() in existing_names_lower:
+        cand_name = f"{base_name}_{suffix}"
+        suffix += 1
+
+    ws_bytes, formula_count = build_appended_quote_sheet(payload)
+    entries[ws_zip_path] = ws_bytes
+    entry_order.append(ws_zip_path)
+
+    ET.SubElement(
+        sheets_el,
+        f"{{{MAIN_NS}}}sheet",
+        {"name": cand_name, "sheetId": str(new_sheet_id), f"{{{REL_NS}}}id": new_rid},
+    )
+    ET.SubElement(
+        wb_rels_root,
+        f"{{{PKG_REL_NS}}}Relationship",
+        {"Id": new_rid, "Type": WS_REL_TYPE, "Target": ws_rel_target},
+    )
+    ET.SubElement(
+        ct_root,
+        f"{{{CT_NS}}}Override",
+        {"PartName": f"/{ws_zip_path}", "ContentType": WS_CONTENT_TYPE},
+    )
+    return formula_count
+
+
+def main():
+    src_xlsx, dst_xlsx, payload_path = sys.argv[1:4]
+    with open(payload_path, "r", encoding="utf-8") as fp:
+        payload = json.load(fp)
+
+    entries, entry_order = read_safe_xlsx_zip(src_xlsx)
+    ct_ns = extract_ns_map(entries["[Content_Types].xml"]) if "[Content_Types].xml" in entries else {}
+    ct_root = parse_xml_strict(entries, "[Content_Types].xml")
+
+    wb_path = "xl/workbook.xml"
+    if "_rels/.rels" in entries:
+        root_rels = parse_xml_strict(entries, "_rels/.rels")
+        for rel in root_rels.findall(f"{{{PKG_REL_NS}}}Relationship"):
+            if rel.attrib.get("Type", "").endswith("/officeDocument"):
+                wb_path = resolve_rel_target("", rel.attrib.get("Target", "xl/workbook.xml"))
+                break
+
+    wb_dir = posixpath.dirname(wb_path)
+    wb_base = posixpath.basename(wb_path)
+    wb_rels_path = posixpath.join(wb_dir, "_rels", f"{wb_base}.rels") if wb_dir else posixpath.join("_rels", f"{wb_base}.rels")
+
+    wb_ns = extract_ns_map(entries[wb_path]) if wb_path in entries else {}
+    wb_rels_ns = extract_ns_map(entries[wb_rels_path]) if wb_rels_path in entries else {}
+    wb_root = parse_xml_strict(entries, wb_path)
+    wb_rels_root = parse_xml_strict(entries, wb_rels_path)
+
+    sheets_el = wb_root.find(f"{{{MAIN_NS}}}sheets")
+    if sheets_el is None:
+        fail("INVALID_XLSX", "所选 .xlsx 模板缺少工作表清单。")
+    sheet_elems = list(sheets_el.findall(f"{{{MAIN_NS}}}sheet"))
+    if not sheet_elems:
+        fail("INVALID_XLSX", "所选 .xlsx 模板不包含任何工作表。")
+
+    rid_to_target = {}
+    for rel in wb_rels_root.findall(f"{{{PKG_REL_NS}}}Relationship"):
+        rid_to_target[rel.attrib.get("Id", "")] = rel.attrib.get("Target", "")
+
+    sheet_paths = []
+    for s in sheet_elems:
+        rid = s.attrib.get(f"{{{REL_NS}}}id", "")
+        if rid not in rid_to_target:
+            fail("INVALID_XLSX", "所选 .xlsx 模板工作表关系缺失。")
+        ws_path = resolve_rel_target(wb_dir, rid_to_target[rid])
+        if ws_path not in entries:
+            fail("INVALID_XLSX", f"所选 .xlsx 模板缺少工作表文件：{ws_path}")
+        sheet_paths.append(ws_path)
+
+    # Clear stale calcChain.xml so Excel cleanly recalculates formulas on open
+    calc_chain_paths = [p for p in list(entries.keys()) if p.lower().endswith("/calcchain.xml") or p.lower() == "calcchain.xml"]
+    for cp in calc_chain_paths:
+        entries.pop(cp, None)
+        if cp in entry_order:
+            entry_order.remove(cp)
+    for rel in list(wb_rels_root.findall(f"{{{PKG_REL_NS}}}Relationship")):
+        if rel.attrib.get("Type", "").lower().endswith("/calcchain") or "calcchain.xml" in rel.attrib.get("Target", "").lower():
+            wb_rels_root.remove(rel)
+    for ov in list(ct_root.findall(f"{{{CT_NS}}}Override")):
+        if ov.attrib.get("PartName", "").lower().endswith("/calcchain.xml"):
+            ct_root.remove(ov)
+
+    calc_pr = wb_root.find(f"{{{MAIN_NS}}}calcPr")
+    if calc_pr is not None:
+        calc_pr.set("fullCalcOnLoad", "1")
+    else:
+        new_calc = ET.Element(f"{{{MAIN_NS}}}calcPr", {"fullCalcOnLoad": "1"})
+        insert_idx = len(wb_root)
+        after_calc_tags = {
+            f"{{{MAIN_NS}}}oleSize",
+            f"{{{MAIN_NS}}}customWorkbookViews",
+            f"{{{MAIN_NS}}}pivotCaches",
+            f"{{{MAIN_NS}}}smartTagPr",
+            f"{{{MAIN_NS}}}smartTagTypes",
+            f"{{{MAIN_NS}}}webPublishing",
+            f"{{{MAIN_NS}}}fileRecoveryPr",
+            f"{{{MAIN_NS}}}webPublishObjects",
+            f"{{{MAIN_NS}}}extLst",
+        }
+        for i, child in enumerate(list(wb_root)):
+            if child.tag in after_calc_tags:
+                insert_idx = i
+                break
+        wb_root.insert(insert_idx, new_calc)
+
+    shared_strings = load_shared_strings(entries, wb_dir, wb_rels_root)
+
+    # Inspect worksheets for placeholder tags ({{item.name}} / {{customer_name}})
+    parsed_sheets = {}
+    placeholder_sheets = []
+    for ws_path in sheet_paths:
+        ws_root = parse_xml_strict(entries, ws_path)
+        parsed_sheets[ws_path] = ws_root
+        has_trigger = False
+        for c in ws_root.findall(f".//{{{MAIN_NS}}}c"):
+            txt = get_cell_text(c, shared_strings)
+            if txt and ("{{item.name}}" in txt or "{{customer_name}}" in txt):
+                has_trigger = True
+                break
+        if has_trigger:
+            placeholder_sheets.append(ws_path)
+
+    original_sheet_count = len(sheet_paths)
+    if placeholder_sheets:
+        mode = "template_placeholder_fill"
+        any_item_row = False
+        total_formulas = 0
+        for ws_path in placeholder_sheets:
+            ws_ns = extract_ns_map(entries[ws_path])
+            ws_root = parsed_sheets[ws_path]
+            had_items, f_cnt = fill_placeholder_worksheet(ws_root, shared_strings, payload)
+            any_item_row = any_item_row or had_items
+            total_formulas += f_cnt
+            entries[ws_path] = serialize_xml(ws_root, MAIN_NS, ws_ns)
+        preserved_sheets = original_sheet_count
+        if not any_item_row:
+            appended_f = append_new_worksheet(entries, entry_order, wb_root, wb_dir, wb_rels_root, ct_root, payload)
+            total_formulas += appended_f
+            preserved_sheets += 1
+    else:
+        mode = "template_sheet_append"
+        total_formulas = append_new_worksheet(entries, entry_order, wb_root, wb_dir, wb_rels_root, ct_root, payload)
+        preserved_sheets = original_sheet_count + 1
+
+    entries[wb_path] = serialize_xml(wb_root, MAIN_NS, wb_ns)
+    entries[wb_rels_path] = serialize_xml(wb_rels_root, PKG_REL_NS, wb_rels_ns)
+    entries["[Content_Types].xml"] = serialize_xml(ct_root, CT_NS, ct_ns)
+
+    with zipfile.ZipFile(dst_xlsx, "w", compression=zipfile.ZIP_DEFLATED) as out_zf:
+        for name in entry_order:
+            if name in entries:
+                out_zf.writestr(name, entries[name])
+
+    print(
+        json.dumps(
+            {
+                "mode": mode,
+                "preserved_sheets": preserved_sheets,
+                "formula_count": total_formulas,
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
+"##;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct WatermarkDeliverableRequest {
     pub source_path: String,
@@ -256,6 +1186,8 @@ pub struct FormulaQuoteExportRequest {
     pub notes: Option<String>,
     #[serde(default)]
     pub output_filename: Option<String>,
+    #[serde(default)]
+    pub template_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -275,6 +1207,10 @@ pub struct FormulaQuoteExportReceipt {
     pub formula_count: usize,
     pub template_used: Option<String>,
     pub template_untouched: bool,
+    #[serde(default)]
+    pub template_mode: String,
+    #[serde(default)]
+    pub preserved_sheet_count: usize,
     pub output_bytes: u64,
 }
 
@@ -311,7 +1247,7 @@ fn hash_and_copy_from_pinned_fd(
         .map_err(|e| WeSlackError::StorageIo(format!("读取原件大小失败：{e}")))?;
     if meta.len() > max_bytes {
         return Err(WeSlackError::InvalidInput(format!(
-            "原件体积超过 {} MB 上限，请先压缩后再加水印。",
+            "原件体积超过 {} MB 上限，请先精简后再重试。",
             max_bytes / (1024 * 1024)
         )));
     }
@@ -1550,20 +2486,494 @@ fn find_readonly_xlsx_template(template_dir: &Path) -> Option<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            if !p.is_file() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.starts_with('.') || name.starts_with("~$") {
                 return false;
             }
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            !name.starts_with('.')
-                && !name.starts_with("~$")
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("xlsx"))
-                    .unwrap_or(false)
+            let is_xlsx = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("xlsx"))
+                .unwrap_or(false);
+            if !is_xlsx {
+                return false;
+            }
+            match fs::symlink_metadata(p) {
+                Ok(m) => m.file_type().is_symlink() || m.is_file(),
+                Err(_) => false,
+            }
         })
         .collect();
     candidates.sort();
     candidates.into_iter().next()
+}
+
+struct PinnedXlsxTemplate {
+    canon_path: PathBuf,
+    stem: String,
+    sha256_before: String,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    staged_path: PathBuf,
+    explicit: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloneFillOutcome {
+    mode: String,
+    preserved_sheets: usize,
+    formula_count: usize,
+}
+
+fn file_starts_with_zip_magic(path: &Path) -> bool {
+    let mut f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == *b"PK\x03\x04"
+}
+
+/// 严格校验 `.xlsx` 模板路径并以单一 `O_NOFOLLOW` 句柄同步哈希拷贝到隔离 `0o700` 临时工作区（上限 10 MB），
+/// 彻底隔离外部子进程与原件，杜绝符号链接/敏感目录/应用包访问与 TOCTOU 替换。
+fn stage_pinned_xlsx_template(
+    raw_tpl: &str,
+    explicit: bool,
+    fallback_base: &Path,
+) -> Result<(TempWorkDir, PinnedXlsxTemplate)> {
+    let trimmed = raw_tpl.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control_char(c))
+    {
+        return Err(WeSlackError::InvalidInput(
+            "报价模板文件路径包含无效控制字符，请重新选择有效的 .xlsx 文件。".to_string(),
+        ));
+    }
+
+    let expanded_tpl = expand_tilde_lexical(Path::new(trimmed));
+    if expanded_tpl
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，报价模板路径不允许包含上级目录穿越符号（..），请重新选择。".to_string(),
+        ));
+    }
+    if let Ok(lmeta) = fs::symlink_metadata(&expanded_tpl) {
+        if lmeta.file_type().is_symlink() {
+            return Err(WeSlackError::InvalidInput(
+                "出于安全保护，报价模板不能是符号链接，请选择真实的本地 .xlsx 文件。".to_string(),
+            ));
+        }
+    }
+    if is_sensitive_open_path(&expanded_tpl) {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，禁止读取密钥、凭据、配置或数据库目录中的模板文件。".to_string(),
+        ));
+    }
+    if has_forbidden_bundle_or_exec_component(&expanded_tpl) {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，禁止读取应用程序包、工作流包或脚本目录中的模板文件。".to_string(),
+        ));
+    }
+
+    let resolved_tpl = resolve_canonical_safe_path(Path::new(trimmed), fallback_base);
+    if !resolved_tpl.exists() || !resolved_tpl.is_file() {
+        return Err(WeSlackError::InvalidInput(format!(
+            "找不到指定的报价模板文件，请重新选择：{trimmed}"
+        )));
+    }
+    let canon_tpl = fs::canonicalize(&resolved_tpl).map_err(|_| {
+        WeSlackError::InvalidInput(format!("无法读取指定的报价模板文件，请重新选择：{trimmed}"))
+    })?;
+    if !canon_tpl.is_file() {
+        return Err(WeSlackError::InvalidInput(
+            "报价模板必须是普通 .xlsx 文件，请重新选择。".to_string(),
+        ));
+    }
+
+    let ext_ok = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("xlsx"))
+            .unwrap_or(false)
+    };
+    if !ext_ok(&expanded_tpl) || !ext_ok(&canon_tpl) {
+        return Err(WeSlackError::InvalidInput(
+            "报价模板仅支持 .xlsx 格式的 Excel 文件，请重新选择。".to_string(),
+        ));
+    }
+    if is_sensitive_open_path(&canon_tpl) {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，禁止读取密钥、凭据、配置或数据库目录中的模板文件。".to_string(),
+        ));
+    }
+    if has_forbidden_bundle_or_exec_component(&canon_tpl) {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，禁止读取应用程序包、工作流包或脚本目录中的模板文件。".to_string(),
+        ));
+    }
+
+    let mut tpl_file = open_nofollow_and_verify_identity(&canon_tpl, false)?;
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        let m = tpl_file
+            .metadata()
+            .map_err(|e| WeSlackError::StorageIo(format!("读取报价模板文件描述符失败：{e}")))?;
+        (m.dev(), m.ino())
+    };
+
+    let work = TempWorkDir::create("xlsx-tpl")?;
+    let staged_tpl = work.0.join("template_input.xlsx");
+    let sha256_before =
+        hash_and_copy_from_pinned_fd(&mut tpl_file, &staged_tpl, MAX_XLSX_TEMPLATE_BYTES)?;
+    drop(tpl_file);
+
+    let stem = canon_tpl
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("报价单模板")
+        .to_string();
+
+    Ok((
+        work,
+        PinnedXlsxTemplate {
+            canon_path: canon_tpl,
+            stem,
+            sha256_before,
+            #[cfg(unix)]
+            dev_ino,
+            staged_path: staged_tpl,
+            explicit,
+        },
+    ))
+}
+
+/// 在隔离 `0o700` 临时工作区内通过 `python3 -I`（仅 stdlib `zipfile`/`xml.etree.ElementTree`/`json`/`re`）
+/// 真实克隆并填充多工作表 `.xlsx` 模板，永不向子进程传递原件路径。
+fn clone_and_fill_xlsx_template(
+    python_bin: &Path,
+    work_dir: &Path,
+    staged_tpl: &Path,
+    staged_out: &Path,
+    payload: &Value,
+) -> Result<CloneFillOutcome> {
+    let payload_path = work_dir.join("quote_payload.json");
+    let payload_bytes = serde_json::to_vec(payload)
+        .map_err(|e| WeSlackError::StorageIo(format!("序列化报价模板数据失败：{e}")))?;
+    fs::write(&payload_path, &payload_bytes)
+        .map_err(|e| WeSlackError::StorageIo(format!("写入临时报价参数失败：{e}")))?;
+
+    let src_arg = arg_for_work_dir(staged_tpl, work_dir);
+    let dst_arg = arg_for_work_dir(staged_out, work_dir);
+    let payload_arg = arg_for_work_dir(&payload_path, work_dir);
+
+    let output = Command::new(python_bin)
+        .current_dir(work_dir)
+        .args([
+            "-I",
+            "-c",
+            INLINE_CLONE_FILL_XLSX_SCRIPT,
+            &src_arg,
+            &dst_arg,
+            &payload_arg,
+        ])
+        .output()
+        .map_err(|e| WeSlackError::StorageIo(format!("调用本地模板引擎失败：{e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if let Some(msg) = stderr
+            .strip_prefix("SECURITY_ERROR:")
+            .or_else(|| stderr.strip_prefix("INVALID_XLSX:"))
+        {
+            return Err(WeSlackError::InvalidInput(msg.trim().to_string()));
+        }
+        return Err(WeSlackError::InvalidInput(format!(
+            "无法解析或套用所选 Excel 模板，请确认文件为未加密的 .xlsx 格式：{}",
+            if stderr.is_empty() {
+                "未知模板错误"
+            } else {
+                stderr.as_str()
+            }
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let outcome: CloneFillOutcome = serde_json::from_str(&stdout).map_err(|e| {
+        WeSlackError::StorageIo(format!("解析模板生成结果失败：{e}（stdout={stdout}）"))
+    })?;
+    if outcome.mode != "template_placeholder_fill" && outcome.mode != "template_sheet_append" {
+        return Err(WeSlackError::StorageIo(format!(
+            "模板引擎返回了未知模式：{}",
+            outcome.mode
+        )));
+    }
+    if outcome.preserved_sheets == 0 || !staged_out.is_file() {
+        return Err(WeSlackError::StorageIo(
+            "模板套用结果缺少有效输出文件，已自动中止。".to_string(),
+        ));
+    }
+    let out_len = fs::metadata(staged_out).map(|m| m.len()).unwrap_or(0);
+    if out_len == 0 {
+        return Err(WeSlackError::StorageIo(
+            "生成的报价单文件为空，已自动中止。".to_string(),
+        ));
+    }
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_builtin_formula_quote_xlsx(
+    title: &str,
+    customer_name: &str,
+    date_str: &str,
+    currency: &str,
+    fx_rate: Option<f64>,
+    tax_decimal: f64,
+    source_note: &str,
+    clean_items: &[QuoteLineItemInput],
+    subtotal: f64,
+    tax_amount: f64,
+    grand_total: f64,
+    converted_currency: Option<&str>,
+    converted_total_exact: Option<f64>,
+    notes: Option<&str>,
+) -> (Vec<u8>, usize) {
+    let mut rows_xml = String::with_capacity(4096);
+    // Row 1: Title
+    rows_xml.push_str(&format!(
+        r#"<row r="1" ht="26" customHeight="1">{}</row>"#,
+        xml_user_str_cell("A1", 1, title)
+    ));
+    // Row 2: Customer + Date
+    rows_xml.push_str(&format!(
+        r#"<row r="2">{}{}{}{}</row>"#,
+        xml_inline_str_cell("A2", 2, "客户名称"),
+        xml_user_str_cell("B2", 3, customer_name),
+        xml_inline_str_cell("C2", 2, "报价日期"),
+        xml_inline_str_cell("D2", 3, date_str),
+    ));
+    // Row 3: Currency + FX rate (D3 numeric when set)
+    let fx_cell = match fx_rate {
+        Some(rate) => xml_number_cell("D3", 4, rate),
+        None => xml_inline_str_cell("D3", 3, "未设置"),
+    };
+    rows_xml.push_str(&format!(
+        r#"<row r="3">{}{}{}{}</row>"#,
+        xml_inline_str_cell("A3", 2, "报价币种"),
+        xml_inline_str_cell("B3", 3, currency),
+        xml_inline_str_cell("C3", 2, "美元汇率 (1 USD = CNY)"),
+        fx_cell,
+    ));
+    // Row 4: Tax rate decimal in B4 + template note
+    rows_xml.push_str(&format!(
+        r#"<row r="4">{}{}{}{}</row>"#,
+        xml_inline_str_cell("A4", 2, "税率"),
+        xml_number_cell("B4", 7, tax_decimal),
+        xml_inline_str_cell("C4", 2, "备注说明"),
+        xml_user_str_cell("D4", 3, source_note),
+    ));
+    // Row 6: Table header
+    rows_xml.push_str(&format!(
+        r#"<row r="6" ht="22" customHeight="1">{}{}{}{}{}{}</row>"#,
+        xml_inline_str_cell("A6", 2, "序号"),
+        xml_inline_str_cell("B6", 2, "产品名称 / 规格"),
+        xml_inline_str_cell("C6", 2, "数量"),
+        xml_inline_str_cell("D6", 2, &format!("单价 ({currency})")),
+        xml_inline_str_cell("E6", 2, &format!("小计 ({currency})")),
+        xml_inline_str_cell("F6", 2, "备注"),
+    ));
+
+    let first_item_row: usize = 7;
+    let mut formula_count: usize = 0;
+
+    for (idx, item) in clean_items.iter().enumerate() {
+        let r = first_item_row + idx;
+        let line_total = item.qty * item.unit_price;
+        formula_count += 1;
+        rows_xml.push_str(&format!(
+            r#"<row r="{r}">{}{}{}{}{}{}</row>"#,
+            xml_number_cell(&format!("A{r}"), 4, (idx + 1) as f64),
+            xml_user_str_cell(&format!("B{r}"), 3, &item.name),
+            xml_number_cell(&format!("C{r}"), 4, item.qty),
+            xml_number_cell(&format!("D{r}"), 5, item.unit_price),
+            xml_formula_cell(&format!("E{r}"), 5, &format!("C{r}*D{r}"), line_total),
+            xml_user_str_cell(&format!("F{r}"), 3, item.note.as_deref().unwrap_or("")),
+        ));
+    }
+
+    let last_item_row = first_item_row + clean_items.len() - 1;
+    let sub_row = last_item_row + 1;
+    let tax_row = sub_row + 1;
+    let grand_row = tax_row + 1;
+
+    // Subtotal row: =SUM(E7:E{last_item_row})
+    formula_count += 1;
+    rows_xml.push_str(&format!(
+        r#"<row r="{sub_row}">{}{}</row>"#,
+        xml_inline_str_cell(&format!("D{sub_row}"), 2, "小计 (Subtotal)"),
+        xml_formula_cell(
+            &format!("E{sub_row}"),
+            5,
+            &format!("SUM(E{first_item_row}:E{last_item_row})"),
+            subtotal,
+        ),
+    ));
+    // Tax row: =E{sub_row}*$B$4
+    formula_count += 1;
+    rows_xml.push_str(&format!(
+        r#"<row r="{tax_row}">{}{}</row>"#,
+        xml_inline_str_cell(&format!("D{tax_row}"), 2, "税额 (Tax)"),
+        xml_formula_cell(
+            &format!("E{tax_row}"),
+            5,
+            &format!("E{sub_row}*$B$4"),
+            tax_amount,
+        ),
+    ));
+    // Grand Total row: =E{sub_row}+E{tax_row}
+    formula_count += 1;
+    rows_xml.push_str(&format!(
+        r#"<row r="{grand_row}" ht="22" customHeight="1">{}{}</row>"#,
+        xml_inline_str_cell(&format!("D{grand_row}"), 6, &format!("总计 ({currency})")),
+        xml_formula_cell(
+            &format!("E{grand_row}"),
+            6,
+            &format!("E{sub_row}+E{tax_row}"),
+            grand_total,
+        ),
+    ));
+
+    let mut next_row = grand_row + 1;
+    if let (Some(conv_cur), Some(conv_val)) = (converted_currency, converted_total_exact) {
+        if conv_cur == "USD" {
+            formula_count += 1;
+            rows_xml.push_str(&format!(
+                r#"<row r="{next_row}">{}{}</row>"#,
+                xml_inline_str_cell(&format!("D{next_row}"), 2, "折合美元 (USD)"),
+                xml_formula_cell(&format!("E{next_row}"), 5, &format!("E{grand_row}/$D$3"), conv_val),
+            ));
+            next_row += 1;
+        } else if conv_cur == "CNY" {
+            formula_count += 1;
+            rows_xml.push_str(&format!(
+                r#"<row r="{next_row}">{}{}</row>"#,
+                xml_inline_str_cell(&format!("D{next_row}"), 2, "折合人民币 (CNY)"),
+                xml_formula_cell(&format!("E{next_row}"), 5, &format!("E{grand_row}*$D$3"), conv_val),
+            ));
+            next_row += 1;
+        }
+    }
+
+    if let Some(note_text) = notes.map(str::trim).filter(|s| !s.is_empty()) {
+        next_row += 1;
+        rows_xml.push_str(&format!(
+            r#"<row r="{next_row}">{}{}</row>"#,
+            xml_inline_str_cell(&format!("A{next_row}"), 2, "条款说明"),
+            xml_user_str_cell(&format!("B{next_row}"), 3, note_text),
+        ));
+    }
+
+    let content_types_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>"#;
+
+    let root_rels_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+
+    let workbook_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="报价单 Quote" sheetId="1" r:id="rId1"/>
+  </sheets>
+  <calcPr fullCalcOnLoad="1"/>
+</workbook>"#;
+
+    let workbook_rels_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
+
+    let styles_xml = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="3">
+    <numFmt numFmtId="164" formatCode="#,##0.##"/>
+    <numFmt numFmtId="165" formatCode="#,##0.00"/>
+    <numFmt numFmtId="166" formatCode="0.0%"/>
+  </numFmts>
+  <fonts count="3">
+    <font><sz val="11"/><name val="PingFang SC"/></font>
+    <font><b/><sz val="14"/><name val="PingFang SC"/></font>
+    <font><b/><sz val="11"/><name val="PingFang SC"/></font>
+  </fonts>
+  <fills count="4">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFEEF2F6"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFE6F4EC"/><bgColor indexed="64"/></patternFill></fill>
+  </fills>
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border>
+      <left style="thin"><color rgb="FFD0D7DE"/></left>
+      <right style="thin"><color rgb="FFD0D7DE"/></right>
+      <top style="thin"><color rgb="FFD0D7DE"/></top>
+      <bottom style="thin"><color rgb="FFD0D7DE"/></bottom>
+      <diagonal/>
+    </border>
+  </borders>
+  <cellStyleXfs count="1">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+  </cellStyleXfs>
+  <cellXfs count="8">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+    <xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>
+    <xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+    <xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+    <xf numFmtId="165" fontId="2" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="166" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+  </cellXfs>
+</styleSheet>"##;
+
+    let sheet1_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cols>
+    <col min="1" max="1" width="10" customWidth="1"/>
+    <col min="2" max="2" width="34" customWidth="1"/>
+    <col min="3" max="3" width="14" customWidth="1"/>
+    <col min="4" max="4" width="20" customWidth="1"/>
+    <col min="5" max="5" width="20" customWidth="1"/>
+    <col min="6" max="6" width="26" customWidth="1"/>
+  </cols>
+  <sheetData>{rows_xml}</sheetData>
+</worksheet>"#
+    );
+
+    let zip_bytes = build_zip_store_archive(&[
+        ("[Content_Types].xml", content_types_xml.as_bytes()),
+        ("_rels/.rels", root_rels_xml.as_bytes()),
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", workbook_rels_xml.as_bytes()),
+        ("xl/styles.xml", styles_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes()),
+    ]);
+    (zip_bytes, formula_count)
 }
 
 /// 一键生成带真实可算 Excel 公式的报价单（`.xlsx`）：
@@ -1687,20 +3097,29 @@ pub fn export_formula_quote_xlsx(
         }
     }
 
-    // 只读探测模板夹（如存在 .xlsx 模板，记录前后 SHA-256 严格验证未改动原件）
-    let template_probe = template_dir
+    // 只读探测与单句柄锁定模板：支持显式 template_path 或自动读取 quote_template_dir 中首个 .xlsx；
+    // 全程 O_NOFOLLOW + (dev, ino) + 隔离 0o700 临时副本，绝不向外部进程暴露原件路径。
+    let fallback_base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let explicit_tpl = req
+        .template_path
         .as_deref()
-        .and_then(find_readonly_xlsx_template)
-        .map(|p| -> Result<(PathBuf, String, String)> {
-            let sha = sha256_file_hex(&p)?;
-            let stem = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("报价单模板")
-                .to_string();
-            Ok((p, sha, stem))
-        })
-        .transpose()?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let staged_tpl_state: Option<(TempWorkDir, PinnedXlsxTemplate)> =
+        if let Some(raw_tpl) = explicit_tpl {
+            Some(stage_pinned_xlsx_template(&raw_tpl, true, &fallback_base)?)
+        } else if let Some(auto_tpl) = template_dir.as_deref().and_then(find_readonly_xlsx_template)
+        {
+            Some(stage_pinned_xlsx_template(
+                &auto_tpl.to_string_lossy(),
+                false,
+                &fallback_base,
+            )?)
+        } else {
+            None
+        };
 
     fs::create_dir_all(&export_dir).map_err(|e| {
         WeSlackError::StorageIo(format!(
@@ -1738,306 +3157,189 @@ pub fn export_formula_quote_xlsx(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| {
-            template_probe
+            staged_tpl_state
                 .as_ref()
-                .map(|(_, _, stem)| format!("{stem} · {customer_name}"))
+                .map(|(_, tpl)| format!("{} · {customer_name}", tpl.stem))
         })
         .unwrap_or_else(|| format!("报价单 / Proforma Invoice · {customer_name}"));
 
-    let source_note = match &template_probe {
-        Some((_, _, stem)) => format!("参考只读模板：{stem}（原模板未改动）"),
+    let source_note = match &staged_tpl_state {
+        Some((_, tpl)) => format!("参考只读模板：{}（原模板未改动）", tpl.stem),
         None => "WeSlack 标准公式报价单（所有合计均为实时 Excel 公式）".to_string(),
     };
+    let converted_total = converted_total_exact.map(|v| (v * 100.0).round() / 100.0);
 
-    let mut rows_xml = String::with_capacity(4096);
-    // Row 1: Title
-    rows_xml.push_str(&format!(
-        r#"<row r="1" ht="26" customHeight="1">{}</row>"#,
-        xml_user_str_cell("A1", 1, &title)
-    ));
-    // Row 2: Customer + Date
-    rows_xml.push_str(&format!(
-        r#"<row r="2">{}{}{}{}</row>"#,
-        xml_inline_str_cell("A2", 2, "客户名称"),
-        xml_user_str_cell("B2", 3, &customer_name),
-        xml_inline_str_cell("C2", 2, "报价日期"),
-        xml_inline_str_cell("D2", 3, &date_str),
-    ));
-    // Row 3: Currency + FX rate (D3 numeric when set)
-    let fx_cell = match fx_rate {
-        Some(rate) => xml_number_cell("D3", 4, rate),
-        None => xml_inline_str_cell("D3", 3, "未设置"),
-    };
-    rows_xml.push_str(&format!(
-        r#"<row r="3">{}{}{}{}</row>"#,
-        xml_inline_str_cell("A3", 2, "报价币种"),
-        xml_inline_str_cell("B3", 3, &currency),
-        xml_inline_str_cell("C3", 2, "美元汇率 (1 USD = CNY)"),
-        fx_cell,
-    ));
-    // Row 4: Tax rate decimal in B4 + template note
-    rows_xml.push_str(&format!(
-        r#"<row r="4">{}{}{}{}</row>"#,
-        xml_inline_str_cell("A4", 2, "税率"),
-        xml_number_cell("B4", 7, tax_decimal),
-        xml_inline_str_cell("C4", 2, "备注说明"),
-        xml_user_str_cell("D4", 3, &source_note),
-    ));
-    // Row 6: Table header
-    rows_xml.push_str(&format!(
-        r#"<row r="6" ht="22" customHeight="1">{}{}{}{}{}{}</row>"#,
-        xml_inline_str_cell("A6", 2, "序号"),
-        xml_inline_str_cell("B6", 2, "产品名称 / 规格"),
-        xml_inline_str_cell("C6", 2, "数量"),
-        xml_inline_str_cell("D6", 2, &format!("单价 ({currency})")),
-        xml_inline_str_cell("E6", 2, &format!("小计 ({currency})")),
-        xml_inline_str_cell("F6", 2, "备注"),
-    ));
-
-    let first_item_row: usize = 7;
-    let mut formula_count: usize = 0;
-
-    for (idx, item) in clean_items.iter().enumerate() {
-        let r = first_item_row + idx;
-        let line_total = item.qty * item.unit_price;
-        formula_count += 1;
-        rows_xml.push_str(&format!(
-            r#"<row r="{r}">{}{}{}{}{}{}</row>"#,
-            xml_number_cell(&format!("A{r}"), 4, (idx + 1) as f64),
-            xml_user_str_cell(&format!("B{r}"), 3, &item.name),
-            xml_number_cell(&format!("C{r}"), 4, item.qty),
-            xml_number_cell(&format!("D{r}"), 5, item.unit_price),
-            xml_formula_cell(&format!("E{r}"), 5, &format!("C{r}*D{r}"), line_total),
-            xml_user_str_cell(&format!("F{r}"), 3, item.note.as_deref().unwrap_or("")),
-        ));
-    }
-
-    let last_item_row = first_item_row + clean_items.len() - 1;
-    let sub_row = last_item_row + 1;
-    let tax_row = sub_row + 1;
-    let grand_row = tax_row + 1;
-
-    // Subtotal row: =SUM(E7:E{last_item_row})
-    formula_count += 1;
-    rows_xml.push_str(&format!(
-        r#"<row r="{sub_row}">{}{}</row>"#,
-        xml_inline_str_cell(&format!("D{sub_row}"), 2, "小计 (Subtotal)"),
-        xml_formula_cell(
-            &format!("E{sub_row}"),
-            5,
-            &format!("SUM(E{first_item_row}:E{last_item_row})"),
-            subtotal,
-        ),
-    ));
-    // Tax row: =E{sub_row}*$B$4
-    formula_count += 1;
-    rows_xml.push_str(&format!(
-        r#"<row r="{tax_row}">{}{}</row>"#,
-        xml_inline_str_cell(&format!("D{tax_row}"), 2, "税额 (Tax)"),
-        xml_formula_cell(
-            &format!("E{tax_row}"),
-            5,
-            &format!("E{sub_row}*$B$4"),
-            tax_amount,
-        ),
-    ));
-    // Grand Total row: =E{sub_row}+E{tax_row}
-    formula_count += 1;
-    rows_xml.push_str(&format!(
-        r#"<row r="{grand_row}" ht="22" customHeight="1">{}{}</row>"#,
-        xml_inline_str_cell(&format!("D{grand_row}"), 6, &format!("总计 ({currency})")),
-        xml_formula_cell(
-            &format!("E{grand_row}"),
-            6,
-            &format!("E{sub_row}+E{tax_row}"),
-            grand_total,
-        ),
-    ));
-
-    let mut next_row = grand_row + 1;
-    let mut converted_total: Option<f64> = None;
-
-    if let (Some(conv_cur), Some(conv_val)) = (&converted_currency, converted_total_exact) {
-        if conv_cur == "USD" {
-            formula_count += 1;
-            rows_xml.push_str(&format!(
-                r#"<row r="{next_row}">{}{}</row>"#,
-                xml_inline_str_cell(&format!("D{next_row}"), 2, "折合美元 (USD)"),
-                xml_formula_cell(&format!("E{next_row}"), 5, &format!("E{grand_row}/$D$3"), conv_val),
+    // 若锁定了真实 .xlsx 模板且本机存在 python3，则在隔离工作区内真实克隆并保留全部工作表与样式；
+    // 显式指定了无效/非 ZIP 模板时严格 fail-closed 拒绝；仅当自动发现非 ZIP 占位文件或无 python3 时优雅回退纯 Rust 内置生成器。
+    let mut cloned_result: Option<(PathBuf, String, usize, usize)> = None;
+    if let Some((ref work, ref tpl)) = staged_tpl_state {
+        let is_zip = file_starts_with_zip_magic(&tpl.staged_path);
+        if !is_zip {
+            if tpl.explicit {
+                return Err(WeSlackError::InvalidInput(
+                    "所选模板文件不是有效的 Excel (.xlsx) 压缩包，请确认文件未损坏后重试。"
+                        .to_string(),
+                ));
+            }
+        } else if let Some(python_bin) = find_executable("python3") {
+            let staged_out = work.0.join("rendered_quote.xlsx");
+            let payload = json!({
+                "customer_name": customer_name,
+                "quote_title": title,
+                "date_str": date_str,
+                "currency": currency,
+                "usd_cny_rate": fx_rate,
+                "tax_decimal": tax_decimal,
+                "notes": req.notes.as_deref().map(str::trim).unwrap_or(""),
+                "template_stem": tpl.stem,
+                "items": clean_items,
+                "subtotal": subtotal,
+                "tax_amount": tax_amount,
+                "grand_total": grand_total,
+                "converted_currency": converted_currency,
+                "converted_total": converted_total_exact,
+            });
+            let outcome = clone_and_fill_xlsx_template(
+                &python_bin,
+                &work.0,
+                &tpl.staged_path,
+                &staged_out,
+                &payload,
+            )?;
+            let placed = place_staged_file_atomically_no_clobber(
+                &staged_out,
+                &canon_export_dir,
+                &desired_name,
+                &readonly_dirs,
+            )?;
+            cloned_result = Some((
+                placed,
+                outcome.mode,
+                outcome.preserved_sheets,
+                outcome.formula_count,
             ));
-            converted_total = Some((conv_val * 100.0).round() / 100.0);
-            next_row += 1;
-        } else if conv_cur == "CNY" {
-            formula_count += 1;
-            rows_xml.push_str(&format!(
-                r#"<row r="{next_row}">{}{}</row>"#,
-                xml_inline_str_cell(&format!("D{next_row}"), 2, "折合人民币 (CNY)"),
-                xml_formula_cell(&format!("E{next_row}"), 5, &format!("E{grand_row}*$D$3"), conv_val),
-            ));
-            converted_total = Some((conv_val * 100.0).round() / 100.0);
-            next_row += 1;
         }
     }
 
-    if let Some(note_text) = req.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        next_row += 1;
-        rows_xml.push_str(&format!(
-            r#"<row r="{next_row}">{}{}</row>"#,
-            xml_inline_str_cell(&format!("A{next_row}"), 2, "条款说明"),
-            xml_user_str_cell(&format!("B{next_row}"), 3, note_text),
-        ));
-    }
+    let (dst_path, template_mode, preserved_sheet_count, formula_count) =
+        if let Some(res) = cloned_result {
+            res
+        } else {
+            let (zip_bytes, built_in_formulas) = build_builtin_formula_quote_xlsx(
+                &title,
+                &customer_name,
+                &date_str,
+                &currency,
+                fx_rate,
+                tax_decimal,
+                &source_note,
+                &clean_items,
+                subtotal,
+                tax_amount,
+                grand_total,
+                converted_currency.as_deref(),
+                converted_total_exact,
+                req.notes.as_deref(),
+            );
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_out = validate_workspace_write_path(
+                &canon_export_dir.join(format!(
+                    ".weslack-quote-tmp-{}-{nanos}-{seq}.xlsx",
+                    std::process::id()
+                )),
+                &readonly_dirs,
+                &canon_export_dir,
+            )
+            .map_err(WeSlackError::InvalidInput)?;
 
-    let content_types_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
-</Types>"#;
-
-    let root_rels_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-</Relationships>"#;
-
-    let workbook_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets>
-    <sheet name="报价单 Quote" sheetId="1" r:id="rId1"/>
-  </sheets>
-  <calcPr fullCalcOnLoad="1"/>
-</workbook>"#;
-
-    let workbook_rels_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-</Relationships>"#;
-
-    let styles_xml = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <numFmts count="3">
-    <numFmt numFmtId="164" formatCode="#,##0.##"/>
-    <numFmt numFmtId="165" formatCode="#,##0.00"/>
-    <numFmt numFmtId="166" formatCode="0.0%"/>
-  </numFmts>
-  <fonts count="3">
-    <font><sz val="11"/><name val="PingFang SC"/></font>
-    <font><b/><sz val="14"/><name val="PingFang SC"/></font>
-    <font><b/><sz val="11"/><name val="PingFang SC"/></font>
-  </fonts>
-  <fills count="4">
-    <fill><patternFill patternType="none"/></fill>
-    <fill><patternFill patternType="gray125"/></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFEEF2F6"/><bgColor indexed="64"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFE6F4EC"/><bgColor indexed="64"/></patternFill></fill>
-  </fills>
-  <borders count="2">
-    <border><left/><right/><top/><bottom/><diagonal/></border>
-    <border>
-      <left style="thin"><color rgb="FFD0D7DE"/></left>
-      <right style="thin"><color rgb="FFD0D7DE"/></right>
-      <top style="thin"><color rgb="FFD0D7DE"/></top>
-      <bottom style="thin"><color rgb="FFD0D7DE"/></bottom>
-      <diagonal/>
-    </border>
-  </borders>
-  <cellStyleXfs count="1">
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
-  </cellStyleXfs>
-  <cellXfs count="8">
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
-    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
-    <xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>
-    <xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
-    <xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
-    <xf numFmtId="165" fontId="2" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
-    <xf numFmtId="166" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
-  </cellXfs>
-</styleSheet>"##;
-
-    let sheet1_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <cols>
-    <col min="1" max="1" width="10" customWidth="1"/>
-    <col min="2" max="2" width="34" customWidth="1"/>
-    <col min="3" max="3" width="14" customWidth="1"/>
-    <col min="4" max="4" width="20" customWidth="1"/>
-    <col min="5" max="5" width="20" customWidth="1"/>
-    <col min="6" max="6" width="26" customWidth="1"/>
-  </cols>
-  <sheetData>{rows_xml}</sheetData>
-</worksheet>"#
-    );
-
-    let zip_bytes = build_zip_store_archive(&[
-        ("[Content_Types].xml", content_types_xml.as_bytes()),
-        ("_rels/.rels", root_rels_xml.as_bytes()),
-        ("xl/workbook.xml", workbook_xml.as_bytes()),
-        ("xl/_rels/workbook.xml.rels", workbook_rels_xml.as_bytes()),
-        ("xl/styles.xml", styles_xml.as_bytes()),
-        ("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes()),
-    ]);
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_out = validate_workspace_write_path(
-        &canon_export_dir.join(format!(
-            ".weslack-quote-tmp-{}-{nanos}-{seq}.xlsx",
-            std::process::id()
-        )),
-        &readonly_dirs,
-        &canon_export_dir,
-    )
-    .map_err(WeSlackError::InvalidInput)?;
-
-    {
-        use std::io::Write;
-        let mut staged_file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_out)
-            .map_err(|e| WeSlackError::StorageIo(format!("创建报价单暂存文件失败：{e}")))?;
-        if let Err(e) = staged_file
-            .write_all(&zip_bytes)
-            .and_then(|_| staged_file.sync_all())
-        {
-            drop(staged_file);
-            let _ = fs::remove_file(&tmp_out);
-            return Err(WeSlackError::StorageIo(format!("写入报价单文件失败：{e}")));
-        }
-    }
-    let staged_guard = StagedFileGuard(tmp_out);
-    let dst_path = place_staged_file_atomically_no_clobber(
-        &staged_guard.0,
-        &canon_export_dir,
-        &desired_name,
-        &readonly_dirs,
-    )?;
+            {
+                let mut staged_file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_out)
+                    .map_err(|e| {
+                        WeSlackError::StorageIo(format!("创建报价单暂存文件失败：{e}"))
+                    })?;
+                if let Err(e) = staged_file
+                    .write_all(&zip_bytes)
+                    .and_then(|_| staged_file.sync_all())
+                {
+                    drop(staged_file);
+                    let _ = fs::remove_file(&tmp_out);
+                    return Err(WeSlackError::StorageIo(format!("写入报价单文件失败：{e}")));
+                }
+            }
+            let staged_guard = StagedFileGuard(tmp_out);
+            let placed = place_staged_file_atomically_no_clobber(
+                &staged_guard.0,
+                &canon_export_dir,
+                &desired_name,
+                &readonly_dirs,
+            )?;
+            (placed, "built_in".to_string(), 1usize, built_in_formulas)
+        };
 
     let mut template_used: Option<String> = None;
-    if let Some((tpl_path, sha_before, _)) = &template_probe {
-        let sha_after = match sha256_file_hex(tpl_path) {
+    if let Some((_work, tpl)) = &staged_tpl_state {
+        if dst_path == tpl.canon_path {
+            let _ = fs::remove_file(&dst_path);
+            return Err(WeSlackError::InvalidInput(
+                "拒绝覆写原模板文件：新报价单必须另存为新文件。".to_string(),
+            ));
+        }
+        let mut after_tpl_file = match open_nofollow_and_verify_identity(&tpl.canon_path, false) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_file(&dst_path);
+                return Err(e);
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let after_meta = match after_tpl_file.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = fs::remove_file(&dst_path);
+                    return Err(WeSlackError::StorageIo(format!(
+                        "复核报价模板描述符状态失败：{e}"
+                    )));
+                }
+            };
+            if (after_meta.dev(), after_meta.ino()) != tpl.dev_ino {
+                let _ = fs::remove_file(&dst_path);
+                return Err(WeSlackError::StorageIo(
+                    "检测到报价模板在导出期间被替换，已中止交付并清理导出副本，请立即核查原模板。"
+                        .to_string(),
+                ));
+            }
+        }
+        let sha_after = match sha256_reader_hex(&mut after_tpl_file) {
             Ok(sha) => sha,
             Err(e) => {
                 let _ = fs::remove_file(&dst_path);
                 return Err(e);
             }
         };
-        if &sha_after != sha_before {
+        if sha_after != tpl.sha256_before {
             let _ = fs::remove_file(&dst_path);
             return Err(WeSlackError::StorageIo(
                 "检测到报价模板文件校验不一致，已中止交付并清理导出副本。".to_string(),
             ));
         }
-        template_used = Some(tpl_path.to_string_lossy().to_string());
+        template_used = Some(tpl.canon_path.to_string_lossy().to_string());
+    }
+
+    let output_bytes = fs::metadata(&dst_path).map(|m| m.len()).unwrap_or(0);
+    if output_bytes == 0 {
+        let _ = fs::remove_file(&dst_path);
+        return Err(WeSlackError::StorageIo(
+            "生成的报价单文件为空，已自动清理。".to_string(),
+        ));
     }
 
     Ok(FormulaQuoteExportReceipt {
@@ -2056,7 +3358,9 @@ pub fn export_formula_quote_xlsx(
         formula_count,
         template_used,
         template_untouched: true,
-        output_bytes: zip_bytes.len() as u64,
+        template_mode,
+        preserved_sheet_count,
+        output_bytes,
     })
 }
 

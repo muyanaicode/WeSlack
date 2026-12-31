@@ -2,6 +2,12 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-31 · Sprint100 Track C · 真实多工作表 `.xlsx` 模板克隆与实时公式自动填充（`[checkpoint]` 本地已提交待集成）
+
+- **做了什么**：① Rust 后端（`sales_deliverables.rs`）：`FormulaQuoteExportRequest` 新增可选 `template_path`，`FormulaQuoteExportReceipt` 扩展 `template_mode` 与 `preserved_sheet_count`；对显式与自动发现模板统一执行符号链接/敏感路径/应用包/`..` 拦截 + `O_NOFOLLOW` 单句柄 `(dev, ino)` 锁定 + 10 MB 上限隔离 `0o700` 暂存；在隔离工作区内以 `python3 -I` 零第三方依赖完成 OOXML 克隆（120 条目 / 24 MB / 50x 压缩比 / XXE `<!DOCTYPE`/`<!ENTITY` / ZIP 路径穿越硬拦截），支持 `template_placeholder_fill`（解析 `sharedStrings` 占位符并扩展明细行、移位公式与合并单元格、保留样式 `s` 与其余工作表逐字节不变）与 `template_sheet_append`（100% 保留原工作表并追加唯一名 `自动算价明细` 实时公式表），无 `python3` 时回退纯 Rust 内置生成器，落盘后复核 `(dev, ino)` + `sha256_before == sha256_after`；② Tauri/前端（`src-tauri/src/lib.rs` / `bridge.ts` / `types.ts` / `FormulaQuoteExportPanel.tsx`）：新增 `/usr/bin/osascript` 显式 argv `.xlsx` 模板选择器 `pick_xlsx_template_file` 与防重入「选择 .xlsx 模板 / 清除」控件，结果卡如实展示保留工作表数与未改动状态。
+- **验证结果**：`multisheet_xlsx_template` 3/3 + `last_mile_deliverables` 5/5 + 全仓 Rust 173/173（`TZ=UTC cargo test --workspace --release --offline`，含 `perf_100x_budget` `bootstrap=6.48ms`、`hybrid_search=3.87ms`）PASS，`src-tauri` `cargo check --offline` 0 错 0 警；`npm run build` + `npm test`（`lint-invariants` 0/19 + `--selftest` 19/19、`tsc` 0 错、`node --test` 16/16、`verify:d041` 36/36）+ `design doctor --strict` 0/0 + `verify-modern-web --changed-only` 0 发现 + `verify-novice-readiness` `FormulaQuoteExportPanel.tsx` 100/100/100（0 P0/0 P1）全绿。
+- **阻碍与下一步**：本机并发高负载下 unoptimized debug `perf_100x_budget` 存在宿主机抖动，且 `23:40–23:59` 本地跨零点窗口会触及既有 `personal_agent_100x_brain` 当日去重用例；`TZ=UTC` release 全量 173/173 稳定 PASS。仅本地提交未推送、未构建 `.app`，待主控汇合复核。
+
 ## 🟢 2026-12-31 · Track 4 最后一公里闭环正式推送 `origin/main` 并签名安装 `/Applications/WeSlack.app`（`c208711`）
 
 - **Round 4 收口与全门禁**：补齐水印原件单句柄 `O_NOFOLLOW` + `(dev, ino)` 同步流式哈希拷贝（50 MB 上限）、PDF 120 页上限、`validate_watermark_text_input` & `xml_escape` 双向控制符拦截、非 macOS 显式报错、报价空单价/税率/汇率校验及 `template_untouched === true` 如实渲染；全仓 Rust 170/170 + `npm test`（16/16 + d041 36/36）+ `design doctor --strict` 0/0 + `verify-modern-web` 0 + D-044 `100/100/100` + `factory-guard` exit 0 + 跨模型盲审双路（Rust + React）`VERDICT: PASS` + AGOS `RUN-018` `ALLOW`。
