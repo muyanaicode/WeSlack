@@ -449,18 +449,52 @@ fn find_ffmpeg_bin() -> Option<PathBuf> {
     None
 }
 
+fn select_best_wxgf_hevc_stream(wxgf_bytes: &[u8]) -> Option<&[u8]> {
+    const VPS_MARKER: [u8; 5] = [0, 0, 0, 1, 0x40];
+    let mut vps_offsets = Vec::new();
+    let mut pos = 0usize;
+    while pos + VPS_MARKER.len() <= wxgf_bytes.len() {
+        if let Some(rel) = wxgf_bytes[pos..]
+            .windows(VPS_MARKER.len())
+            .position(|w| w == VPS_MARKER)
+        {
+            let idx = pos + rel;
+            vps_offsets.push(idx);
+            pos = idx + VPS_MARKER.len();
+        } else {
+            break;
+        }
+    }
+    if vps_offsets.len() >= 2 {
+        let mut best: Option<&[u8]> = None;
+        for (i, &start) in vps_offsets.iter().enumerate() {
+            let end = vps_offsets.get(i + 1).copied().unwrap_or(wxgf_bytes.len());
+            let seg = &wxgf_bytes[start..end];
+            if best.map(|b| seg.len() > b.len()).unwrap_or(true) {
+                best = Some(seg);
+            }
+        }
+        return best;
+    }
+    if let Some(&start) = vps_offsets.first() {
+        return Some(&wxgf_bytes[start..]);
+    }
+    let start = wxgf_bytes.windows(4).position(|w| w == [0, 0, 0, 1])?;
+    Some(&wxgf_bytes[start..])
+}
+
 fn transcode_wxgf_to_jpg(wxgf_bytes: &[u8], out_jpg: &Path) -> bool {
     if wxgf_bytes.len() > MAX_MEDIA_BYTES {
         return false;
     }
-    let Some(start) = wxgf_bytes.windows(4).position(|w| w == [0, 0, 0, 1]) else {
+    let Some(hevc_stream) = select_best_wxgf_hevc_stream(wxgf_bytes) else {
         return false;
     };
     let Some(ffmpeg) = find_ffmpeg_bin() else {
         return false;
     };
     let tmp_hevc = out_jpg.with_extension("tmp.hevc");
-    if write_secure_file(&tmp_hevc, &wxgf_bytes[start..]).is_err() {
+    if write_secure_file(&tmp_hevc, hevc_stream).is_err() {
         return false;
     }
     let ok = Command::new(ffmpeg)
@@ -922,5 +956,44 @@ mod tests {
         assert!(path.to_string_lossy().ends_with("_h.png"));
         assert_eq!(fs::read(path).expect("read decrypted"), hd_png);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn selects_largest_vps_segment_from_wxgf_container() {
+        let mut payload = b"wxgf".to_vec();
+        payload.extend_from_slice(&[0u8; 36]);
+        let mut alpha_mask = vec![0, 0, 0, 1, 0x40];
+        alpha_mask.extend_from_slice(&vec![0xaa; 195]);
+        let mut rgb_frame = vec![0, 0, 0, 1, 0x40];
+        rgb_frame.extend_from_slice(&vec![0xbb; 30_000]);
+        payload.extend_from_slice(&alpha_mask);
+        payload.extend_from_slice(&rgb_frame);
+
+        assert_eq!(
+            select_best_wxgf_hevc_stream(&payload),
+            Some(rgb_frame.as_slice())
+        );
+
+        let mut single = b"wxgf".to_vec();
+        single.extend_from_slice(&[0u8; 16]);
+        let mut vps_only = vec![0, 0, 0, 1, 0x40];
+        vps_only.extend_from_slice(&[0xcc; 256]);
+        single.extend_from_slice(&vps_only);
+        assert_eq!(
+            select_best_wxgf_hevc_stream(&single),
+            Some(vps_only.as_slice())
+        );
+
+        let mut non_vps = b"wxgf".to_vec();
+        non_vps.extend_from_slice(&[0u8; 12]);
+        let mut sps_stream = vec![0, 0, 0, 1, 0x42];
+        sps_stream.extend_from_slice(&[0xdd; 128]);
+        non_vps.extend_from_slice(&sps_stream);
+        assert_eq!(
+            select_best_wxgf_hevc_stream(&non_vps),
+            Some(sps_stream.as_slice())
+        );
+
+        assert_eq!(select_best_wxgf_hevc_stream(b"wxgf\x01\x02\x03\x04"), None);
     }
 }
