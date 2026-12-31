@@ -784,10 +784,19 @@ def fill_placeholder_worksheet(ws_root, shared_strings, payload):
                     set_cell_inline_str(c, replaced)
 
             if not has_row_formula and qty_col and price_col:
-                next_col = num_to_col(max(col_to_num(qty_col), col_to_num(price_col)) + 1)
+                next_col_num = max(col_to_num(qty_col), col_to_num(price_col)) + 1
+                next_col = num_to_col(next_col_num)
                 if next_col not in occupied_cols:
-                    fc = ET.SubElement(new_row, f"{{{MAIN_NS}}}c", {"r": f"{next_col}{target_r}"})
+                    fc = ET.Element(f"{{{MAIN_NS}}}c", {"r": f"{next_col}{target_r}"})
                     set_cell_formula(fc, f"{qty_col}{target_r}*{price_col}{target_r}", line_total)
+                    # Insert in strictly ascending OOXML column order so Excel never triggers a repair prompt.
+                    insert_pos = len(new_row)
+                    for idx_child, child in enumerate(list(new_row)):
+                        cm = CELL_REF_RE.match(child.attrib.get("r", ""))
+                        if cm and col_to_num(cm.group(1)) > next_col_num:
+                            insert_pos = idx_child
+                            break
+                    new_row.insert(insert_pos, fc)
 
             cloned_rows.append(new_row)
 
