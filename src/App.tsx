@@ -17,6 +17,7 @@ import { LivingBrainView } from "./features/LivingBrainView";
 import { MemoryHubView } from "./features/MemoryHubView";
 import { MemorySheet360Dialog } from "./features/MemorySheet360Dialog";
 import { OnboardingOverlay } from "./features/OnboardingOverlay";
+import { SalesDeliverablesDialog } from "./features/SalesDeliverablesDialog";
 import { SettingsDialog } from "./features/SettingsDialog";
 import { TokenMeterBar } from "./features/TokenMeterBar";
 import { createWeSlackActions } from "./hooks/useWeSlackActions";
@@ -721,6 +722,7 @@ export function App(): ReactElement {
                     onCompletePulseCard={cb.completePulseCard}
                     onDismissPulseCardWithLearn={cb.dismissPulseCardWithLearn}
                     onOpenLivingBrain={cb.openLivingBrain}
+                    onOpenDeliverables={s.openDeliverablesDialog}
                     onCancelAgentChat={cb.cancelAgentChat}
                     onRespondPermission={cb.respondPermission}
                     onClearAlwaysAllowed={cb.clearAlwaysAllowed}
@@ -1068,7 +1070,18 @@ export function App(): ReactElement {
         onCreateSnapshot={cb.createSafeSnapshot}
         onSaveAiBudget={cb.saveAiBudget}
         onResetLearnedRule={cb.resetLearnedRule}
+        onNotify={cb.notify}
         busyAction={s.busyAction}
+      />
+
+      <SalesDeliverablesDialog
+        dialogRef={s.deliverablesDialogRef}
+        open={s.deliverablesOpen}
+        settings={s.settings}
+        defaultCustomerName={
+          s.sessions.find((x) => x.session_id === s.activeSessionId)?.title ?? ""
+        }
+        onNotify={cb.notify}
       />
 
       <HelpAndPlansDialogs

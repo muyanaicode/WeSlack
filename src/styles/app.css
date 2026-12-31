@@ -4025,6 +4025,72 @@ dialog.modal-sheet::backdrop {
   color: var(--color-danger);
 }
 
+/* Track 4: 原生文件夹选择行 + 做报价与加水印弹窗（100% design/tokens.css 变量） */
+.path-picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.path-picker-row .text-input {
+  flex: 1 1 var(--select-min-basis);
+  min-inline-size: 0;
+}
+
+dialog.modal-sheet.deliverables-dialog {
+  inline-size: min(94dvw, var(--layout-single-max));
+}
+
+.deliverables-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface-subtle);
+}
+
+.quote-item-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-bg);
+  min-inline-size: 0;
+}
+
+.quote-item-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--select-min-basis)), 1fr));
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.quote-summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  min-inline-size: 0;
+}
+
+.deliverable-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
 /* Progressive superellipse curvature (modern WebKit/Chromium; graceful border-radius fallback) */
 @supports (corner-shape: squircle) {
   .topbar,

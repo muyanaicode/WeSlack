@@ -82,6 +82,7 @@ export interface ChiefOfStaffViewProps {
   onCompletePulseCard?: (card: DailyPulseCard) => void;
   onDismissPulseCardWithLearn?: (card: DailyPulseCard) => void;
   onOpenLivingBrain?: () => void;
+  onOpenDeliverables?: () => void;
   onCancelAgentChat?: (chatId?: string) => void;
   onRespondPermission?: (decision: "once" | "always" | "reject") => void;
   onClearAlwaysAllowed?: () => void;
@@ -535,6 +536,16 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
           >
             提取订单
           </button>
+          {props.onOpenDeliverables && (
+            <button
+              type="button"
+              className="btn btn-compact"
+              data-testid="open-deliverables-btn"
+              onClick={props.onOpenDeliverables}
+            >
+              做报价 / 加水印
+            </button>
+          )}
         </div>
 
         <button

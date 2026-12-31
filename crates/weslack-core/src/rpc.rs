@@ -3481,6 +3481,32 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             let ok = crate::living_brain::delete_watcher(&store, &watcher_id, now_ts)?;
             Ok(json!({ "ok": ok }))
         }
+        "export_watermarked_deliverable" => {
+            let req: crate::sales_deliverables::WatermarkDeliverableRequest =
+                serde_json::from_value(params.clone()).map_err(|err| {
+                    WeSlackError::InvalidInput(format!("加水印参数格式无效：{err}"))
+                })?;
+            let receipt = crate::sales_deliverables::export_watermarked_deliverable(&store, req)?;
+            serde_json::to_value(receipt)
+                .map_err(|e| WeSlackError::StorageIo(format!("水印回执序列化失败：{e}")))
+        }
+        "export_formula_quote_xlsx" => {
+            let req: crate::sales_deliverables::FormulaQuoteExportRequest =
+                serde_json::from_value(params.clone()).map_err(|err| {
+                    WeSlackError::InvalidInput(format!("公式报价单参数格式无效：{err}"))
+                })?;
+            let receipt = crate::sales_deliverables::export_formula_quote_xlsx(&store, req)?;
+            serde_json::to_value(receipt)
+                .map_err(|e| WeSlackError::StorageIo(format!("报价单回执序列化失败：{e}")))
+        }
+        "open_export_path" => {
+            let raw_path = req_str(params, "path")?;
+            let open_file = params
+                .get("open_file")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            crate::sales_deliverables::open_export_path(&store, &raw_path, open_file)
+        }
         other => Err(WeSlackError::InvalidInput(format!("未知 RPC 方法: {}", other))),
     }
 }

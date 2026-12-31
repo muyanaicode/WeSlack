@@ -106,6 +106,218 @@ fn focus_main_window(app: tauri::AppHandle) {
     show_main_window(&app);
 }
 
+#[tauri::command]
+async fn pick_directory(
+    title: String,
+    default_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = {
+            let t = title.trim();
+            if t.is_empty() {
+                "请选择文件夹".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let resolved_default: Option<String> = default_dir.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let fallback_base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            let resolved =
+                weslack_core::agent_acp::resolve_canonical_safe_path(std::path::Path::new(trimmed), &fallback_base);
+            if resolved.is_dir() {
+                Some(resolved.to_string_lossy().to_string())
+            } else {
+                None
+            }
+        });
+        tauri::async_runtime::spawn_blocking(move || {
+            let output = if let Some(def_path) = resolved_default {
+                std::process::Command::new("osascript")
+                    .args([
+                        "-e",
+                        "on run argv",
+                        "-e",
+                        "try",
+                        "-e",
+                        "POSIX path of (choose folder with prompt (item 1 of argv) default location (POSIX file (item 2 of argv)))",
+                        "-e",
+                        "on error number -128",
+                        "-e",
+                        "return \"\"",
+                        "-e",
+                        "end try",
+                        "-e",
+                        "end run",
+                        "--",
+                        &prompt,
+                        &def_path,
+                    ])
+                    .output()
+            } else {
+                std::process::Command::new("osascript")
+                    .args([
+                        "-e",
+                        "on run argv",
+                        "-e",
+                        "try",
+                        "-e",
+                        "POSIX path of (choose folder with prompt (item 1 of argv))",
+                        "-e",
+                        "on error number -128",
+                        "-e",
+                        "return \"\"",
+                        "-e",
+                        "end try",
+                        "-e",
+                        "end run",
+                        "--",
+                        &prompt,
+                    ])
+                    .output()
+            }
+            .map_err(|e| format!("无法打开系统文件夹选择窗口：{e}"))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("-128") {
+                    return Ok(None);
+                }
+                return Err(format!("打开文件夹选择窗口失败：{}", stderr.trim()));
+            }
+            let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if picked.is_empty() {
+                return Ok(None);
+            }
+            let cleaned = if picked.len() > 1 {
+                picked.trim_end_matches('/').to_string()
+            } else {
+                picked
+            };
+            Ok(Some(cleaned))
+        })
+        .await
+        .map_err(|e| format!("文件夹选择任务中断：{e}"))?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, default_dir);
+        Err("当前系统暂不支持原生文件夹选择器，请直接输入文件夹路径。".to_string())
+    }
+}
+
+#[tauri::command]
+async fn pick_deliverable_file(title: String) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = {
+            let t = title.trim();
+            if t.is_empty() {
+                "请选择需要加水印的图片或 PDF 文件".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            let output = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "try",
+                    "-e",
+                    "POSIX path of (choose file with prompt (item 1 of argv) of type {\"public.png\", \"public.jpeg\", \"org.webmproject.webp\", \"com.adobe.pdf\"})",
+                    "-e",
+                    "on error number -128",
+                    "-e",
+                    "return \"\"",
+                    "-e",
+                    "end try",
+                    "-e",
+                    "end run",
+                    "--",
+                    &prompt,
+                ])
+                .output()
+                .map_err(|e| format!("无法打开系统文件选择窗口：{e}"))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("-128") {
+                    return Ok(None);
+                }
+                return Err(format!("打开文件选择窗口失败：{}", stderr.trim()));
+            }
+            let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if picked.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(picked))
+            }
+        })
+        .await
+        .map_err(|e| format!("文件选择任务中断：{e}"))?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = title;
+        Err("当前系统暂不支持原生文件选择器，请直接粘贴文件路径。".to_string())
+    }
+}
+
+#[tauri::command]
+async fn reveal_in_finder(
+    state: State<'_, SidecarAppState>,
+    path: String,
+    open_file: Option<bool>,
+) -> Result<(), String> {
+    let db_path = state
+        .db_path
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from(".weslack-data/weslack.db"));
+    let open_direct = open_file.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let configured_export = weslack_core::storage::HybridStore::open_pooled(&db_path)
+            .ok()
+            .and_then(|s| s.load_settings().ok())
+            .map(|cfg| cfg.export_output_dir);
+        let canon = weslack_core::sales_deliverables::validate_reveal_or_open_path(
+            &path,
+            configured_export.as_deref(),
+            open_direct,
+        )
+        .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        {
+            let status = if open_direct || canon.is_dir() {
+                std::process::Command::new("open").arg(&canon).status()
+            } else {
+                std::process::Command::new("open")
+                    .args(["-R"])
+                    .arg(&canon)
+                    .status()
+            }
+            .map_err(|e| format!("无法在访达中打开路径：{e}"))?;
+            if !status.success() {
+                return Err("访达打开该位置失败，请确认文件或文件夹未被移动。".to_string());
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = canon;
+            Err("当前系统暂不支持直接唤起访达。".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("打开访达任务中断：{e}"))?
+}
+
 fn deliver_native_notifications(app: &tauri::AppHandle, notifications: &[NotificationPayload]) {
     if notifications.is_empty() {
         return;
@@ -342,7 +554,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             weslack_rpc,
             sync_sidecar_bounds,
-            focus_main_window
+            focus_main_window,
+            pick_directory,
+            pick_deliverable_file,
+            reveal_in_finder
         ])
         .run(tauri::generate_context!())
         .expect("error while running WeSlack Tauri sidecar application");

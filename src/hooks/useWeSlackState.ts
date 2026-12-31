@@ -307,6 +307,7 @@ export function useWeSlackState() {
   const [cloudOpen, setCloudOpen] = useState<boolean>(false);
   const [commandOpen, setCommandOpen] = useState<boolean>(false);
   const [pairingOpen, setPairingOpen] = useState<boolean>(false);
+  const [deliverablesOpen, setDeliverablesOpen] = useState<boolean>(false);
   const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
   const helpDialogRef = useRef<HTMLDialogElement | null>(null);
   const cloudDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -314,6 +315,7 @@ export function useWeSlackState() {
   const confirmDialogRef = useRef<HTMLDialogElement | null>(null);
   const sheetDialogRef = useRef<HTMLDialogElement | null>(null);
   const pairingDialogRef = useRef<HTMLDialogElement | null>(null);
+  const deliverablesDialogRef = useRef<HTMLDialogElement | null>(null);
   const draftsRef = useRef<Record<string, string>>(loadPersistedDrafts());
   const sendLockRef = useRef(createSendLock());
   const activeChatIdRef = useRef<string>("chat-chief-of-staff");
@@ -393,12 +395,20 @@ export function useWeSlackState() {
     }
   }, []);
 
+  const openDeliverablesDialog = useCallback(() => {
+    setDeliverablesOpen(true);
+    if (deliverablesDialogRef.current && !deliverablesDialogRef.current.open) {
+      deliverablesDialogRef.current.showModal();
+    }
+  }, []);
+
   const anyModalOpen =
     settingsOpen ||
     helpOpen ||
     cloudOpen ||
     commandOpen ||
     pairingOpen ||
+    deliverablesOpen ||
     Boolean(sheetProfileId) ||
     Boolean(confirmState);
 
@@ -410,7 +420,8 @@ export function useWeSlackState() {
         commandDialogRef.current?.open ||
         confirmDialogRef.current?.open ||
         sheetDialogRef.current?.open ||
-        pairingDialogRef.current?.open,
+        pairingDialogRef.current?.open ||
+        deliverablesDialogRef.current?.open,
     );
 
   const familySessionIds = useMemo(() => {
@@ -670,18 +681,21 @@ export function useWeSlackState() {
     const cleanSettings = attachDialogEnhancements(settingsDialogRef.current);
     const cleanHelp = attachDialogEnhancements(helpDialogRef.current);
     const cleanCloud = attachDialogEnhancements(cloudDialogRef.current);
+    const cleanDeliverables = attachDialogEnhancements(deliverablesDialogRef.current);
     const unwatch = [
       watchDialog(settingsDialogRef.current, setSettingsOpen),
       watchDialog(helpDialogRef.current, setHelpOpen),
       watchDialog(cloudDialogRef.current, setCloudOpen),
       watchDialog(commandDialogRef.current, setCommandOpen),
       watchDialog(pairingDialogRef.current, setPairingOpen),
+      watchDialog(deliverablesDialogRef.current, setDeliverablesOpen),
     ];
     return () => {
       for (const fn of unwatch) fn();
       cleanSettings();
       cleanHelp();
       cleanCloud();
+      cleanDeliverables();
     };
   }, []);
 
@@ -1835,9 +1849,9 @@ export function useWeSlackState() {
     selectedPlanId, setSelectedPlanId, waitlistEmail, setWaitlistEmail, waitlistScenario,
     setWaitlistScenario, waitlistConsent, setWaitlistConsent, waitlistResult, setWaitlistResult,
     settingsDialogRef, helpDialogRef, cloudDialogRef, commandDialogRef, confirmDialogRef,
-    pairingDialogRef, openPairingDialog,
+    pairingDialogRef, openPairingDialog, deliverablesDialogRef, openDeliverablesDialog,
     settingsOpen, setSettingsOpen, helpOpen, setHelpOpen, cloudOpen, setCloudOpen,
-    commandOpen, setCommandOpen, pairingOpen, setPairingOpen, anyModalOpen,
+    commandOpen, setCommandOpen, pairingOpen, setPairingOpen, deliverablesOpen, setDeliverablesOpen, anyModalOpen,
     waitlistEmailRef, pasteFormRef, pasteTextRef, providerFieldsetRef, searchInputRef, archiveTimerRef,
     materialTimerRef,
     decisionItems, onboardingAhaCard, isAnyModalOpen, openCommandPalette, loadBootstrap,

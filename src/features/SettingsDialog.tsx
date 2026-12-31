@@ -65,6 +65,7 @@ export interface SettingsDialogProps {
   onCreateSnapshot?: () => void;
   onSaveAiBudget?: (monthlyLimitUsd: number, enforceBlock: boolean) => void;
   onResetLearnedRule?: (ruleId: string) => void;
+  onNotify?: (message: string) => void;
   busyAction: string | null;
 }
 
@@ -465,6 +466,7 @@ export const SettingsDialog = memo(function SettingsDialog(props: SettingsDialog
           <SalesWorkspaceSettingsSection
             settings={settings}
             onSettingsChange={onSettingsChange}
+            onNotify={props.onNotify}
           />
 
           <TrustAndUsageSection

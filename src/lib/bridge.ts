@@ -241,3 +241,90 @@ export async function syncSidecarBounds(
     return null;
   }
 }
+
+/** 打开原生 macOS 文件夹选择对话框（非 Tauri 浏览器预览模式返回 supported: false 供降级手填）。 */
+export async function pickDirectory(
+  title: string,
+  defaultDir?: string,
+): Promise<{ supported: boolean; path: string | null; error?: string }> {
+  if (!isTauriRuntime()) {
+    return { supported: false, path: null };
+  }
+  const tauriInvoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  if (!tauriInvoke) {
+    return { supported: false, path: null };
+  }
+  try {
+    const picked = await tauriInvoke<string | null>("pick_directory", {
+      title,
+      defaultDir: defaultDir?.trim() ? defaultDir.trim() : null,
+    });
+    return { supported: true, path: picked ?? null };
+  } catch (err) {
+    console.warn("[WeSlack Tauri] pick_directory failed:", err);
+    return {
+      supported: true,
+      path: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/** 打开原生 macOS 文件选择对话框，仅允许 PNG / JPG / WebP / PDF 原件。 */
+export async function pickDeliverableFile(
+  title: string,
+): Promise<{ supported: boolean; path: string | null; error?: string }> {
+  if (!isTauriRuntime()) {
+    return { supported: false, path: null };
+  }
+  const tauriInvoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  if (!tauriInvoke) {
+    return { supported: false, path: null };
+  }
+  try {
+    const picked = await tauriInvoke<string | null>("pick_deliverable_file", { title });
+    return { supported: true, path: picked ?? null };
+  } catch (err) {
+    console.warn("[WeSlack Tauri] pick_deliverable_file failed:", err);
+    return {
+      supported: true,
+      path: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/** 在访达中显示或直接打开已导出的文件/目录（Tauri 走原生命令，浏览器预览走受控本地 RPC）。 */
+export async function revealInFinder(
+  path: string,
+  openFile = false,
+): Promise<{ ok: boolean; hint?: string; error?: string }> {
+  const clean = path.trim();
+  if (!clean) {
+    return { ok: false, error: "路径为空，请先选择或填写导出目录。" };
+  }
+  const tauriInvoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  if (isTauriRuntime() && tauriInvoke) {
+    try {
+      await tauriInvoke<void>("reveal_in_finder", { path: clean, openFile });
+      return {
+        ok: true,
+        hint: openFile ? "已使用默认应用打开" : "已在访达中显示",
+      };
+    } catch (err) {
+      console.warn("[WeSlack Tauri] reveal_in_finder failed:", err);
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  const res = await callBackendRpc<{ ok: boolean; hint?: string }>("open_export_path", {
+    path: clean,
+    open_file: openFile,
+  });
+  if (!res.ok) {
+    return { ok: false, error: res.error.message };
+  }
+  return { ok: true, hint: res.data.hint };
+}

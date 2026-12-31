@@ -1361,3 +1361,45 @@ export interface LivingThreadTurn {
   suggested_reply?: string | null;
   undone?: boolean;
 }
+
+export interface WatermarkDeliverableReceipt {
+  ok: boolean;
+  source_path: string;
+  output_path: string;
+  export_dir: string;
+  format: string;
+  watermark_text: string;
+  source_sha256_before: string;
+  source_sha256_after: string;
+  original_untouched: boolean;
+  output_sha256: string;
+  output_bytes: number;
+  backend: string;
+  pages?: number | null;
+}
+
+export interface QuoteLineItemInput {
+  name: string;
+  qty: number;
+  unit_price: number;
+  note?: string;
+}
+
+export interface FormulaQuoteExportReceipt {
+  ok: boolean;
+  output_path: string;
+  export_dir: string;
+  customer_name: string;
+  currency: string;
+  usd_cny_rate?: number | null;
+  item_count: number;
+  subtotal: number;
+  tax_amount: number;
+  grand_total: number;
+  converted_currency?: string | null;
+  converted_total?: number | null;
+  formula_count: number;
+  template_used?: string | null;
+  template_untouched: boolean;
+  output_bytes: number;
+}
