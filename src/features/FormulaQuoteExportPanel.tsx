@@ -170,18 +170,23 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         "请选择公司报价模板或客户 Excel 询价表（只读，绝不改动原件）",
       );
       if (!res.supported) {
-        onNotify?.("网页预览模式可直接粘贴 .xlsx 模板路径；在桌面版点此可弹出系统文件窗口。");
+        onNotify?.("当前环境暂不支持打开系统文件选择窗口，可直接粘贴 .xlsx 模板路径。");
         templateInputRef.current?.focus();
         return;
       }
       if (res.error) {
-        setQuoteError(`${res.error} 请重试或直接粘贴 .xlsx 模板文件路径。`);
+        setQuoteError("未能打开系统文件选择窗口，请重试或直接粘贴 .xlsx 模板文件路径。");
         return;
       }
       if (res.path) {
-        setCustomTemplatePath(res.path);
+        const picked = res.path.trim();
+        if (!picked.toLowerCase().endsWith(".xlsx")) {
+          setQuoteError("请选择 .xlsx 格式的 Excel 模板文件后重试。");
+          return;
+        }
+        setCustomTemplatePath(picked);
         setQuoteReceipt(null);
-        onNotify?.("已选中 Excel 模板（只读不改原件），补全明细后点下方按钮即可套用生成。");
+        onNotify?.("已选择 Excel 模板，补全明细后点下方按钮即可尝试套用生成。");
       }
     } catch (err) {
       console.error("[FormulaQuoteExportPanel] pickXlsxTemplateFile failed:", err);
@@ -248,6 +253,13 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
       return;
     }
 
+    const cleanTemplatePath = customTemplatePath.trim();
+    if (cleanTemplatePath && !cleanTemplatePath.toLowerCase().endsWith(".xlsx")) {
+      setQuoteError("模板文件仅支持 .xlsx 格式，请重新选择或清空后再试。");
+      templateInputRef.current?.focus();
+      return;
+    }
+
     quoteInFlightRef.current = true;
     setQuoteBusy(true);
     try {
@@ -257,7 +269,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         usd_cny_rate: fxRaw !== "" ? fxNum : undefined,
         tax_rate_percent: taxNum,
         notes: quoteNotes.trim() || undefined,
-        template_path: customTemplatePath.trim() || undefined,
+        template_path: cleanTemplatePath || undefined,
         items: parsedItems,
       });
       if (!res.ok) {
@@ -304,6 +316,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             id={templateInputId}
             type="text"
             className="text-input mono"
+            disabled={pickingTemplate || quoteBusy}
             placeholder="点右侧选择 .xlsx 模板，或留空自动套用模板文件夹里的模板"
             value={customTemplatePath}
             onChange={(e) => {
@@ -337,8 +350,8 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         </div>
         <p className="field-hint" data-testid="quote-template-hint">
           {customTemplatePath.trim()
-            ? `已选择模板「${extractFileName(customTemplatePath)}」，生成时将保留原模板全部工作表且绝不改动原件。`
-            : "未单独选择时，会自动套用「模板文件夹」里的第一个 .xlsx 文件"}
+            ? `已选择模板「${extractFileName(customTemplatePath)}」，导出时将尝试以只读方式套用并保留原工作表（最终以导出核验为准）。`
+            : "未单独选择时，导出时会尝试自动套用「模板文件夹」里的第一个 .xlsx 文件。"}
         </p>
       </div>
 
@@ -570,6 +583,9 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
       </div>
 
       {quoteReceipt && (() => {
+        const templateAppliedMode =
+          quoteReceipt.template_mode === "template_placeholder_fill" ||
+          quoteReceipt.template_mode === "template_sheet_append";
         const templateVerified =
           !quoteReceipt.template_used || quoteReceipt.template_untouched === true;
         const templateLabel = quoteReceipt.template_used
@@ -579,7 +595,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
           typeof quoteReceipt.preserved_sheet_count === "number" &&
           quoteReceipt.preserved_sheet_count > 0
             ? quoteReceipt.preserved_sheet_count
-            : 1;
+            : null;
         return (
           <section
             className={
@@ -608,13 +624,20 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
                 : ""}
               · 已内置 {quoteReceipt.formula_count} 处自动汇总
             </p>
-            {quoteReceipt.template_used && quoteReceipt.template_untouched === true && (
+            {quoteReceipt.template_used && quoteReceipt.template_untouched === true && templateAppliedMode && (
               <p className="muted-copy">
-                已只读套用模板「{templateLabel}」（保留 {preservedSheets} 个工作表），原模板完好未改动。
+                {preservedSheets !== null
+                  ? `已只读套用模板「${templateLabel}」（保留 ${preservedSheets} 个工作表），原模板完好未改动。`
+                  : `已只读套用模板「${templateLabel}」，原模板完好未改动。`}
+              </p>
+            )}
+            {quoteReceipt.template_used && quoteReceipt.template_untouched === true && !templateAppliedMode && (
+              <p className="muted-copy">
+                已按系统标准公式表生成报价单，原模板「{templateLabel}」完好未改动。
               </p>
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (
-              <p className="body-copy" role="alert">
+              <p className="body-copy">
                 注意：原模板「{templateLabel}」状态未能确认一致，发送前请先核对原模板文件。
               </p>
             )}

@@ -225,6 +225,8 @@ MAX_COMPRESSION_RATIO = 50.0
 
 XXE_BYTES_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 XXE_TEXT_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+XML_ENCODING_RE = re.compile(rb'<\?xml[^>]{0,200}\bencoding\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+ALLOWED_XML_ENCODINGS = {"utf-8", "utf8", "us-ascii", "ascii"}
 CELL_REF_RE = re.compile(r"^([A-Z]{1,3})(\d+)$")
 FORMULA_TOKEN_RE = re.compile(
     r'"(?:[^"]|"")*"'
@@ -312,15 +314,29 @@ def serialize_xml(root, default_ns, ns_map=None):
 
 def check_xxe_bytes(name, data):
     lower_name = name.lower()
-    looks_xml = lower_name.endswith(".xml") or lower_name.endswith(".rels") or data.lstrip().startswith(b"<")
+    stripped = data.lstrip()
+    has_non_utf8_bom = data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff"))
+    looks_xml = (
+        lower_name.endswith(".xml")
+        or lower_name.endswith(".rels")
+        or stripped.startswith((b"<", b"<\x00", b"\x00<"))
+        or has_non_utf8_bom
+    )
     if not looks_xml:
         return
-    if XXE_BYTES_RE.search(data):
+    if has_non_utf8_bom or b"\x00" in data:
+        fail("SECURITY_ERROR", f"模板 XML 条目（{name}）使用非 UTF-8 编码或含空字节，出于 XXE 安全策略已拒绝处理。")
+    enc_match = XML_ENCODING_RE.search(data[:512])
+    if enc_match:
+        declared_enc = enc_match.group(1).decode("ascii", errors="ignore").strip().lower()
+        if declared_enc not in ALLOWED_XML_ENCODINGS:
+            fail("SECURITY_ERROR", f"模板 XML 条目（{name}）声明了不受支持的字符编码（{declared_enc}），已拒绝处理。")
+    try:
+        decoded_utf8 = data.decode("utf-8")
+    except UnicodeDecodeError:
+        fail("SECURITY_ERROR", f"模板 XML 条目（{name}）不是有效的 UTF-8 编码，已拒绝处理。")
+    if XXE_BYTES_RE.search(data) or XXE_TEXT_RE.search(decoded_utf8):
         fail("SECURITY_ERROR", f"模板 XML 条目（{name}）包含不安全的 DTD/ENTITY 声明，已拒绝处理。")
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        decoded = data.decode("utf-16", errors="ignore")
-        if XXE_TEXT_RE.search(decoded):
-            fail("SECURITY_ERROR", f"模板 XML 条目（{name}）包含不安全的 DTD/ENTITY 声明，已拒绝处理。")
 
 
 def read_safe_xlsx_zip(src_path):
@@ -1068,22 +1084,79 @@ def main():
     shared_strings = load_shared_strings(entries, wb_dir, wb_rels_root)
 
     # Inspect worksheets for placeholder tags ({{item.name}} / {{customer_name}})
+    sheet_names_by_path = {}
+    sheets_container = wb_root.find(f"{{{MAIN_NS}}}sheets")
+    if sheets_container is not None:
+        rel_targets = {
+            rel.attrib.get("Id", ""): rel.attrib.get("Target", "")
+            for rel in wb_rels_root.findall(f"{{{PKG_REL_NS}}}Relationship")
+        }
+        for sh in sheets_container.findall(f"{{{MAIN_NS}}}sheet"):
+            rid = sh.attrib.get(f"{{{REL_NS}}}id") or sh.attrib.get("r:id") or ""
+            tgt = rel_targets.get(rid, "")
+            if tgt:
+                norm_tgt = tgt.lstrip("/")
+                if not norm_tgt.startswith("xl/"):
+                    norm_tgt = posixpath.normpath(posixpath.join(wb_dir, norm_tgt)) if wb_dir else norm_tgt
+                sheet_names_by_path[norm_tgt] = sh.attrib.get("name", "")
+
     parsed_sheets = {}
     placeholder_sheets = []
+    placeholder_has_item_row = {}
     for ws_path in sheet_paths:
         ws_root = parse_xml_strict(entries, ws_path)
         parsed_sheets[ws_path] = ws_root
         has_trigger = False
+        has_item = False
         for c in ws_root.findall(f".//{{{MAIN_NS}}}c"):
             txt = get_cell_text(c, shared_strings)
-            if txt and ("{{item.name}}" in txt or "{{customer_name}}" in txt):
-                has_trigger = True
-                break
+            if txt:
+                if "{{item.name}}" in txt or "{{customer_name}}" in txt:
+                    has_trigger = True
+                if "{{item." in txt:
+                    has_item = True
         if has_trigger:
             placeholder_sheets.append(ws_path)
+            placeholder_has_item_row[ws_path] = has_item
+
+    def can_safely_shift_in_place():
+        items_len = len(payload.get("items") or [])
+        needs_row_shift = any(placeholder_has_item_row.get(p, False) for p in placeholder_sheets) and items_len != 1
+        if not needs_row_shift:
+            # Even without shifting, avoid mutating shared formulas on placeholder rows
+            for ws_path in placeholder_sheets:
+                ws_root = parsed_sheets[ws_path]
+                for f_el in ws_root.findall(f".//{{{MAIN_NS}}}f"):
+                    if (f_el.attrib.get("t") or "").lower() == "shared":
+                        return False
+            return True
+        if wb_root.find(f"{{{MAIN_NS}}}definedNames") is not None:
+            return False
+        placeholder_names = {
+            sheet_names_by_path.get(p, "").lower()
+            for p in placeholder_sheets
+            if sheet_names_by_path.get(p)
+        }
+        for ws_path in placeholder_sheets:
+            ws_root = parsed_sheets[ws_path]
+            for f_el in ws_root.findall(f".//{{{MAIN_NS}}}f"):
+                if (f_el.attrib.get("t") or "").lower() == "shared":
+                    return False
+            for dep_tag in ("conditionalFormatting", "dataValidations", "hyperlinks"):
+                if ws_root.find(f"{{{MAIN_NS}}}{dep_tag}") is not None:
+                    return False
+        for other_path, other_root in parsed_sheets.items():
+            if other_path in placeholder_sheets:
+                continue
+            for f_el in other_root.findall(f".//{{{MAIN_NS}}}f"):
+                ftxt = (f_el.text or "").lower()
+                for pname in placeholder_names:
+                    if f"{pname}!" in ftxt or f"'{pname}'!" in ftxt:
+                        return False
+        return True
 
     original_sheet_count = len(sheet_paths)
-    if placeholder_sheets:
+    if placeholder_sheets and can_safely_shift_in_place():
         mode = "template_placeholder_fill"
         any_item_row = False
         total_formulas = 0
@@ -2499,7 +2572,7 @@ fn find_readonly_xlsx_template(template_dir: &Path) -> Option<PathBuf> {
                 return false;
             }
             match fs::symlink_metadata(p) {
-                Ok(m) => m.file_type().is_symlink() || m.is_file(),
+                Ok(m) => m.file_type().is_file(),
                 Err(_) => false,
             }
         })
@@ -3218,6 +3291,11 @@ pub fn export_formula_quote_xlsx(
                 outcome.preserved_sheets,
                 outcome.formula_count,
             ));
+        } else if tpl.explicit {
+            return Err(WeSlackError::StorageIo(
+                "当前环境未找到 Python 3 运行时，无法套用自定义 Excel 模板，请安装后重试或清空模板改用标准报价单。"
+                    .to_string(),
+            ));
         }
     }
 
@@ -3280,13 +3358,12 @@ pub fn export_formula_quote_xlsx(
                 &desired_name,
                 &readonly_dirs,
             )?;
-            (placed, "built_in".to_string(), 1usize, built_in_formulas)
+            (placed, "built_in".to_string(), 0usize, built_in_formulas)
         };
 
     let mut template_used: Option<String> = None;
     if let Some((_work, tpl)) = &staged_tpl_state {
         if dst_path == tpl.canon_path {
-            let _ = fs::remove_file(&dst_path);
             return Err(WeSlackError::InvalidInput(
                 "拒绝覆写原模板文件：新报价单必须另存为新文件。".to_string(),
             ));
