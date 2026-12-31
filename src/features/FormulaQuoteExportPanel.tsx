@@ -171,6 +171,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
       const res = await pickXlsxTemplateFile(
         "请选择公司报价模板或客户 Excel 询价表（只读，绝不改动原件）",
       );
+      if (quoteInFlightRef.current) return;
       if (!res.supported) {
         onNotify?.("当前环境暂不支持打开系统文件选择窗口，可直接粘贴 Excel 模板路径。");
         shouldFocusTemplateInput = true;
@@ -665,9 +666,14 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
                 已生成报价单，模板套用方式未返回（关联文件：{templateLabel}）。
               </p>
             )}
-            {!quoteReceipt.template_used && lastSubmittedTemplatePath && (
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && quoteReceipt.template_mode === "built_in" && (
               <p className="muted-copy">
-                未套用所选模板「{extractFileName(lastSubmittedTemplatePath)}」，本次已按系统标准公式表生成，请确认所选文件为未加密的 Excel 模板后重试。
+                本次未套用所选模板「{extractFileName(lastSubmittedTemplatePath)}」，已改用系统标准报价表生成。
+              </p>
+            )}
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && quoteReceipt.template_mode !== "built_in" && (
+              <p className="muted-copy">
+                已生成报价单，所选模板「{extractFileName(lastSubmittedTemplatePath)}」的套用状态未返回。
               </p>
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (

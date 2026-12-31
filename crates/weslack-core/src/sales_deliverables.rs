@@ -314,7 +314,7 @@ def serialize_xml(root, default_ns, ns_map=None):
 
 def check_xxe_bytes(name, data):
     lower_name = name.lower()
-    stripped = data.lstrip()
+    stripped = (data[3:] if data.startswith(b"\xef\xbb\xbf") else data).lstrip()
     has_non_utf8_bom = data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff"))
     looks_xml = (
         lower_name.endswith(".xml")
@@ -1231,19 +1231,35 @@ def main():
             return True
         if wb_root.find(f"{{{MAIN_NS}}}definedNames") is not None:
             return False
+        safe_ws_children = {
+            "sheetPr",
+            "dimension",
+            "sheetViews",
+            "sheetFormatPr",
+            "cols",
+            "sheetData",
+            "mergeCells",
+            "pageMargins",
+            "pageSetup",
+            "headerFooter",
+            "printOptions",
+            "phoneticPr",
+        }
+        unsafe_shift_formula_re = re.compile(
+            r"(?:^|[^A-Za-z0-9_])(?:\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?:[^A-Za-z0-9_]|$)|[^!]+:[^!]+!|\[[^\]]+\]"
+        )
         for ws_path in placeholder_sheets:
             ws_root = parsed_sheets[ws_path]
-            for dep_tag in (
-                "conditionalFormatting",
-                "dataValidations",
-                "hyperlinks",
-                "tableParts",
-                "autoFilter",
-                "drawing",
-                "legacyDrawing",
-                "rowBreaks",
-            ):
-                if ws_root.find(f"{{{MAIN_NS}}}{dep_tag}") is not None:
+            for child in list(ws_root):
+                local_tag = child.tag.rsplit("}", 1)[-1] if "}" in child.tag else child.tag
+                if local_tag not in safe_ws_children:
+                    return False
+                if local_tag == "sheetViews":
+                    if child.find(f".//{{{MAIN_NS}}}pane") is not None:
+                        return False
+            for f_el in ws_root.findall(f".//{{{MAIN_NS}}}f"):
+                ftxt = (f_el.text or "").strip()
+                if ftxt and unsafe_shift_formula_re.search(ftxt):
                     return False
         # Check ALL sheets (including self-sheet qualified refs like `='报价'!E20`, INDIRECT, and cross-sheet refs)
         for _any_path, any_root in parsed_sheets.items():
