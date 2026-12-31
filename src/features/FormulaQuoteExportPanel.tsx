@@ -204,11 +204,11 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
     } finally {
       pickingTemplateRef.current = false;
       setPickingTemplate(false);
-    }
-    if (shouldFocusTemplateInput) {
-      window.setTimeout(() => {
-        templateInputRef.current?.focus();
-      }, 0);
+      if (shouldFocusTemplateInput) {
+        window.setTimeout(() => {
+          templateInputRef.current?.focus();
+        }, 0);
+      }
     }
   };
 
@@ -225,6 +225,8 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
     if (quoteInFlightRef.current || pickingTemplateRef.current) return;
     setQuoteSubmitted(true);
     setQuoteError(null);
+    setQuoteReceipt(null);
+    setLastSubmittedTemplatePath("");
     const cleanCustomer = customerName.trim();
     if (!cleanCustomer) {
       setQuoteError("请先填写客户名称，再点击生成 Excel 报价单。");
@@ -360,6 +362,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             <button
               type="button"
               className="btn btn-compact"
+              aria-label="清除已选择的 Excel 模板"
               data-testid="quote-clear-template-btn"
               disabled={pickingTemplate || quoteBusy}
               onClick={handleClearTemplate}
@@ -659,7 +662,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched === true && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
               <p className="muted-copy">
-                未确认套用所选模板「{templateLabel}」，请打开生成文件核对排版或重新选择标准 Excel 模板。
+                已生成报价单，模板套用方式未返回（关联文件：{templateLabel}）。
               </p>
             )}
             {!quoteReceipt.template_used && lastSubmittedTemplatePath && (

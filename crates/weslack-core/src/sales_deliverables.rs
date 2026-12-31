@@ -370,6 +370,8 @@ def read_safe_xlsx_zip(src_path):
                 if info.is_dir():
                     continue
                 lower_name = name.lower()
+                if lower_name.startswith("xl/externallinks/"):
+                    fail("SECURITY_ERROR", "所选模板包含外部链接对象（externalLinks），出于安全策略已拒绝处理。")
                 if name in entries or lower_name in seen_lower:
                     fail("SECURITY_ERROR", "所选模板压缩包包含重复条目，已拒绝处理。")
                 seen_lower.add(lower_name)
@@ -1046,7 +1048,41 @@ def append_new_worksheet(entries, entry_order, wb_root, wb_dir, wb_rels_root, ct
         f"{{{CT_NS}}}Override",
         {"PartName": f"/{ws_zip_path}", "ContentType": WS_CONTENT_TYPE},
     )
-    return formula_count
+    return cand_name, formula_count
+
+
+DANGEROUS_TEMPLATE_FORMULA_RE = re.compile(
+    r"(?:\b(?:WEBSERVICE|HYPERLINK|FILTERXML|RTD|CALL|REGISTER\.ID|EXEC|SQL\.REQUEST)\s*\(|\[\d+\]|!.*\|)",
+    re.IGNORECASE,
+)
+ITEM_PLACEHOLDER_TOKEN_RE = re.compile(r"\{\{item\.[A-Za-z0-9_]+\}\}")
+
+
+def fill_scalar_only_mode2_fallback(ws_root, shared_strings, payload, appended_sheet_name):
+    """Mode 2 bail-out helper: substitute scalar placeholders in-place WITHOUT shifting rows,
+    and replace any {{item.*}} placeholders with a clean pointer to the appended formula sheet
+    so zero raw template tokens remain while shared formulas / definedNames stay 100% intact."""
+    sheet_data = ws_root.find(f"{{{MAIN_NS}}}sheetData")
+    if sheet_data is None:
+        return
+    scalar_map = build_scalar_map(payload)
+    pointer_note = f"详见「{appended_sheet_name}」工作表"
+    for c in sheet_data.findall(f".//{{{MAIN_NS}}}c"):
+        if c.find(f"{{{MAIN_NS}}}f") is not None:
+            continue
+        txt = get_cell_text(c, shared_strings)
+        if not txt or "{{" not in txt:
+            continue
+        new_txt = txt
+        for k, v in scalar_map.items():
+            if k in new_txt:
+                new_txt = new_txt.replace(k, v)
+        if "{{item.name}}" in new_txt:
+            new_txt = new_txt.replace("{{item.name}}", pointer_note)
+        if "{{item." in new_txt:
+            new_txt = ITEM_PLACEHOLDER_TOKEN_RE.sub("", new_txt)
+        if new_txt != txt:
+            set_cell_inline_str(c, new_txt)
 
 
 def main():
@@ -1084,6 +1120,9 @@ def main():
 
     rid_to_target = {}
     for rel in wb_rels_root.findall(f"{{{PKG_REL_NS}}}Relationship"):
+        rel_type = rel.attrib.get("Type", "").lower()
+        if rel_type.endswith("/externallink") or "externallinks/" in rel.attrib.get("Target", "").lower():
+            fail("SECURITY_ERROR", "所选模板包含外部工作簿链接关系（externalLink），出于安全策略已拒绝处理。")
         rid_to_target[rel.attrib.get("Id", "")] = rel.attrib.get("Target", "")
 
     sheet_paths = []
@@ -1156,6 +1195,10 @@ def main():
     placeholder_has_item_row = {}
     for ws_path in sheet_paths:
         ws_root = parse_xml_strict(entries, ws_path)
+        for f_el in ws_root.findall(f".//{{{MAIN_NS}}}f"):
+            ftxt = (f_el.text or "").strip()
+            if ftxt and DANGEROUS_TEMPLATE_FORMULA_RE.search(ftxt):
+                fail("SECURITY_ERROR", "所选模板包含外部链接、网络请求或 DDE 风险公式，出于安全策略已拒绝处理。")
         parsed_sheets[ws_path] = ws_root
         has_trigger = False
         has_item = False
@@ -1228,12 +1271,22 @@ def main():
             entries[ws_path] = serialize_xml(ws_root, MAIN_NS, ws_ns)
         preserved_sheets = original_sheet_count
         if not any_item_row:
-            appended_f = append_new_worksheet(entries, entry_order, wb_root, wb_dir, wb_rels_root, ct_root, payload)
+            _appended_name, appended_f = append_new_worksheet(
+                entries, entry_order, wb_root, wb_dir, wb_rels_root, ct_root, payload
+            )
             total_formulas += appended_f
             preserved_sheets += 1
     else:
         mode = "template_sheet_append"
-        total_formulas = append_new_worksheet(entries, entry_order, wb_root, wb_dir, wb_rels_root, ct_root, payload)
+        appended_name, total_formulas = append_new_worksheet(
+            entries, entry_order, wb_root, wb_dir, wb_rels_root, ct_root, payload
+        )
+        if placeholder_sheets:
+            for ws_path in placeholder_sheets:
+                ws_ns = extract_ns_map(entries[ws_path])
+                ws_root = parsed_sheets[ws_path]
+                fill_scalar_only_mode2_fallback(ws_root, shared_strings, payload, appended_name)
+                entries[ws_path] = serialize_xml(ws_root, MAIN_NS, ws_ns)
         preserved_sheets = original_sheet_count + 1
 
     entries[wb_path] = serialize_xml(wb_root, MAIN_NS, wb_ns)
