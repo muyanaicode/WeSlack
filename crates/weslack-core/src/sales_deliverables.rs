@@ -3414,12 +3414,26 @@ pub fn export_formula_quote_xlsx(
                 }
             }
             let staged_guard = StagedFileGuard(tmp_out);
+            let expected_builtin_sha = sha256_file_hex(&staged_guard.0)?;
             let placed = place_staged_file_atomically_no_clobber(
                 &staged_guard.0,
                 &canon_export_dir,
                 &desired_name,
                 &readonly_dirs,
             )?;
+            let placed_builtin_sha = match sha256_file_hex(&placed) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = fs::remove_file(&placed);
+                    return Err(e);
+                }
+            };
+            if placed_builtin_sha != expected_builtin_sha {
+                let _ = fs::remove_file(&placed);
+                return Err(WeSlackError::StorageIo(
+                    "标准报价单落盘校验不一致，已自动清理，请重新生成。".to_string(),
+                ));
+            }
             (placed, "built_in".to_string(), 0usize, built_in_formulas)
         };
 
