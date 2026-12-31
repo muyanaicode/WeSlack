@@ -621,7 +621,11 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         const templateAppliedMode =
           quoteReceipt.template_mode === "template_placeholder_fill" ||
           quoteReceipt.template_mode === "template_sheet_append";
+        const templateInvolved = Boolean(
+          quoteReceipt.template_used || lastSubmittedTemplatePath || templateAppliedMode,
+        );
         const templateVerified = quoteReceipt.template_untouched === true;
+        const hasTemplateWarning = templateInvolved && !templateVerified;
         const templateLabel = quoteReceipt.template_used
           ? extractFileName(quoteReceipt.template_used)
           : "";
@@ -633,23 +637,23 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         return (
           <section
             className={
-              templateVerified
-                ? "status-banner status-banner-success"
-                : "status-banner status-banner-error"
+              hasTemplateWarning
+                ? "status-banner status-banner-error"
+                : "status-banner status-banner-success"
             }
             role="status"
             aria-live="polite"
             data-testid="quote-result-card"
           >
             <div className="banner-title-row">
-              {templateVerified ? <IconCheck size={16} /> : <IconAlert size={16} />}
+              {hasTemplateWarning ? <IconAlert size={16} /> : <IconCheck size={16} />}
               <span>
-                {templateVerified
-                  ? "已保存到导出文件夹 · 打开 Excel 修改数量或单价会自动重算"
-                  : "报价单已生成，但原模板状态未能确认一致 · 发送前请先核对"}
+                {hasTemplateWarning
+                  ? "报价单已保存，但原模板状态未能确认一致 · 发送前请先核对"
+                  : "报价单已保存到导出文件夹"}
               </span>
             </div>
-            {!templateVerified && (
+            {hasTemplateWarning && (
               <p className="body-copy" role="alert">
                 注意：本次未能确认原模板文件未被改动，发送给客户前请先核对原模板文件。
               </p>
