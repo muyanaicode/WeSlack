@@ -343,6 +343,7 @@ def read_safe_xlsx_zip(src_path):
     if not zipfile.is_zipfile(src_path):
         fail("INVALID_XLSX", "所选模板文件不是有效的 Excel (.xlsx) 压缩包，请确认文件未损坏后重试。")
     entries = {}
+    seen_lower = set()
     entry_order = []
     total_uncompressed = 0
     try:
@@ -368,8 +369,10 @@ def read_safe_xlsx_zip(src_path):
                     fail("SECURITY_ERROR", "所选模板压缩包内含符号链接条目，已拒绝处理。")
                 if info.is_dir():
                     continue
-                if name in entries:
+                lower_name = name.lower()
+                if name in entries or lower_name in seen_lower:
                     fail("SECURITY_ERROR", "所选模板压缩包包含重复条目，已拒绝处理。")
+                seen_lower.add(lower_name)
                 if info.file_size > MAX_TOTAL_UNCOMPRESSED:
                     fail("SECURITY_ERROR", "所选模板解压体积超过 24 MB 安全上限，已拒绝处理。")
                 if info.file_size > 0 and info.compress_size == 0:
@@ -444,7 +447,13 @@ def load_shared_strings(entries, wb_dir, wb_rels_root):
     ss_root = parse_xml_strict(entries, ss_path)
     out = []
     for si in ss_root.findall(f"{{{MAIN_NS}}}si"):
-        parts = [t.text or "" for t in si.findall(f".//{{{MAIN_NS}}}t")]
+        parts = []
+        for child in si:
+            if child.tag == f"{{{MAIN_NS}}}t":
+                parts.append(child.text or "")
+            elif child.tag == f"{{{MAIN_NS}}}r":
+                for t in child.findall(f"{{{MAIN_NS}}}t"):
+                    parts.append(t.text or "")
         out.append("".join(parts))
     return out
 
@@ -1193,22 +1202,20 @@ def main():
             ):
                 if ws_root.find(f"{{{MAIN_NS}}}{dep_tag}") is not None:
                     return False
-        # Check ALL sheets (including self-sheet qualified refs like `='报价'!E20` and cross-sheet refs)
+        # Check ALL sheets (including self-sheet qualified refs like `='报价'!E20`, INDIRECT, and cross-sheet refs)
         for _any_path, any_root in parsed_sheets.items():
             for f_el in any_root.findall(f".//{{{MAIN_NS}}}f"):
                 ftxt = (f_el.text or "").lower()
+                if "indirect(" in ftxt:
+                    return False
                 for pname in placeholder_names:
-                    if f"{pname}!" in ftxt or f"'{pname}'!" in ftxt:
+                    pname_esc = pname.replace("'", "''")
+                    if f"{pname}!" in ftxt or f"'{pname_esc}'!" in ftxt:
                         return False
         return True
 
     original_sheet_count = len(sheet_paths)
-    if placeholder_sheets:
-        if not can_safely_shift_in_place():
-            fail(
-                "INVALID_XLSX",
-                "模板占位符工作表包含共享/数组公式、跨表或带表名自引用、命名区域或表格对象，无法安全原位插行；请移除占位符改用「保留原表+追加明细」模式，或简化该工作表后重试。",
-            )
+    if placeholder_sheets and can_safely_shift_in_place():
         mode = "template_placeholder_fill"
         any_item_row = False
         total_formulas = 0
@@ -2797,7 +2804,20 @@ fn clone_and_fill_xlsx_template(
     let dst_arg = arg_for_work_dir(staged_out, work_dir);
     let payload_arg = arg_for_work_dir(&payload_path, work_dir);
 
-    let output = Command::new(python_bin)
+    let stdout_path = work_dir.join("py_stdout.txt");
+    let stderr_path = work_dir.join("py_stderr.txt");
+    let stdout_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stdout_path)
+        .map_err(|e| WeSlackError::StorageIo(format!("创建模板引擎输出缓冲失败：{e}")))?;
+    let stderr_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stderr_path)
+        .map_err(|e| WeSlackError::StorageIo(format!("创建模板引擎日志缓冲失败：{e}")))?;
+
+    let mut child = Command::new(python_bin)
         .current_dir(work_dir)
         .args([
             "-I",
@@ -2807,11 +2827,40 @@ fn clone_and_fill_xlsx_template(
             &dst_arg,
             &payload_arg,
         ])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(stdout_file))
+        .stderr(std::process::Stdio::from(stderr_file))
+        .spawn()
         .map_err(|e| WeSlackError::StorageIo(format!("调用本地模板引擎失败：{e}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WeSlackError::StorageIo(
+                        "模板套用超过 20 秒未完成，已自动中止，请精简模板或改用标准公式表后重试。"
+                            .to_string(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(WeSlackError::StorageIo(format!("等待本地模板引擎退出失败：{e}")));
+            }
+        }
+    };
+
+    if !status.success() {
+        let stderr = fs::read_to_string(&stderr_path)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         if let Some(msg) = stderr
             .strip_prefix("SECURITY_ERROR:")
             .or_else(|| stderr.strip_prefix("INVALID_XLSX:"))
@@ -2824,7 +2873,10 @@ fn clone_and_fill_xlsx_template(
         ));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stdout = fs::read_to_string(&stdout_path)
+        .map_err(|e| WeSlackError::StorageIo(format!("读取模板生成结果失败：{e}")))?
+        .trim()
+        .to_string();
     let outcome: CloneFillOutcome = serde_json::from_str(&stdout).map_err(|e| {
         WeSlackError::StorageIo(format!("解析模板生成结果失败：{e}（stdout={stdout}）"))
     })?;
@@ -3334,7 +3386,9 @@ pub fn export_formula_quote_xlsx(
                 &desired_name,
                 &readonly_dirs,
             )?;
-            let placed_sha = match sha256_file_hex(&placed) {
+            let placed_sha = match open_nofollow_and_verify_identity(&placed, false)
+                .and_then(|mut f| sha256_reader_hex(&mut f))
+            {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = fs::remove_file(&placed);
@@ -3421,7 +3475,9 @@ pub fn export_formula_quote_xlsx(
                 &desired_name,
                 &readonly_dirs,
             )?;
-            let placed_builtin_sha = match sha256_file_hex(&placed) {
+            let placed_builtin_sha = match open_nofollow_and_verify_identity(&placed, false)
+                .and_then(|mut f| sha256_reader_hex(&mut f))
+            {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = fs::remove_file(&placed);

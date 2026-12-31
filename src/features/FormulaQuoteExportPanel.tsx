@@ -76,6 +76,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
   const fxInputId = useId();
   const taxInputId = useId();
   const templateInputId = useId();
+  const templateHintId = useId();
   const notesInputId = useId();
 
   const [customerName, setCustomerName] = useState<string>("");
@@ -85,6 +86,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
   const [fxRateDraft, setFxRateDraft] = useState<string>("");
   const [taxPercentDraft, setTaxPercentDraft] = useState<string>("0");
   const [customTemplatePath, setCustomTemplatePath] = useState<string>("");
+  const [lastSubmittedTemplatePath, setLastSubmittedTemplatePath] = useState<string>("");
   const [pickingTemplate, setPickingTemplate] = useState<boolean>(false);
   const [quoteNotes, setQuoteNotes] = useState<string>("");
   const [rows, setRows] = useState<DraftQuoteRow[]>(() => [createEmptyRow("row-1")]);
@@ -164,45 +166,56 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
     if (pickingTemplateRef.current || quoteInFlightRef.current) return;
     pickingTemplateRef.current = true;
     setPickingTemplate(true);
+    let shouldFocusTemplateInput = false;
     try {
       const res = await pickXlsxTemplateFile(
         "请选择公司报价模板或客户 Excel 询价表（只读，绝不改动原件）",
       );
       if (!res.supported) {
-        onNotify?.("当前环境暂不支持打开系统文件选择窗口，可直接粘贴 .xlsx 模板路径。");
-        templateInputRef.current?.focus();
+        onNotify?.("当前环境暂不支持打开系统文件选择窗口，可直接粘贴 Excel 模板路径。");
+        shouldFocusTemplateInput = true;
         return;
       }
       if (res.error) {
         setQuoteReceipt(null);
-        setQuoteError("未能打开系统文件选择窗口，请重试或直接粘贴 .xlsx 模板文件路径。");
+        setLastSubmittedTemplatePath("");
+        setQuoteError("未能打开系统文件选择窗口，请重试或直接粘贴 Excel 模板文件路径。");
         return;
       }
       if (res.path) {
         const picked = res.path.trim();
         if (!picked.toLowerCase().endsWith(".xlsx")) {
           setQuoteReceipt(null);
-          setQuoteError("请选择 .xlsx 格式的 Excel 模板文件后重试。");
+          setLastSubmittedTemplatePath("");
+          setQuoteError("请选择标准 Excel 模板文件（.xlsx）后重试。");
           return;
         }
         setQuoteError(null);
         setCustomTemplatePath(picked);
         setQuoteReceipt(null);
+        setLastSubmittedTemplatePath("");
         onNotify?.("已选择 Excel 模板，补全明细后点下方按钮即可尝试套用生成。");
       }
     } catch (err) {
       console.error("[FormulaQuoteExportPanel] pickXlsxTemplateFile failed:", err);
       setQuoteReceipt(null);
-      setQuoteError("打开模板选择窗口时发生意外中断，请重试或直接粘贴 .xlsx 模板路径。");
+      setLastSubmittedTemplatePath("");
+      setQuoteError("打开模板选择窗口时发生意外中断，请重试或直接粘贴 Excel 模板路径。");
     } finally {
       pickingTemplateRef.current = false;
       setPickingTemplate(false);
+    }
+    if (shouldFocusTemplateInput) {
+      window.setTimeout(() => {
+        templateInputRef.current?.focus();
+      }, 0);
     }
   };
 
   const handleClearTemplate = () => {
     if (quoteInFlightRef.current || pickingTemplateRef.current) return;
     setCustomTemplatePath("");
+    setLastSubmittedTemplatePath("");
     setQuoteError(null);
     setQuoteReceipt(null);
   };
@@ -276,11 +289,13 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         items: parsedItems,
       });
       if (!res.ok) {
+        setLastSubmittedTemplatePath("");
         setQuoteError(
           `${res.error.message} ${res.error.hint || "请核对客户信息与导出文件夹后重试。"}`,
         );
         return;
       }
+      setLastSubmittedTemplatePath(cleanTemplatePath);
       setQuoteReceipt(res.data);
       onNotify?.("自动算价 Excel 报价单已保存到导出文件夹，可在访达中定位后预览或拖入微信。");
     } catch (err) {
@@ -320,10 +335,12 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             type="text"
             className="text-input mono"
             disabled={pickingTemplate || quoteBusy}
-            placeholder="点右侧选择 .xlsx 模板，或留空自动套用模板文件夹里的模板"
+            aria-describedby={templateHintId}
+            placeholder="点右侧选择 Excel 模板，或留空自动套用模板文件夹里的模板"
             value={customTemplatePath}
             onChange={(e) => {
               setCustomTemplatePath(e.target.value);
+              setLastSubmittedTemplatePath("");
               setQuoteError(null);
               setQuoteReceipt(null);
             }}
@@ -333,10 +350,11 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             className="btn btn-compact"
             data-testid="quote-pick-template-btn"
             disabled={pickingTemplate || quoteBusy}
+            aria-busy={pickingTemplate ? "true" : undefined}
             onClick={() => void handlePickTemplateFile()}
           >
             <IconFolder size={16} />
-            <span>{pickingTemplate ? "选择中…" : "选择 .xlsx 模板"}</span>
+            <span>{pickingTemplate ? "选择中…" : "选择 Excel 模板"}</span>
           </button>
           {customTemplatePath.trim() && (
             <button
@@ -351,10 +369,10 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             </button>
           )}
         </div>
-        <p className="field-hint" data-testid="quote-template-hint">
+        <p id={templateHintId} className="field-hint" data-testid="quote-template-hint">
           {customTemplatePath.trim()
             ? `已选择模板「${extractFileName(customTemplatePath)}」，导出时将尝试以只读方式套用，最终状态以导出结果为准。`
-            : "未单独选择时，导出时会尝试自动套用「模板文件夹」里的第一个 .xlsx 文件。"}
+            : "未单独选择时，导出时会尝试自动套用「模板文件夹」里的第一个 Excel 模板文件。"}
         </p>
       </div>
 
@@ -641,7 +659,12 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched === true && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
               <p className="muted-copy">
-                本次关联模板：「{templateLabel}」。
+                未确认套用所选模板「{templateLabel}」，请打开生成文件核对排版或重新选择标准 Excel 模板。
+              </p>
+            )}
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && (
+              <p className="muted-copy">
+                未套用所选模板「{extractFileName(lastSubmittedTemplatePath)}」，本次已按系统标准公式表生成，请确认所选文件为未加密的 Excel 模板后重试。
               </p>
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (

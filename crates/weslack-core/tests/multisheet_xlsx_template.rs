@@ -848,3 +848,109 @@ with zipfile.ZipFile(sys.argv[1], 'w', compression=zipfile.ZIP_STORED) as zf:
         "template inside export_dir MUST remain byte-for-byte untouched"
     );
 }
+
+#[test]
+fn multisheet_placeholder_template_with_shared_formula_falls_back_to_sheet_append() {
+    let py = find_python3();
+    let tmp = TempDirGuard::new("mode1-fallback");
+    let (db_path, _template_dir, export_dir) = setup_store(&tmp.dir);
+    let canon_export = fs::canonicalize(&export_dir).unwrap();
+
+    // Build a 2-sheet placeholder workbook whose sheet1 uses a shared formula (`t="shared"`):
+    // Mode 1 cannot safely shift shared formulas in-place, so it MUST fall back cleanly to Mode 2
+    // (`template_sheet_append`), preserving both original sheets byte-identical and appending sheet3.
+    let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>"#;
+    let wb = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="共享公式模板" sheetId="1" r:id="rId1"/>
+    <sheet name="产品说明" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#;
+    let wb_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
+    let sheet1_shared = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="2"><c r="B2" t="inlineStr"><is><t>{{customer_name}}</t></is></c></row>
+    <row r="7">
+      <c r="B7" t="inlineStr"><is><t>{{item.name}}</t></is></c>
+      <c r="C7"><v>1</v></c>
+      <c r="D7"><v>10</v></c>
+      <c r="E7"><f t="shared" ref="E7:E8" si="0">C7*D7</f><v>10</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+    let tpl_path = tmp.dir.join("shared-formula-tpl.xlsx");
+    fs::write(
+        &tpl_path,
+        build_zip_store(&[
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
+            ("xl/workbook.xml", wb.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+            ("xl/styles.xml", SAMPLE_STYLES_XML.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet1_shared.as_bytes()),
+            ("xl/worksheets/sheet2.xml", PRODUCT_SPEC_SHEET_XML.as_bytes()),
+        ]),
+    )
+    .unwrap();
+    let sha_before = sha256_file_hex(&tpl_path).unwrap();
+
+    let resp = dispatch_rpc(
+        &db_path,
+        "export_formula_quote_xlsx",
+        &json!({
+            "customer_name": "回退模式客户",
+            "template_path": tpl_path.to_string_lossy(),
+            "items": [
+                { "name": "零件A", "qty": 10, "unit_price": 25 },
+                { "name": "零件B", "qty": 5, "unit_price": 40 }
+            ]
+        }),
+    );
+    assert_eq!(resp["ok"], json!(true), "Mode 1 -> Mode 2 fallback MUST succeed: {resp}");
+    let data = &resp["data"];
+    assert_eq!(data["template_mode"], json!("template_sheet_append"));
+    assert_eq!(data["preserved_sheet_count"], json!(3));
+    assert_eq!(data["template_untouched"], json!(true));
+
+    let out_path = PathBuf::from(data["output_path"].as_str().unwrap());
+    assert!(out_path.is_file() && out_path.starts_with(&canon_export));
+    assert_eq!(sha256_file_hex(&tpl_path).unwrap(), sha_before);
+
+    let check = Command::new(&py)
+        .args([
+            "-I",
+            "-c",
+            "import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'r') as oz, zipfile.ZipFile(sys.argv[2], 'r') as nz:
+    assert nz.testzip() is None
+    assert nz.read('xl/worksheets/sheet1.xml') == oz.read('xl/worksheets/sheet1.xml')
+    assert nz.read('xl/worksheets/sheet2.xml') == oz.read('xl/worksheets/sheet2.xml')
+    assert 'xl/worksheets/sheet3.xml' in nz.namelist()
+",
+            &tpl_path.to_string_lossy(),
+            &out_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("verify fallback zip");
+    assert!(
+        check.status.success(),
+        "fallback zip check failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
