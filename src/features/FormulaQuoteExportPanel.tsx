@@ -618,9 +618,11 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         const templateAppliedMode =
           quoteReceipt.template_mode === "template_placeholder_fill" ||
           quoteReceipt.template_mode === "template_sheet_append";
+        const hasTemplateInvolved = Boolean(
+          quoteReceipt.template_used || lastSubmittedTemplatePath,
+        );
         const templateVerified =
-          quoteReceipt.template_untouched !== false &&
-          (!quoteReceipt.template_used || quoteReceipt.template_untouched === true);
+          !hasTemplateInvolved || quoteReceipt.template_untouched === true;
         const templateLabel = quoteReceipt.template_used
           ? extractFileName(quoteReceipt.template_used)
           : "";
@@ -666,7 +668,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched === true && quoteReceipt.template_mode === "built_in" && (
               <p className="muted-copy">
-                本次未套用该模板，已改用系统标准报价表生成报价单（原模板「{templateLabel}」完好未改动）。如需套用原模板排版，请确认模板为标准未加密的 Excel 文件后重试。
+                本次已按系统标准报价表生成报价单（参考模板「{templateLabel}」完好未改动）。如需套用原模板排版，请确认模板为标准未加密的 Excel 文件后重试。
               </p>
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched === true && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
