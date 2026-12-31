@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SUPPORTED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 const SUPPORTED_WATERMARK_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "pdf"];
 const SAFE_OPEN_FILE_EXTS: &[&str] = &["xlsx", "pdf", "png", "jpg", "jpeg", "webp"];
+const MAX_WATERMARK_SOURCE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_PDF_WATERMARK_PAGES: usize = 120;
 
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW_FLAG: i32 = 0x0100;
@@ -171,6 +173,8 @@ doc = fitz.open(src)
 try:
     if len(doc) == 0:
         raise RuntimeError("empty pdf")
+    if len(doc) > 120:
+        raise RuntimeError("too many pdf pages (limit 120)")
     for page in doc:
         w, h = float(page.rect.width), float(page.rect.height)
         units = max(3.0, sum(1.05 if ord(ch) > 127 else 0.62 for ch in text))
@@ -274,14 +278,12 @@ pub struct FormulaQuoteExportReceipt {
     pub output_bytes: u64,
 }
 
-/// 逐块计算文件 SHA-256（十六进制小写），用于原件只读逐字节无损证明。
-pub fn sha256_file_hex(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)
-        .map_err(|e| WeSlackError::StorageIo(format!("读取文件失败（{}）：{e}", path.display())))?;
+/// 从已打开的文件描述符逐块计算 SHA-256（十六进制小写），避免二次按路径打开带来的 TOCTOU。
+fn sha256_reader_hex(reader: &mut dyn Read) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
-        let n = file
+        let n = reader
             .read(&mut buf)
             .map_err(|e| WeSlackError::StorageIo(format!("读取文件数据失败：{e}")))?;
         if n == 0 {
@@ -295,6 +297,68 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
         out.push_str(&format!("{b:02x}"));
     }
     Ok(out)
+}
+
+/// 从已通过 `O_NOFOLLOW` 校验打开的源文件句柄单次流式读取：同步计算 SHA-256 并写入隔离临时副本（上限 `max_bytes`），
+/// 彻底消除校验 → 哈希 → 拷贝之间的符号链接替换 TOCTOU 窗口。
+fn hash_and_copy_from_pinned_fd(
+    src_file: &mut fs::File,
+    dst_path: &Path,
+    max_bytes: u64,
+) -> Result<String> {
+    let meta = src_file
+        .metadata()
+        .map_err(|e| WeSlackError::StorageIo(format!("读取原件大小失败：{e}")))?;
+    if meta.len() > max_bytes {
+        return Err(WeSlackError::InvalidInput(format!(
+            "原件体积超过 {} MB 上限，请先压缩后再加水印。",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    let mut dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst_path)
+        .map_err(|e| WeSlackError::StorageIo(format!("创建原件只读临时副本失败：{e}")))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total: u64 = 0;
+    loop {
+        let n = src_file
+            .read(&mut buf)
+            .map_err(|e| WeSlackError::StorageIo(format!("读取原件数据失败：{e}")))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            let _ = fs::remove_file(dst_path);
+            return Err(WeSlackError::InvalidInput(format!(
+                "原件体积超过 {} MB 上限，已中止处理。",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        hasher.update(&buf[..n]);
+        dst_file
+            .write_all(&buf[..n])
+            .map_err(|e| WeSlackError::StorageIo(format!("写入原件只读临时副本失败：{e}")))?;
+    }
+    dst_file
+        .flush()
+        .map_err(|e| WeSlackError::StorageIo(format!("刷新原件临时副本失败：{e}")))?;
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+/// 逐块计算文件 SHA-256（十六进制小写），用于原件只读逐字节无损证明。
+pub fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| WeSlackError::StorageIo(format!("读取文件失败（{}）：{e}", path.display())))?;
+    sha256_reader_hex(&mut file)
 }
 
 fn expand_tilde_lexical(raw: &Path) -> PathBuf {
@@ -616,11 +680,14 @@ fn find_system_font() -> Result<PathBuf> {
     ))
 }
 
-/// 校验并规整水印文本：拒绝控制字符与换行符，限制总长度 <= 120 字符。
+/// 校验并规整水印文本：拒绝控制字符、双向文字控制符（Bidi override）与换行符，限制总长度 <= 120 字符。
 fn validate_watermark_text_input(raw: &str, field_name: &str) -> Result<String> {
-    if raw.chars().any(|ch| ch.is_control()) {
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || is_bidi_control_char(ch))
+    {
         return Err(WeSlackError::InvalidInput(format!(
-            "{field_name}不能包含换行符或不可见控制字符，请改为单行文字后重试。"
+            "{field_name}不能包含换行符、双向排版控制符或不可见控制字符，请改为普通单行文字后重试。"
         )));
     }
     let clean = raw.trim().to_string();
@@ -907,9 +974,20 @@ fn watermark_pdf_deliverable(
         (find_executable("pdftoppm"), find_executable("magick"))
     {
         let src_arg = arg_for_work_dir(src, work_dir);
+        let max_probe_page = (MAX_PDF_WATERMARK_PAGES + 1).to_string();
         let render = Command::new(&pdftoppm_bin)
             .current_dir(work_dir)
-            .args(["-png", "-r", "150", &src_arg, "pdf-page"])
+            .args([
+                "-png",
+                "-r",
+                "150",
+                "-f",
+                "1",
+                "-l",
+                &max_probe_page,
+                &src_arg,
+                "pdf-page",
+            ])
             .output()
             .map_err(|e| WeSlackError::StorageIo(format!("读取 PDF 页面失败：{e}")))?;
         if !render.status.success() {
@@ -939,6 +1017,11 @@ fn watermark_pdf_deliverable(
             return Err(WeSlackError::InvalidInput(
                 "该 PDF 不包含可加水印的页面。".to_string(),
             ));
+        }
+        if pages.len() > MAX_PDF_WATERMARK_PAGES {
+            return Err(WeSlackError::InvalidInput(format!(
+                "该 PDF 超过 {MAX_PDF_WATERMARK_PAGES} 页上限，请拆分后再加水印。"
+            )));
         }
 
         let mut wm_pages: Vec<PathBuf> = Vec::with_capacity(pages.len());
@@ -1055,6 +1138,13 @@ pub fn export_watermarked_deliverable(
 
     let fallback_base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let expanded_src = expand_tilde_lexical(Path::new(raw_src));
+    if let Ok(lmeta) = fs::symlink_metadata(&expanded_src) {
+        if lmeta.file_type().is_symlink() {
+            return Err(WeSlackError::InvalidInput(
+                "出于安全保护，原件不能是符号链接，请选择真实的图片或 PDF 文件。".to_string(),
+            ));
+        }
+    }
     let resolved_src = resolve_canonical_safe_path(Path::new(raw_src), &fallback_base);
     if !resolved_src.exists() || !resolved_src.is_file() {
         return Err(WeSlackError::InvalidInput(format!(
@@ -1082,6 +1172,17 @@ pub fn export_watermarked_deliverable(
             "出于安全保护，禁止读取应用程序包、工作流包或脚本目录中的文件。".to_string(),
         ));
     }
+
+    // 以 O_NOFOLLOW 打开原件并锁定 inode，后续哈希与临时副本拷贝均直接读取此单一句柄，杜绝校验→读取间符号链接替换 TOCTOU
+    let mut pinned_src_file = open_nofollow_and_verify_identity(&canon_src, false)?;
+    #[cfg(unix)]
+    let pinned_src_dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        let m = pinned_src_file
+            .metadata()
+            .map_err(|e| WeSlackError::StorageIo(format!("读取原件描述符状态失败：{e}")))?;
+        (m.dev(), m.ino())
+    };
 
     let ext = canon_src
         .extension()
@@ -1128,15 +1229,15 @@ pub fn export_watermarked_deliverable(
         format!("{safe_stem}_水印_{safe_recipient}_{stamp}.{ext}")
     };
 
-    let source_sha256_before = sha256_file_hex(&canon_src)?;
     let font_path = find_system_font()?;
 
-    // 隔离 0o700 临时工作区：将原件拷贝为安全纯 ASCII 文件名，彻底隔绝 ImageMagick `[`/`(`/特殊字符语法与原件写入风险
+    // 隔离 0o700 临时工作区：直接从 O_NOFOLLOW 锁定的原件句柄同步流式计算 SHA-256 并拷贝至纯 ASCII 临时副本
     let work = TempWorkDir::create("wm-run")?;
     let staged_src = work.0.join(format!("source_input.{ext}"));
     let staged_out = work.0.join(format!("rendered_output.{ext}"));
-    fs::copy(&canon_src, &staged_src)
-        .map_err(|e| WeSlackError::StorageIo(format!("创建原件只读临时副本失败：{e}")))?;
+    let source_sha256_before =
+        hash_and_copy_from_pinned_fd(&mut pinned_src_file, &staged_src, MAX_WATERMARK_SOURCE_BYTES)?;
+    drop(pinned_src_file);
 
     let (backend, pages): (String, Option<usize>) = if SUPPORTED_IMAGE_EXTS.contains(&ext.as_str())
     {
@@ -1203,7 +1304,31 @@ pub fn export_watermarked_deliverable(
         ));
     }
 
-    let source_sha256_after = match sha256_file_hex(&canon_src) {
+    let mut after_src_file = match open_nofollow_and_verify_identity(&canon_src, false) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(&dst_path);
+            return Err(e);
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after_meta = match after_src_file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_file(&dst_path);
+                return Err(WeSlackError::StorageIo(format!("复核原件描述符状态失败：{e}")));
+            }
+        };
+        if (after_meta.dev(), after_meta.ino()) != pinned_src_dev_ino {
+            let _ = fs::remove_file(&dst_path);
+            return Err(WeSlackError::StorageIo(
+                "检测到原件在加水印期间被替换，已中止交付并清理导出副本，请立即核查原件。".to_string(),
+            ));
+        }
+    }
+    let source_sha256_after = match sha256_reader_hex(&mut after_src_file) {
         Ok(sha) => sha,
         Err(e) => {
             let _ = fs::remove_file(&dst_path);
@@ -1345,7 +1470,7 @@ fn is_valid_xml_1_0_char(ch: char) -> bool {
 fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for ch in input.chars() {
-        if !is_valid_xml_1_0_char(ch) {
+        if !is_valid_xml_1_0_char(ch) || is_bidi_control_char(ch) {
             continue;
         }
         match ch {
@@ -2248,6 +2373,11 @@ pub fn reveal_validated_export_path_native(
 
     #[cfg(target_os = "macos")]
     if !skip_native {
+        // Safety boundary: macOS Finder / LaunchServices has no `reveal_by_fd(int)` API, so `/usr/bin/open -R`
+        // takes a path. Critically, `-R` (`--reveal`) ONLY sends Finder `kAERevealSelection` to highlight the item
+        // in its enclosing window and NEVER launches or executes the path (even for `.app`, `.command`, or symlinks).
+        // Combined with symlink-free export_dir walk + `O_NOFOLLOW` + `(dev, ino)` verification above, no code execution
+        // or symlink launch is possible.
         let status = Command::new("/usr/bin/open")
             .args(["-R", "--"])
             .arg(&canon)
@@ -2259,6 +2389,13 @@ pub fn reveal_validated_export_path_native(
             ));
         }
         native_opened = true;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    if !skip_native {
+        return Err(WeSlackError::InvalidInput(
+            "当前仅支持在 macOS 访达中自动定位导出文件，请手动打开导出文件夹查看。".to_string(),
+        ));
     }
 
     Ok((canon, native_opened))

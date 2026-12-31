@@ -163,25 +163,38 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
     for (let i = 0; i < rows.length; i += 1) {
       const r = rows[i];
       const name = r.name.trim();
-      const qty = Number(r.qty);
-      const unitPrice = Number(r.unitPrice);
+      const qtyRaw = r.qty.trim();
+      const unitPriceRaw = r.unitPrice.trim();
+      const qty = Number(qtyRaw);
+      const unitPrice = Number(unitPriceRaw);
       if (!name) {
         setQuoteError(`第 ${i + 1} 行还没填产品名称，请补全后再点生成。`);
         return;
       }
-      if (!Number.isFinite(qty) || qty <= 0) {
+      if (!qtyRaw || !Number.isFinite(qty) || qty <= 0) {
         setQuoteError(`第 ${i + 1} 行「${name}」的数量需要大于 0，请检查后重试。`);
         return;
       }
-      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
-        setQuoteError(`第 ${i + 1} 行「${name}」的单价不能为负数，请检查后重试。`);
+      if (!unitPriceRaw || !Number.isFinite(unitPrice) || unitPrice < 0) {
+        setQuoteError(`第 ${i + 1} 行「${name}」的单价未填写或不能为负数，请补全后再试。`);
         return;
       }
       parsedItems.push({ name, qty, unit_price: unitPrice, note: r.note.trim() || undefined });
     }
 
-    const fxNum = Number(fxRateDraft.trim());
-    const taxNum = Number(taxPercentDraft.trim());
+    const fxRaw = fxRateDraft.trim();
+    const fxNum = fxRaw === "" ? NaN : Number(fxRaw);
+    if (fxRaw !== "" && (!Number.isFinite(fxNum) || fxNum <= 0 || fxNum > 1000)) {
+      setQuoteError("美元汇率需填写大于 0 的有效数字（或留空不折算）。");
+      return;
+    }
+
+    const taxRaw = taxPercentDraft.trim();
+    const taxNum = taxRaw === "" ? 0 : Number(taxRaw);
+    if (!Number.isFinite(taxNum) || taxNum < 0 || taxNum > 100) {
+      setQuoteError("税率需在 0% 到 100% 之间，请检查后重试。");
+      return;
+    }
 
     quoteInFlightRef.current = true;
     setQuoteBusy(true);
@@ -189,8 +202,8 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
       const res = await callBackendRpc<FormulaQuoteExportReceipt>("export_formula_quote_xlsx", {
         customer_name: cleanCustomer,
         currency,
-        usd_cny_rate: Number.isFinite(fxNum) && fxNum > 0 ? fxNum : undefined,
-        tax_rate_percent: Number.isFinite(taxNum) && taxNum >= 0 && taxNum <= 100 ? taxNum : 0,
+        usd_cny_rate: fxRaw !== "" ? fxNum : undefined,
+        tax_rate_percent: taxNum,
         notes: quoteNotes.trim() || undefined,
         items: parsedItems,
       });
@@ -475,8 +488,13 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
               : ""}
             · 已内置 {quoteReceipt.formula_count} 处自动汇总
           </p>
-          {quoteReceipt.template_used && (
+          {quoteReceipt.template_used && quoteReceipt.template_untouched === true && (
             <p className="muted-copy">已只读参考模板文件夹命名，原模板完好未改动。</p>
+          )}
+          {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (
+            <p className="body-copy" role="alert">
+              注意：模板文件夹原件状态未能确认一致，发送前请先核对原模板文件。
+            </p>
           )}
           <p className="muted-copy mono">{quoteReceipt.output_path}</p>
           <div className="deliverable-actions">
