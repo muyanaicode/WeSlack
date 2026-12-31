@@ -226,6 +226,9 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
     setLastSubmittedTemplatePath("");
     setQuoteError(null);
     setQuoteReceipt(null);
+    window.setTimeout(() => {
+      templateInputRef.current?.focus();
+    }, 0);
   };
 
   const handleExportQuote = async (e: FormEvent<HTMLFormElement>) => {
@@ -618,14 +621,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         const templateAppliedMode =
           quoteReceipt.template_mode === "template_placeholder_fill" ||
           quoteReceipt.template_mode === "template_sheet_append";
-        // 仅当后端实际套用了模板或关联了原模板文件且 `template_untouched !== true` 时触发告警；
-        // 标准回退（built_in 且无 template_used）或缺少 template_mode 时保持正常保存状态与中性文案。
-        const templateIntegrityAlert =
-          (Boolean(quoteReceipt.template_used) ||
-            templateAppliedMode ||
-            (Boolean(lastSubmittedTemplatePath) && quoteReceipt.template_mode !== "built_in")) &&
-          quoteReceipt.template_untouched !== true;
-        const templateVerified = !templateIntegrityAlert;
+        const templateVerified = quoteReceipt.template_untouched === true;
         const templateLabel = quoteReceipt.template_used
           ? extractFileName(quoteReceipt.template_used)
           : "";
@@ -641,8 +637,8 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
                 ? "status-banner status-banner-success"
                 : "status-banner status-banner-error"
             }
-            role={templateVerified ? "status" : "alert"}
-            aria-live={templateVerified ? "polite" : undefined}
+            role="status"
+            aria-live="polite"
             data-testid="quote-result-card"
           >
             <div className="banner-title-row">
@@ -653,6 +649,11 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
                   : "报价单已生成，但原模板状态未能确认一致 · 发送前请先核对"}
               </span>
             </div>
+            {!templateVerified && (
+              <p className="body-copy" role="alert">
+                注意：本次未能确认原模板文件未被改动，发送给客户前请先核对原模板文件。
+              </p>
+            )}
             <p className="body-copy">
               已保存副本，可在访达中定位后预览或拖入微信 · {quoteReceipt.customer_name} · 共{" "}
               {quoteReceipt.item_count} 项产品 · 合计 {quoteReceipt.currency}{" "}
@@ -662,51 +663,36 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
                 : ""}
               · 已内置 {quoteReceipt.formula_count} 处自动汇总
             </p>
-            {quoteReceipt.template_used && quoteReceipt.template_untouched === true && templateAppliedMode && (
+            {quoteReceipt.template_used && templateVerified && templateAppliedMode && (
               <p className="muted-copy">
                 {preservedSheets !== null
                   ? `已只读套用模板「${templateLabel}」（保留 ${preservedSheets} 个工作表），原模板完好未改动。`
                   : `已只读套用模板「${templateLabel}」，原模板完好未改动。`}
               </p>
             )}
-            {quoteReceipt.template_used && quoteReceipt.template_untouched === true && quoteReceipt.template_mode === "built_in" && (
+            {quoteReceipt.template_used && templateVerified && quoteReceipt.template_mode === "built_in" && (
               <p className="muted-copy">
                 本次已按系统标准报价表生成报价单（参考模板「{templateLabel}」完好未改动）。如需套用原模板排版，请确认模板为标准未加密的 Excel 文件后重试。
               </p>
             )}
-            {quoteReceipt.template_used && quoteReceipt.template_untouched === true && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
+            {quoteReceipt.template_used && templateVerified && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
               <p className="muted-copy">
                 已生成报价单，模板套用方式未返回（关联文件：{templateLabel}）。
               </p>
             )}
-            {!quoteReceipt.template_used && lastSubmittedTemplatePath && templateAppliedMode && quoteReceipt.template_untouched === true && (
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && templateVerified && templateAppliedMode && (
               <p className="muted-copy">
                 已只读套用所选模板「{extractFileName(lastSubmittedTemplatePath)}」，原模板完好未改动。
               </p>
             )}
-            {!quoteReceipt.template_used && lastSubmittedTemplatePath && templateAppliedMode && quoteReceipt.template_untouched !== true && (
-              <p className="body-copy">
-                注意：所选模板「{extractFileName(lastSubmittedTemplatePath)}」原件状态未能确认一致，发送前请先核对原模板文件。
-              </p>
-            )}
-            {!quoteReceipt.template_used && lastSubmittedTemplatePath && quoteReceipt.template_mode === "built_in" && (
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && templateVerified && quoteReceipt.template_mode === "built_in" && (
               <p className="muted-copy">
                 本次未套用所选模板「{extractFileName(lastSubmittedTemplatePath)}」，已改用系统标准报价表生成。
               </p>
             )}
-            {!quoteReceipt.template_used && lastSubmittedTemplatePath && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && quoteReceipt.template_untouched === true && (
+            {!quoteReceipt.template_used && lastSubmittedTemplatePath && templateVerified && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
               <p className="muted-copy">
                 已生成报价单，所选模板「{extractFileName(lastSubmittedTemplatePath)}」的套用方式未返回，请打开文件核对排版。
-              </p>
-            )}
-            {!quoteReceipt.template_used && lastSubmittedTemplatePath && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && quoteReceipt.template_untouched !== true && (
-              <p className="body-copy">
-                注意：所选模板「{extractFileName(lastSubmittedTemplatePath)}」原件状态未能确认一致，发送前请先核对原模板文件。
-              </p>
-            )}
-            {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (
-              <p className="body-copy">
-                注意：原模板「{templateLabel}」状态未能确认一致，发送前请先核对原模板文件。
               </p>
             )}
             <p className="muted-copy mono">{quoteReceipt.output_path}</p>
