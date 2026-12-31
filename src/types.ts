@@ -1402,7 +1402,7 @@ export interface FormulaQuoteExportReceipt {
   formula_count: number;
   template_used?: string | null;
   template_untouched: boolean;
-  template_mode?: "built_in" | "template_placeholder_fill" | "template_sheet_append" | string;
+  template_mode?: "built_in" | "template_placeholder_fill" | "template_sheet_append";
   preserved_sheet_count?: number;
   output_bytes: number;
 }

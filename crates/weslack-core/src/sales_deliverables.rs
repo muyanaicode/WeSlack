@@ -544,6 +544,32 @@ def shift_formula_for_insert(formula, tpl_row, delta):
     return FORMULA_TOKEN_RE.sub(repl, clean)
 
 
+def shift_below_refs_for_template_row(formula, tpl_row, delta):
+    """Shift only references strictly below `tpl_row` (leaving same-row refs for per-row cloning)."""
+    clean = (formula or "").lstrip("=")
+    if delta == 0:
+        return clean
+
+    def repl(m):
+        if m.group(1) is not None:
+            c1, d1, r1s, c2, d2, r2s = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
+            r1, r2 = int(r1s), int(r2s)
+            if r1 > tpl_row:
+                r1 += delta
+            if r2 > tpl_row:
+                r2 += delta
+            return f"{c1}{d1}{r1}:{c2}{d2}{r2}"
+        if m.group(7) is not None:
+            c1, d1, r1s = m.group(7), m.group(8), m.group(9)
+            r1 = int(r1s)
+            if r1 > tpl_row:
+                r1 += delta
+            return f"{c1}{d1}{r1}"
+        return m.group(0)
+
+    return FORMULA_TOKEN_RE.sub(repl, clean)
+
+
 def rewrite_formula_for_cloned_row(formula, tpl_row, target_row):
     clean = (formula or "").lstrip("=")
     if target_row == tpl_row:
@@ -658,8 +684,15 @@ def fill_placeholder_worksheet(ws_root, shared_strings, payload):
             elif txt in ("{{item.total}}", "{{item.subtotal}}", "{{item.amount}}"):
                 has_row_formula = True
 
-        # Shift rows > tpl_row_num downward and update all formulas outside tpl_row_num
+        # Shift rows > tpl_row_num downward and update all formulas (including below-row refs in tpl_row_elem)
         if delta > 0:
+            for c in tpl_row_elem.findall(f"{{{MAIN_NS}}}c"):
+                f_el = c.find(f"{{{MAIN_NS}}}f")
+                if f_el is not None and f_el.text:
+                    shifted = shift_below_refs_for_template_row(f_el.text, tpl_row_num, delta)
+                    if "#REF!" in shifted:
+                        fail("INVALID_XLSX", "扩展明细行后公式出现无效引用，已中止生成。")
+                    f_el.text = shifted
             for row in rows:
                 r_num = int(row.attrib.get("r", "0"))
                 if r_num == tpl_row_num:

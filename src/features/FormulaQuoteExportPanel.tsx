@@ -641,7 +641,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched === true && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
               <p className="muted-copy">
-                已核验原模板「{templateLabel}」完好未改动。
+                原模板文件「{templateLabel}」未被修改。
               </p>
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (
