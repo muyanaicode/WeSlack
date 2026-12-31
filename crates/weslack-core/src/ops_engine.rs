@@ -2278,14 +2278,28 @@ pub fn generate_dual_strategy_replies(
             .and_then(|p| fs::read_to_string(p).ok())
             .map(|raw| truncate_chars(&raw, 900))
             .unwrap_or_else(|| voice.style_summary.clone());
+        let settings = store.load_settings().ok();
+        let rate_note = settings
+            .as_ref()
+            .and_then(|s| s.usd_cny_rate)
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .map(|r| format!("参考美元汇率：1 美元 = {:.4} 人民币（仅在涉及美元报价换算时参考）", r));
+        let merged_hint_owned: Option<String> = match (
+            user_private_hint.map(str::trim).filter(|s| !s.is_empty()),
+            rate_note.as_deref(),
+        ) {
+            (Some(h), Some(r)) => Some(format!("{h}；{r}")),
+            (Some(h), None) => Some(h.to_string()),
+            (None, Some(r)) => Some(r.to_string()),
+            (None, None) => None,
+        };
         let (system_prompt, user_prompt) = build_contextual_reply_prompt(
             &session,
             &transcript,
             &audit,
             &user_md_excerpt,
-            user_private_hint,
+            merged_hint_owned.as_deref(),
         );
-        let settings = store.load_settings().ok();
         let cfg = crate::provider_config::load_provider_config(settings.as_ref());
         if let Some(res) = crate::local_runtime::call_tiered_json(
             Some(store.raw_conn()),

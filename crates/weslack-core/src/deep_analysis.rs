@@ -9,8 +9,9 @@
 
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    AnalysisEntry, AnalysisTodoItem, AppSettings, DecisionReasonPair, DeepBreakdown,
-    IssueCausePair, PersonRolePair, ProviderProtocol, ProviderSlotId, ReplyDraftItem,
+    AnalysisEntry, AnalysisTodoItem, ApiProtocolMode, AppSettings, DecisionReasonPair,
+    DeepBreakdown, IssueCausePair, PersonRolePair, ProviderProtocol, ProviderSlotId,
+    ReplyDraftItem,
 };
 use crate::net_guard::safe_post_json;
 use crate::provider_config::{load_provider_config, resolve_slot_api_key, StoredProviderConfig};
@@ -150,14 +151,24 @@ pub fn call_configured_chat_json_with_usage(
                     &slot.model,
                     max_tokens,
                 )?,
-                ProviderProtocol::Openai => call_openai_chat(
-                    system_prompt,
-                    &effective_prompt,
-                    &slot.base_url,
-                    &slot.model,
-                    None,
-                    max_tokens,
-                )?,
+                ProviderProtocol::Openai => match slot.api_protocol {
+                    ApiProtocolMode::Responses => call_openai_responses(
+                        system_prompt,
+                        &effective_prompt,
+                        &slot.base_url,
+                        &slot.model,
+                        None,
+                        max_tokens,
+                    )?,
+                    ApiProtocolMode::ChatCompletions => call_openai_chat(
+                        system_prompt,
+                        &effective_prompt,
+                        &slot.base_url,
+                        &slot.model,
+                        None,
+                        max_tokens,
+                    )?,
+                },
                 ProviderProtocol::LocalAgent => {
                     return Err(WeSlackError::InvalidInput("本机智能体直推已提前分支处理".into()));
                 }
@@ -190,14 +201,24 @@ pub fn call_configured_chat_json_with_usage(
                     &slot.model,
                     max_tokens,
                 )?,
-                ProviderProtocol::Openai => call_openai_chat(
-                    system_prompt,
-                    &safe_prompt,
-                    &slot.base_url,
-                    &slot.model,
-                    api_key.as_deref(),
-                    max_tokens,
-                )?,
+                ProviderProtocol::Openai => match slot.api_protocol {
+                    ApiProtocolMode::Responses => call_openai_responses(
+                        system_prompt,
+                        &safe_prompt,
+                        &slot.base_url,
+                        &slot.model,
+                        api_key.as_deref(),
+                        max_tokens,
+                    )?,
+                    ApiProtocolMode::ChatCompletions => call_openai_chat(
+                        system_prompt,
+                        &safe_prompt,
+                        &slot.base_url,
+                        &slot.model,
+                        api_key.as_deref(),
+                        max_tokens,
+                    )?,
+                },
                 ProviderProtocol::LocalAgent => {
                     return Err(WeSlackError::InvalidInput(
                         "仅本机槽位支持本机智能体直推协议".into(),
@@ -224,9 +245,13 @@ fn extract_openai_usage(val: &Value) -> LlmUsageCapture {
             .unwrap_or(0)
             .max(0)
     };
-    let prompt_details = u.get("prompt_tokens_details").and_then(|v| v.as_object());
+    let prompt_details = u
+        .get("prompt_tokens_details")
+        .or_else(|| u.get("input_tokens_details"))
+        .and_then(|v| v.as_object());
     let completion_details = u
         .get("completion_tokens_details")
+        .or_else(|| u.get("output_tokens_details"))
         .and_then(|v| v.as_object());
 
     let input_tokens = {
@@ -457,6 +482,171 @@ fn call_openai_chat(
         .and_then(|f| f.as_str())
         .map(|s| s == "length")
         .unwrap_or(false);
+    Ok((content, truncated, usage))
+}
+
+/// 解析 OpenAI `/v1/responses` JSON 响应（兼容 `output_text`、`output[].content[].text` 与空响应安全兜底）。
+pub fn parse_openai_responses_value(val: &Value) -> (String, bool, LlmUsageCapture) {
+    let usage = extract_openai_usage(val);
+    let truncated = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("incomplete"))
+        .unwrap_or(false)
+        || val
+            .get("incomplete_details")
+            .and_then(|d| d.get("reason"))
+            .and_then(|v| v.as_str())
+            .map(|r| r == "max_output_tokens" || r == "length")
+            .unwrap_or(false);
+
+    if let Some(top_text) = val
+        .get("output_text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (top_text.to_string(), truncated, usage);
+    }
+
+    let mut chunks: Vec<String> = Vec::new();
+    if let Some(outputs) = val.get("output").and_then(|v| v.as_array()) {
+        for item in outputs {
+            if let Some(t) = item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                chunks.push(t.to_string());
+            }
+            if let Some(contents) = item.get("content").and_then(|v| v.as_array()) {
+                for part in contents {
+                    let part_type = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if !part_type.is_empty()
+                        && part_type != "output_text"
+                        && part_type != "text"
+                        && part_type != "output_json"
+                    {
+                        continue;
+                    }
+                    if let Some(t) = part
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            part.get("text")
+                                .and_then(|v| v.get("value"))
+                                .and_then(|v| v.as_str())
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        chunks.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 兜底：部分代理在 `/responses` 路径上仍回传 ChatCompletions 风格 `choices[0].message.content`
+    if chunks.is_empty() {
+        if let Some(fallback_choice) = val
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            chunks.push(fallback_choice.to_string());
+        }
+    }
+
+    (chunks.join("\n"), truncated, usage)
+}
+
+fn call_openai_responses(
+    system_prompt: &str,
+    user_prompt: &str,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    max_tokens: u32,
+) -> Result<(String, bool, LlmUsageCapture)> {
+    let endpoint = format!("{}/responses", base_url.trim_end_matches('/'));
+    let allow_loopback = is_loopback_url(base_url, true);
+
+    let mut payload = json!({
+        "model": model.trim(),
+        "instructions": system_prompt,
+        "input": user_prompt,
+        "temperature": 0.2,
+        "max_output_tokens": max_tokens,
+        "text": { "format": { "type": "json_object" } }
+    });
+
+    let auth_header = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| format!("Bearer {}", k));
+
+    let mut last_val: Option<Value> = None;
+    for attempt in 1..=2 {
+        let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+        if let Some(ref auth) = auth_header {
+            headers.push(("Authorization", auth.as_str()));
+        }
+        let body_json = serde_json::to_string(&payload)
+            .map_err(|e| WeSlackError::LlmEndpointUnreachable(e.to_string()))?;
+        let resp = safe_post_json(
+            &endpoint,
+            &headers,
+            &body_json,
+            60,
+            MAX_LLM_RESP_BYTES,
+            allow_loopback,
+        )
+        .map_err(|e| {
+            WeSlackError::LlmEndpointUnreachable(format!(
+                "无法连接 {}（Responses 接口）或请求超时（{}）",
+                base_url, e
+            ))
+        })?;
+
+        if resp.status == 400 && attempt == 1 && payload.get("text").is_some() {
+            if let Some(map) = payload.as_object_mut() {
+                map.remove("text");
+            }
+            continue;
+        }
+        if !(200..300).contains(&resp.status) {
+            let detail: String = resp.body.chars().take(300).collect();
+            let hint = if resp.status == 401 || resp.status == 403 {
+                "（请核对接口密钥或访问令牌）"
+            } else {
+                ""
+            };
+            return Err(WeSlackError::LlmEndpointUnreachable(format!(
+                "Responses 接口返回 HTTP {}：{}{}",
+                resp.status, detail, hint
+            )));
+        }
+        let val: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| WeSlackError::LlmEndpointUnreachable(e.to_string()))?;
+        last_val = Some(val);
+        break;
+    }
+
+    let val = last_val
+        .ok_or_else(|| WeSlackError::LlmEndpointUnreachable("Responses 接口未返回响应".into()))?;
+    let (content, truncated, usage) = parse_openai_responses_value(&val);
+    if content.trim().is_empty() {
+        return Err(WeSlackError::LlmEndpointUnreachable(
+            "Responses 接口返回空内容，请检查模型名称或切换回标准对话模式".into(),
+        ));
+    }
     Ok((content, truncated, usage))
 }
 

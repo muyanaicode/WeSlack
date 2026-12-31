@@ -9,14 +9,17 @@ use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewWindow
 use weslack_core::daemon::{
     run_daemon_tick, spawn_background_daemon_with_notifications, BackgroundDaemonHandle,
 };
-use weslack_core::models::SidecarSnapPlan;
+use weslack_core::models::{Rect, SidecarSnapPlan};
 use weslack_core::proactive::NotificationPayload;
 use weslack_core::rpc::dispatch_rpc;
-use weslack_core::window_tracker::probe_desktop_wechat_snap;
+use weslack_core::window_tracker::{
+    probe_desktop_wechat_snap, should_apply_snap_update, SNAP_DELTA_THRESHOLD_PX,
+};
 
 pub struct SidecarAppState {
     pub db_path: Mutex<PathBuf>,
     pub daemon_handle: Mutex<Option<BackgroundDaemonHandle>>,
+    pub last_snapped_rect: Mutex<Option<Rect>>,
 }
 
 #[tauri::command]
@@ -44,34 +47,58 @@ async fn weslack_rpc(
 }
 
 #[tauri::command]
-async fn sync_sidecar_bounds(window: WebviewWindow, desired_width: Option<i32>) -> SidecarSnapPlan {
-    let width = desired_width.unwrap_or(390);
+async fn sync_sidecar_bounds(
+    state: State<'_, SidecarAppState>,
+    window: WebviewWindow,
+    desired_width: Option<i32>,
+    force: Option<bool>,
+) -> Result<SidecarSnapPlan, String> {
+    let width = desired_width.unwrap_or(440);
+    let force_apply = force.unwrap_or(false);
     let plan = tauri::async_runtime::spawn_blocking(move || probe_desktop_wechat_snap(width))
         .await
         .unwrap_or_else(|_| weslack_core::window_tracker::compute_sidecar_snap(
             None,
             false,
-            weslack_core::models::Rect { x: 0, y: 25, width: 1512, height: 945 },
+            Rect { x: 0, y: 25, width: 1512, height: 945 },
             width,
             6,
             false,
             "macos-ax-window-observer",
         ));
     if plan.target_detected {
-        let win = window.clone();
-        let rect = plan.sidecar_rect.clone();
-        let show = plan.should_show_sidecar;
-        let _ = window.run_on_main_thread(move || {
-            if show {
-                let _ = win.set_position(LogicalPosition::new(rect.x as f64, rect.y as f64));
-                let _ = win.set_size(LogicalSize::new(rect.width as f64, rect.height as f64));
-                let _ = win.show();
-            } else {
-                let _ = win.hide();
+        let last_rect = {
+            let lock_res = state.last_snapped_rect.lock();
+            lock_res.ok().and_then(|g| *g)
+        };
+        let should_move = force_apply
+            || should_apply_snap_update(
+                last_rect.as_ref(),
+                &plan.sidecar_rect,
+                SNAP_DELTA_THRESHOLD_PX,
+            );
+        if should_move {
+            {
+                let lock_res = state.last_snapped_rect.lock();
+                if let Ok(mut guard) = lock_res {
+                    *guard = Some(plan.sidecar_rect);
+                }
             }
-        });
+            let win = window.clone();
+            let rect = plan.sidecar_rect;
+            let show = plan.should_show_sidecar;
+            let _ = window.run_on_main_thread(move || {
+                if show {
+                    let _ = win.set_position(LogicalPosition::new(rect.x as f64, rect.y as f64));
+                    let _ = win.set_size(LogicalSize::new(rect.width as f64, rect.height as f64));
+                    let _ = win.show();
+                } else {
+                    let _ = win.hide();
+                }
+            });
+        }
     }
-    plan
+    Ok(plan)
 }
 
 #[tauri::command]
@@ -223,6 +250,7 @@ pub fn run() {
             app.manage(SidecarAppState {
                 db_path: Mutex::new(db_path.clone()),
                 daemon_handle: Mutex::new(Some(daemon)),
+                last_snapped_rect: Mutex::new(None),
             });
 
             // 构建系统托盘 / macOS 菜单栏常驻图标、实时待拍板数字与快捷菜单

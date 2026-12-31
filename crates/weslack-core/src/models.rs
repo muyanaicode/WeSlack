@@ -345,7 +345,23 @@ pub struct AppSettings {
     pub dingtalk_webhook_url: String,
     pub always_on_top: bool,
     pub auto_snap_wechat: bool,
+    #[serde(default)]
+    pub snap_to_wechat_right: bool,
+    #[serde(default)]
+    pub product_catalog_dir: String,
+    #[serde(default)]
+    pub quote_template_dir: String,
+    #[serde(default = "default_export_output_dir")]
+    pub export_output_dir: String,
+    #[serde(default)]
+    pub usd_cny_rate: Option<f64>,
+    #[serde(default)]
+    pub daily_token_limit: Option<u64>,
     pub current_user_aliases: Vec<String>,
+}
+
+fn default_export_output_dir() -> String {
+    "~/Downloads/WeSlack-Exports".to_string()
 }
 
 fn default_vault_cli_path() -> String {
@@ -380,6 +396,12 @@ impl Default for AppSettings {
             dingtalk_webhook_url: String::new(),
             always_on_top: true,
             auto_snap_wechat: true,
+            snap_to_wechat_right: false,
+            product_catalog_dir: String::new(),
+            quote_template_dir: String::new(),
+            export_output_dir: default_export_output_dir(),
+            usd_cny_rate: None,
+            daily_token_limit: None,
             current_user_aliases: vec!["@我".to_string(), "@负责人".to_string(), "@业务跟单".to_string()],
         }
     }
@@ -415,6 +437,14 @@ pub enum ProviderProtocol {
     LocalAgent,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiProtocolMode {
+    #[default]
+    ChatCompletions,
+    Responses,
+}
+
 /// 面向浏览器与前端的脱敏模型槽位配置：结构体不含 api_key 字段，从类型层面阻断密钥回传。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PublicProviderSlot {
@@ -422,6 +452,10 @@ pub struct PublicProviderSlot {
     pub base_url: String,
     pub model: String,
     pub api_key_env: String,
+    #[serde(default)]
+    pub api_protocol: ApiProtocolMode,
+    #[serde(default)]
+    pub vision_enabled: bool,
     pub has_key: bool,
     pub has_saved_key: bool,
 }
@@ -1739,6 +1773,8 @@ pub struct PersonalTurnResult {
     pub investigation: Option<crate::intel_reasoner::EvidenceReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_reply_bundle: Option<DualStrategyReplyBundle>,
     pub pulse_refresh_needed: bool,
     pub created_at_ts: i64,
 }

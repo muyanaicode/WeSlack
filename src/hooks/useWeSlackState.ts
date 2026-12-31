@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import cloudCatalogJson from "../catalog/plans.json";
 import {
   callBackendRpc,
+  isTauriRuntime,
   subscribeNotificationPayloads,
   subscribeProactiveEvents,
+  syncSidecarBounds,
 } from "../lib/bridge";
 import { copyTextWithFallback } from "../lib/clipboard";
 import {
@@ -69,6 +71,7 @@ import type {
   DaemonRuntimeStatus,
   DailyPulseReport,
   DailyRhythmBrief,
+  DailyTokenMeter,
   EvidenceReport,
   HardwarePodStatus,
   HybridSearchResponse,
@@ -190,6 +193,7 @@ export function useWeSlackState() {
     Object.keys(loadPersistedDrafts()),
   );
   const [unifiedCounters, setUnifiedCounters] = useState<UnifiedCounters | null>(null);
+  const [dailyTokenMeter, setDailyTokenMeter] = useState<DailyTokenMeter | null>(null);
   const [commitmentsRadar, setCommitmentsRadar] = useState<CommitmentsRadarReport | null>(null);
   const [dailyRhythmBrief, setDailyRhythmBrief] = useState<DailyRhythmBrief | null>(null);
   const [agendaSlots, setAgendaSlots] = useState<AgendaSlot[]>([]);
@@ -367,7 +371,12 @@ export function useWeSlackState() {
     setShellMode(next);
     window.localStorage.setItem("weslack_shell_mode_v1", next);
     setTelemetry(recordUxSignal("sidecarModeSwitches"));
-  }, []);
+    if (next === "sidecar" && settings?.snap_to_wechat_right) {
+      void syncSidecarBounds(440, true).then((plan) => {
+        if (plan) setSnap(plan);
+      });
+    }
+  }, [settings?.snap_to_wechat_right]);
 
   const openCommandPalette = useCallback(() => {
     setTelemetry(recordUxSignal("cmdKOpens"));
@@ -581,6 +590,33 @@ export function useWeSlackState() {
     }
   }, []);
 
+  const refreshDailyTokenMeterSilent = useCallback(async () => {
+    const res = await callBackendRpc<DailyTokenMeter>("get_daily_token_meter", {});
+    if (res.ok) {
+      setDailyTokenMeter(res.data);
+    }
+  }, []);
+
+  // 磁吸微信真跟随：当开启「吸附在微信窗口右边」且运行于 Tauri 桌面端时，每 1200ms 节流同步窗口位置。
+  useEffect(() => {
+    const enabled = Boolean(settings?.snap_to_wechat_right);
+    if (!enabled || !isTauriRuntime()) return;
+    let disposed = false;
+    const syncOnce = (force: boolean) => {
+      if (disposed) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      void syncSidecarBounds(440, force).then((plan) => {
+        if (!disposed && plan) setSnap(plan);
+      });
+    };
+    syncOnce(true);
+    const timer = window.setInterval(() => syncOnce(false), 1200);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [settings?.snap_to_wechat_right, shellMode]);
+
   useEffect(() => {
     return subscribeLiveSync((domains) => {
       if (
@@ -705,6 +741,7 @@ export function useWeSlackState() {
     if (d.local_runtime) setLocalRuntime(d.local_runtime);
     if (d.hardware_pod) setHardwarePod(d.hardware_pod);
     if (d.unified_counters) setUnifiedCounters(d.unified_counters);
+    if (d.daily_token_meter) setDailyTokenMeter(d.daily_token_meter);
     if (d.living_brain) setLivingBrain(d.living_brain);
     if (d.daily_pulse) setDailyPulse(d.daily_pulse);
     setSubscriptions(d.subscriptions ?? []);
@@ -1763,6 +1800,7 @@ export function useWeSlackState() {
     agentDraft, setAgentDraft: updateActiveDraft, hasUnsentDraft, switchComposerChat,
     setDraftForChat, afterComposerSend, sendLockRef,
     unifiedCounters, setUnifiedCounters, refreshUnifiedCounters,
+    dailyTokenMeter, setDailyTokenMeter, refreshDailyTokenMeterSilent,
     commitmentsRadar, setCommitmentsRadar,
     dailyRhythmBrief, setDailyRhythmBrief,
     agendaSlots, setAgendaSlots,

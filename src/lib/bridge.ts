@@ -1,4 +1,4 @@
-import type { RpcEnvelope } from "../types";
+import type { RpcEnvelope, SidecarSnapPlan } from "../types";
 
 export interface NotificationPayload {
   title: string;
@@ -220,5 +220,24 @@ export async function focusWeSlackWindow(): Promise<void> {
     await tauriInvoke<void>("focus_main_window", {});
   } catch (err) {
     console.warn("[WeSlack Tauri] focus_main_window failed:", err);
+  }
+}
+
+/** 同步侧边栏吸附到微信窗口右侧边界（非 Tauri 浏览器环境优雅降级空操作）。 */
+export async function syncSidecarBounds(
+  desiredWidth = 440,
+  force = false,
+): Promise<SidecarSnapPlan | null> {
+  if (!isTauriRuntime()) return null;
+  const tauriInvoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  if (!tauriInvoke) return null;
+  try {
+    return await tauriInvoke<SidecarSnapPlan>("sync_sidecar_bounds", {
+      desiredWidth,
+      force,
+    });
+  } catch (err) {
+    console.warn("[WeSlack Tauri] sync_sidecar_bounds failed:", err);
+    return null;
   }
 }

@@ -264,17 +264,35 @@ export interface AppSettings {
   dingtalk_webhook_url?: string;
   always_on_top: boolean;
   auto_snap_wechat: boolean;
+  snap_to_wechat_right?: boolean;
+  product_catalog_dir?: string;
+  quote_template_dir?: string;
+  export_output_dir?: string;
+  usd_cny_rate?: number | null;
+  daily_token_limit?: number | null;
   current_user_aliases: string[];
 }
 
 export type ProviderSlotId = "local" | "byok" | "cloud";
 export type ProviderProtocol = "ollama" | "openai" | "local_agent";
+export type ApiProtocolMode = "chat_completions" | "responses";
+
+export interface DailyTokenMeter {
+  today_tokens_used: number;
+  daily_token_limit: number | null;
+  usage_ratio: number;
+  warning_level: "normal" | "amber_80" | "blocked_100";
+  cloud_blocked: boolean;
+  date_key: string;
+}
 
 export interface PublicProviderSlot {
   provider_type: ProviderProtocol;
   base_url: string;
   model: string;
   api_key_env: string;
+  api_protocol?: ApiProtocolMode;
+  vision_enabled?: boolean;
   has_key: boolean;
   has_saved_key: boolean;
 }
@@ -516,6 +534,7 @@ export interface BootstrapPayload {
   local_runtime?: LocalRuntimeStatus;
   hardware_pod?: HardwarePodStatus;
   unified_counters?: UnifiedCounters;
+  daily_token_meter?: DailyTokenMeter;
   living_brain?: LivingBrainSnapshot;
   daily_pulse?: DailyPulseReport;
   proactive_rev?: number;
@@ -1324,6 +1343,7 @@ export interface PersonalTurnResult {
   diff_receipt?: BrainDiffReceipt | null;
   investigation?: EvidenceReport | null;
   delegated_chat_id?: string | null;
+  dual_reply_bundle?: DualStrategyReplyBundle | null;
   pulse_refresh_needed: boolean;
 }
 
@@ -1337,6 +1357,7 @@ export interface LivingThreadTurn {
   diff_receipt?: BrainDiffReceipt | null;
   investigation?: EvidenceReport | null;
   delegated_chat_id?: string | null;
+  dual_reply_bundle?: DualStrategyReplyBundle | null;
   suggested_reply?: string | null;
   undone?: boolean;
 }

@@ -4,7 +4,26 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const SNAP_CACHE_TTL: Duration = Duration::from_secs(30);
+pub const SNAP_FOLLOW_THROTTLE_MS: u64 = 1000;
+pub const SNAP_DELTA_THRESHOLD_PX: i32 = 4;
+const SNAP_CACHE_TTL: Duration = Duration::from_millis(SNAP_FOLLOW_THROTTLE_MS);
+
+/// 计算两个窗口矩形之间的最大坐标/尺寸偏差（像素）。
+pub fn snap_rect_delta_px(a: &Rect, b: &Rect) -> i32 {
+    (a.x - b.x)
+        .abs()
+        .max((a.y - b.y).abs())
+        .max((a.width - b.width).abs())
+        .max((a.height - b.height).abs())
+}
+
+/// 当窗口尚未吸附或位置/尺寸偏移超过阈值（默认 4px）时才下发重定位，避免磁吸抖动。
+pub fn should_apply_snap_update(last: Option<&Rect>, next: &Rect, threshold_px: i32) -> bool {
+    match last {
+        None => true,
+        Some(prev) => snap_rect_delta_px(prev, next) > threshold_px.max(0),
+    }
+}
 
 fn snap_cache() -> &'static Mutex<HashMap<i32, (Instant, SidecarSnapPlan)>> {
     static CACHE: OnceLock<Mutex<HashMap<i32, (Instant, SidecarSnapPlan)>>> = OnceLock::new();
@@ -114,12 +133,22 @@ pub fn compute_sidecar_snap(
     }
 }
 
-/// 跨平台只读探测桌面微信窗口几何状态（零进程注入、零内存读取，30s 短 TTL 缓存避免阻塞首屏）。
+/// 跨平台只读探测桌面微信窗口几何状态（零进程注入、零内存读取，1s 节流缓存兼顾实时跟随与首屏性能）。
 pub fn probe_desktop_wechat_snap(desired_width: i32) -> SidecarSnapPlan {
-    if let Ok(guard) = snap_cache().lock() {
-        if let Some((ts, cached)) = guard.get(&desired_width) {
-            if ts.elapsed() < SNAP_CACHE_TTL {
-                return cached.clone();
+    probe_desktop_wechat_snap_throttled(desired_width, SNAP_CACHE_TTL)
+}
+
+/// 可指定节流窗口的桌面微信窗口只读探测，供磁吸跟随与测试使用。
+pub fn probe_desktop_wechat_snap_throttled(
+    desired_width: i32,
+    throttle: Duration,
+) -> SidecarSnapPlan {
+    if !throttle.is_zero() {
+        if let Ok(guard) = snap_cache().lock() {
+            if let Some((ts, cached)) = guard.get(&desired_width) {
+                if ts.elapsed() < throttle {
+                    return cached.clone();
+                }
             }
         }
     }

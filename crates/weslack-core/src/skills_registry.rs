@@ -100,6 +100,14 @@ fn parse_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
 fn classify_skill_category(name: &str, desc: &str) -> String {
     let hay = format!("{} {}", name, desc).to_lowercase();
     if [
+        "excel", "订单", "报价单", "形式发票", "pi-", "价格表", "模板", "外贸",
+    ]
+    .iter()
+    .any(|k| hay.contains(k))
+    {
+        return "销售与单据".to_string();
+    }
+    if [
         "tax", "财税", "报税", "发票", "记账", "账套", "finance", "accounting", "opc-vault",
     ]
     .iter()
@@ -161,10 +169,29 @@ pub fn discover_local_skills() -> Vec<AgentSkillSummary> {
 }
 
 fn discover_local_skills_uncached() -> Vec<AgentSkillSummary> {
+    discover_local_skills_in_roots(&skill_search_roots())
+}
+
+/// 合并标准技能目录与额外技能目录（如 `.weslack-data/skills`）发现全部本地技能。
+pub fn discover_local_skills_with_extra(extra_roots: &[PathBuf]) -> Vec<AgentSkillSummary> {
+    let mut roots: Vec<PathBuf> = extra_roots
+        .iter()
+        .filter(|p| p.is_dir())
+        .cloned()
+        .collect();
+    for base in skill_search_roots() {
+        if !roots.iter().any(|r| r == &base) {
+            roots.push(base);
+        }
+    }
+    discover_local_skills_in_roots(&roots)
+}
+
+pub fn discover_local_skills_in_roots(roots: &[PathBuf]) -> Vec<AgentSkillSummary> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
 
-    for root in skill_search_roots() {
+    for root in roots {
         let Ok(entries) = fs::read_dir(&root) else {
             continue;
         };
@@ -284,6 +311,24 @@ fn extract_ascii_tokens(text: &str) -> Vec<String> {
 /// 按任务/对话文本匹配最相关的本机技能（支持无空格中文长句 n-gram 与 ASCII 词元混合打分）。
 pub fn match_skills_for_text(query: &str, limit: usize) -> Vec<AgentSkillSummary> {
     let skills = discover_local_skills();
+    match_skills_from_list(skills, query, limit)
+}
+
+/// 在包含额外本地目录（如 `.weslack-data/skills` 预置销售技能）的技能集中匹配最相关技能。
+pub fn match_skills_for_text_with_extra(
+    query: &str,
+    extra_roots: &[PathBuf],
+    limit: usize,
+) -> Vec<AgentSkillSummary> {
+    let skills = discover_local_skills_with_extra(extra_roots);
+    match_skills_from_list(skills, query, limit)
+}
+
+fn match_skills_from_list(
+    skills: Vec<AgentSkillSummary>,
+    query: &str,
+    limit: usize,
+) -> Vec<AgentSkillSummary> {
     let q = query.trim().to_lowercase();
     if q.is_empty() || skills.is_empty() {
         return Vec::new();
@@ -302,6 +347,10 @@ pub fn match_skills_for_text(query: &str, limit: usize) -> Vec<AgentSkillSummary
     let cjk_ngrams = extract_cjk_ngrams(&q);
 
     let domain_hints: &[(&[&str], &str)] = &[
+        (
+            &["excel", "表格", "订单", "报价单", "pi", "形式发票", "价格表", "模板"],
+            "销售与单据",
+        ),
         (&["报税", "申报", "税", "发票", "账套", "财务"], "财税与账套"),
         (&["合同", "协议", "法务", "docx", "word", "pdf", "审阅"], "合同与文档"),
         (&["日程", "会议", "录音", "纪要", "提醒", "腾房"], "日程与会议"),

@@ -6,11 +6,30 @@
 //! - 绝不落盘原始 prompt/聊天文本（仅记录 token 计数、整型上下文构成字节/字符数与受众哈希）。
 
 use crate::error::{Result, WeSlackError};
+use chrono::{Local, TimeZone};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DailyTokenStatus {
+    pub today_tokens_used: u64,
+    pub daily_token_limit: Option<u64>,
+    pub usage_ratio: f64,
+    pub warning_level: String,
+    pub cloud_blocked: bool,
+    pub date_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CloudBudgetGate {
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+    pub daily_status: DailyTokenStatus,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AiUsageInput {
@@ -126,9 +145,118 @@ pub fn init_metering_schema(conn: &Connection) -> Result<()> {
             period TEXT NOT NULL,
             enforce_block INTEGER NOT NULL DEFAULT 0,
             updated_at_ts INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_token_limits (
+            scope TEXT PRIMARY KEY,
+            daily_token_limit INTEGER,
+            updated_at_ts INTEGER NOT NULL DEFAULT 0
         );",
     )?;
     Ok(())
+}
+
+/// 按本地自然日计算当日 `[start_ts, end_ts]` 边界与 `YYYY-MM-DD` 键。
+pub fn local_day_bounds_ts(now_ts: i64) -> (i64, i64, String) {
+    let dt = Local
+        .timestamp_opt(now_ts, 0)
+        .single()
+        .unwrap_or_else(|| {
+            let utc = chrono::DateTime::from_timestamp(now_ts, 0)
+                .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+            utc.with_timezone(&Local)
+        });
+    let date = dt.date_naive();
+    let date_key = date.format("%Y-%m-%d").to_string();
+    let start_ts = date
+        .and_hms_opt(0, 0, 0)
+        .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+        .map(|d| d.timestamp())
+        .unwrap_or(now_ts - (now_ts.rem_euclid(86_400)));
+    let end_ts = start_ts + 86_400 - 1;
+    (start_ts, end_ts, date_key)
+}
+
+/// 持久化每日 Token 硬上限（`None` 或 `Some(0)` 表示不限制）。
+pub fn set_daily_token_limit(
+    conn: &Connection,
+    daily_token_limit: Option<u64>,
+    now_ts: i64,
+) -> Result<()> {
+    init_metering_schema(conn)?;
+    let normalized: Option<i64> = daily_token_limit
+        .filter(|&v| v > 0)
+        .map(|v| v.min(i64::MAX as u64) as i64);
+    conn.execute(
+        "INSERT INTO ai_token_limits(scope, daily_token_limit, updated_at_ts)
+         VALUES ('global', ?1, ?2)
+         ON CONFLICT(scope) DO UPDATE SET
+            daily_token_limit = excluded.daily_token_limit,
+            updated_at_ts = excluded.updated_at_ts",
+        params![normalized, now_ts],
+    )?;
+    Ok(())
+}
+
+/// 读取当前全局每日 Token 硬上限。
+pub fn get_daily_token_limit(conn: &Connection) -> Result<Option<u64>> {
+    init_metering_schema(conn)?;
+    let val: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT daily_token_limit FROM ai_token_limits WHERE scope = 'global'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(val.flatten().filter(|&v| v > 0).map(|v| v as u64))
+}
+
+/// 统计本地自然日内云端/计费模型已消耗的总 Token（不含 `local_free` 本地零外泄免费调用）。
+pub fn query_today_tokens_used(conn: &Connection, now_ts: i64) -> Result<u64> {
+    init_metering_schema(conn)?;
+    let (day_start, day_end, _) = local_day_bounds_ts(now_ts);
+    let used: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(input_tokens + output_tokens), 0)
+             FROM ai_usage_events
+             WHERE billing_mode != 'local_free'
+               AND created_at_ts >= ?1 AND created_at_ts <= ?2",
+            params![day_start, day_end],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    Ok(used.max(0) as u64)
+}
+
+/// 聚合当日 Token 消耗、限额占比与三级预警状态（`normal` / `amber_80` / `blocked_100`）。
+pub fn get_daily_token_status(conn: &Connection, now_ts: i64) -> Result<DailyTokenStatus> {
+    let (_, _, date_key) = local_day_bounds_ts(now_ts);
+    let today_tokens_used = query_today_tokens_used(conn, now_ts)?;
+    let daily_token_limit = get_daily_token_limit(conn)?;
+    let (usage_ratio, warning_level, cloud_blocked) = match daily_token_limit {
+        Some(limit) if limit > 0 => {
+            let ratio = today_tokens_used as f64 / limit as f64;
+            if today_tokens_used >= limit {
+                (ratio, "blocked_100".to_string(), true)
+            } else if (today_tokens_used as u128).saturating_mul(100)
+                >= (limit as u128).saturating_mul(80)
+            {
+                (ratio, "amber_80".to_string(), false)
+            } else {
+                (ratio, "normal".to_string(), false)
+            }
+        }
+        _ => (0.0, "normal".to_string(), false),
+    };
+    Ok(DailyTokenStatus {
+        today_tokens_used,
+        daily_token_limit,
+        usage_ratio,
+        warning_level,
+        cloud_blocked,
+        date_key,
+    })
 }
 
 /// 写入或更新模型单价表（整数微单位/百万 token，仅 USD/CNY）。
@@ -376,10 +504,33 @@ pub fn record_ai_usage(conn: &Connection, input: &AiUsageInput) -> Result<bool> 
     Ok(changed > 0)
 }
 
-/// 预检 AI 预算守卫：仅当 `ai_budgets` 中存在 `enforce_block = 1` 且已花/预计超出上限时返回 `Ok(false)`。
+/// 预检 AI 预算与每日 Token 硬上限：超额时返回 `Ok(false)` 触发硬熔断并自动降级 Tier 1/0 本地逻辑。
 /// 严守多币种红线（绝不引入静态汇率换算）：USD 预算累加 `estimated_usd`，CNY 预算按已入账真实微单位判断。
 pub fn check_budget_allowed(conn: &Connection, estimated_usd: f64) -> Result<bool> {
+    let now_ts = chrono::Utc::now().timestamp();
+    check_budget_allowed_at(conn, estimated_usd, now_ts)
+}
+
+/// 指定时间戳的预算与每日 Token 硬熔断综合闸门，返回详细降级信号供上层决策与测试校验。
+pub fn check_cloud_budget_gate(
+    conn: &Connection,
+    estimated_usd: f64,
+    now_ts: i64,
+) -> Result<CloudBudgetGate> {
     init_metering_schema(conn)?;
+    let daily_status = get_daily_token_status(conn, now_ts)?;
+    if daily_status.cloud_blocked {
+        return Ok(CloudBudgetGate {
+            allowed: false,
+            degraded_reason: Some(format!(
+                "今日已用 {} / {} token，已触达每日上限并自动切换为本地模式",
+                daily_status.today_tokens_used,
+                daily_status.daily_token_limit.unwrap_or(0)
+            )),
+            daily_status,
+        });
+    }
+
     let mut stmt = conn.prepare(
         "SELECT limit_micro, currency, period
          FROM ai_budgets
@@ -397,10 +548,13 @@ pub fn check_budget_allowed(conn: &Connection, estimated_usd: f64) -> Result<boo
         active_blocks.push(row?);
     }
     if active_blocks.is_empty() {
-        return Ok(true);
+        return Ok(CloudBudgetGate {
+            allowed: true,
+            degraded_reason: None,
+            daily_status,
+        });
     }
 
-    let now_ts = chrono::Utc::now().timestamp();
     let est_usd_clamped = if estimated_usd.is_finite() && estimated_usd > 0.0 {
         estimated_usd
     } else {
@@ -425,13 +579,29 @@ pub fn check_budget_allowed(conn: &Connection, estimated_usd: f64) -> Result<boo
             .optional()?
             .unwrap_or(0);
         if spent >= limit_micro {
-            return Ok(false);
+            return Ok(CloudBudgetGate {
+                allowed: false,
+                degraded_reason: Some(format!("已达 {cur} 预算上限，已自动切换为本地模式")),
+                daily_status,
+            });
         }
         if cur.eq_ignore_ascii_case("USD") && spent.saturating_add(est_micro_usd) > limit_micro {
-            return Ok(false);
+            return Ok(CloudBudgetGate {
+                allowed: false,
+                degraded_reason: Some("预计超出 USD 预算上限，已自动切换为本地模式".to_string()),
+                daily_status,
+            });
         }
     }
-    Ok(true)
+    Ok(CloudBudgetGate {
+        allowed: true,
+        degraded_reason: None,
+        daily_status,
+    })
+}
+
+pub fn check_budget_allowed_at(conn: &Connection, estimated_usd: f64, now_ts: i64) -> Result<bool> {
+    Ok(check_cloud_budget_gate(conn, estimated_usd, now_ts)?.allowed)
 }
 
 fn period_start_ts(period: &str, now_ts: i64) -> i64 {
@@ -709,6 +879,7 @@ pub fn get_ai_usage_summary(conn: &Connection, days: i64, now_ts: i64) -> Result
         }));
     }
 
+    let daily_token_meter = get_daily_token_status(conn, now_ts)?;
     Ok(json!({
         "window_days": window_days,
         "since_ts": since_ts,
@@ -727,7 +898,8 @@ pub fn get_ai_usage_summary(conn: &Connection, days: i64, now_ts: i64) -> Result
         "by_provider_model": by_provider_model,
         "context_breakdown_avg": Value::Object(ctx_avg),
         "budgets": budgets_out,
-        "waste_alerts": waste_alerts
+        "waste_alerts": waste_alerts,
+        "daily_token_meter": daily_token_meter
     }))
 }
 

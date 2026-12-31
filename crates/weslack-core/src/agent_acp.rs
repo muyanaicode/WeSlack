@@ -597,36 +597,170 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     out
 }
 
-/// 结合词法归约与最近已存在祖先目录 canonicalize，彻底阻断 `..` 与符号链接穿越。
-fn normalize_and_resolve_path(raw_path: &str, cwd: &Path) -> PathBuf {
-    let input = PathBuf::from(raw_path);
-    let joined = if input.is_absolute() {
-        input
-    } else {
-        cwd.join(input)
-    };
-    let normalized = lexical_normalize_path(&joined);
-    if let Ok(canon) = std::fs::canonicalize(&normalized) {
-        return canon;
-    }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = normalized.as_path();
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_os_string());
-        match cur.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                if let Ok(mut base) = std::fs::canonicalize(parent) {
-                    for seg in tail.into_iter().rev() {
-                        base.push(seg);
-                    }
-                    return lexical_normalize_path(&base);
-                }
-                cur = parent;
+fn expand_tilde_path(raw: &Path) -> PathBuf {
+    let raw_str = raw.to_string_lossy();
+    if raw_str == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home);
             }
-            _ => break,
+        }
+    } else if let Some(rest) = raw_str.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(rest);
+            }
         }
     }
-    normalized
+    raw.to_path_buf()
+}
+
+/// 逐组件解析路径并展开符号链接（兼容尚不存在的父目录与悬空符号链接），杜绝 `..` 与软链逃逸。
+pub fn resolve_canonical_safe_path(target: &Path, base_dir: &Path) -> PathBuf {
+    resolve_canonical_safe_path_inner(target, base_dir, 0)
+}
+
+fn resolve_canonical_safe_path_inner(target: &Path, base_dir: &Path, depth: u8) -> PathBuf {
+    use std::path::Component;
+    if depth > 16 {
+        return lexical_normalize_path(target);
+    }
+    let expanded = expand_tilde_path(target);
+    let combined = if expanded.is_absolute() {
+        expanded
+    } else {
+        let base_expanded = expand_tilde_path(base_dir);
+        base_expanded.join(expanded)
+    };
+
+    let mut cur = PathBuf::new();
+    for comp in combined.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+                if !cur.pop() && !cur.is_absolute() {
+                    cur.push("..");
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = canon;
+                    } else if meta.file_type().is_symlink() {
+                        if let Ok(link_target) = std::fs::read_link(&cur) {
+                            let link_base = cur
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| PathBuf::from("/"));
+                            cur = resolve_canonical_safe_path_inner(
+                                &link_target,
+                                &link_base,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&cur) {
+        return canon;
+    }
+    lexical_normalize_path(&cur)
+}
+
+/// 确定性三目录物理只读 / 隔离导出写拦截卫士（Fail-Closed）：
+/// 1. 凡写入落入任一只读目录（`product_catalog_dir` / `quote_template_dir`）——包括经 `..` 或符号链接指向只读目录内——一律 100% 拒绝；
+/// 2. 拒绝写入敏感凭据或数据库路径；
+/// 3. 仅放行落在 `export_dir` 内部的文件路径（且不能覆写 `export_dir` 目录自身）。
+pub fn validate_workspace_write_path(
+    target: &Path,
+    readonly_dirs: &[PathBuf],
+    export_dir: &Path,
+) -> std::result::Result<PathBuf, String> {
+    if export_dir.as_os_str().is_empty() {
+        return Err("尚未配置独立导出目录，已阻止文件写入以防覆盖原件。请先在设置中指定导出目录。".to_string());
+    }
+    let fallback_base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let resolved_export = resolve_canonical_safe_path(export_dir, &fallback_base);
+    let resolved_target = resolve_canonical_safe_path(target, &resolved_export);
+
+    if is_secret_path_blocked(&resolved_target) {
+        return Err("拒绝写入敏感凭据或数据库文件。".to_string());
+    }
+
+    for ro in readonly_dirs {
+        if ro.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved_ro = resolve_canonical_safe_path(ro, &fallback_base);
+        if resolved_target == resolved_ro || resolved_target.starts_with(&resolved_ro) {
+            return Err(format!(
+                "已拦截写入只读目录（{}）：价格表和报价单模板文件夹仅供只读参考，严禁直接修改原件；请另存到独立导出目录（{}）。",
+                resolved_ro.display(),
+                resolved_export.display()
+            ));
+        }
+    }
+
+    if resolved_target == resolved_export || !resolved_target.starts_with(&resolved_export) {
+        return Err(format!(
+            "写入路径超出独立导出目录，已拒绝保存。仅允许把生成文件写入导出目录：{}",
+            resolved_export.display()
+        ));
+    }
+
+    Ok(resolved_target)
+}
+
+fn load_workspace_dir_policy(db_path: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let Ok(store) = HybridStore::open_pooled(db_path) else {
+        return (Vec::new(), None);
+    };
+    let Ok(settings) = store.load_settings() else {
+        return (Vec::new(), None);
+    };
+    let mut readonly_dirs = Vec::new();
+    for raw in [&settings.product_catalog_dir, &settings.quote_template_dir] {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            readonly_dirs.push(PathBuf::from(trimmed));
+        }
+    }
+    let export_dir = {
+        let trimmed = settings.export_output_dir.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    };
+    (readonly_dirs, export_dir)
+}
+
+fn path_hits_readonly_dir(target: &Path, cwd: &Path, readonly_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let resolved_target = resolve_canonical_safe_path(target, cwd);
+    for ro in readonly_dirs {
+        if ro.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved_ro = resolve_canonical_safe_path(ro, cwd);
+        if resolved_target == resolved_ro || resolved_target.starts_with(&resolved_ro) {
+            return Some(resolved_ro);
+        }
+    }
+    None
+}
+
+/// 结合词法归约与最近已存在祖先目录 canonicalize，彻底阻断 `..` 与符号链接穿越。
+fn normalize_and_resolve_path(raw_path: &str, cwd: &Path) -> PathBuf {
+    resolve_canonical_safe_path(Path::new(raw_path), cwd)
 }
 
 fn is_secret_path_blocked(path: &Path) -> bool {
@@ -671,6 +805,7 @@ fn handle_acp_client_method(
     method: &str,
     params: &Value,
     cwd: &Path,
+    db_path: &Path,
 ) -> std::result::Result<Value, (i32, String)> {
     match method {
         "fs/read_text_file" => {
@@ -724,9 +859,26 @@ fn handle_acp_client_method(
             if is_secret_path_blocked(&resolved) {
                 return Err((-32001, "拒绝写入敏感凭据或数据库文件".to_string()));
             }
+            let (readonly_dirs, export_dir_opt) = load_workspace_dir_policy(db_path);
+            if let Some(ro_hit) = path_hits_readonly_dir(&resolved, cwd, &readonly_dirs) {
+                return Err((
+                    -32001,
+                    format!(
+                        "已拦截写入只读目录（{}）：价格表与模板原件只读保护，请将生成文件保存到独立导出目录。",
+                        ro_hit.display()
+                    ),
+                ));
+            }
             let canon_cwd = normalize_and_resolve_path(".", cwd);
-            if !resolved.starts_with(&canon_cwd) {
-                return Err((-32001, "只允许在当前任务工作目录内写入文件".to_string()));
+            let allowed_by_export = export_dir_opt
+                .as_ref()
+                .and_then(|exp| validate_workspace_write_path(&resolved, &readonly_dirs, exp).ok())
+                .is_some();
+            if !allowed_by_export && !resolved.starts_with(&canon_cwd) {
+                return Err((
+                    -32001,
+                    "只允许在独立导出目录或当前任务工作目录内写入文件".to_string(),
+                ));
             }
             if let Some(parent) = resolved.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -805,6 +957,7 @@ fn spawn_conn(
     let pending_reader = Arc::clone(&pending);
     let stdin_reader = Arc::clone(&stdin);
     let cwd_reader = cwd.to_path_buf();
+    let db_path_reader = db_path.to_path_buf();
 
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
@@ -847,7 +1000,7 @@ fn spawn_conn(
                     // 绝不能误发给内部 tx 导致 agent 永久阻塞等待回包。
                     if let Some(id) = value.get("id") {
                         let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
-                        let reply = match handle_acp_client_method(method, &params, &cwd_reader) {
+                        let reply = match handle_acp_client_method(method, &params, &cwd_reader, &db_path_reader) {
                             Ok(result) => json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -1315,8 +1468,43 @@ fn build_context(
             }
         }
     }
-    let matched_skills = crate::skills_registry::match_skills_for_text(&query_hint, 3);
+    let extra_skills_dir = crate::living_brain::resolve_skills_dir(store);
+    let matched_skills =
+        crate::skills_registry::match_skills_for_text_with_extra(&query_hint, &[extra_skills_dir], 3);
     out.push_str(&crate::skills_registry::format_skills_for_prompt(&matched_skills));
+
+    if let Ok(app_settings) = store.load_settings() {
+        let mut ws_rules = Vec::new();
+        if !app_settings.product_catalog_dir.trim().is_empty() {
+            ws_rules.push(format!(
+                "- 产品资料/价格表目录（严禁修改原件，仅只读参考）：{}",
+                app_settings.product_catalog_dir.trim()
+            ));
+        }
+        if !app_settings.quote_template_dir.trim().is_empty() {
+            ws_rules.push(format!(
+                "- PI/报价单模板目录（严禁覆盖模板，填好请另存）：{}",
+                app_settings.quote_template_dir.trim()
+            ));
+        }
+        if !app_settings.export_output_dir.trim().is_empty() {
+            ws_rules.push(format!(
+                "- 独立导出目录（所有生成的 Excel / PI / 报价单必须写入此目录）：{}",
+                app_settings.export_output_dir.trim()
+            ));
+        }
+        if let Some(rate) = app_settings.usd_cny_rate.filter(|r| r.is_finite() && *r > 0.0) {
+            ws_rules.push(format!(
+                "- 用户自定义美元汇率参考：1 美元 = {:.4} 人民币（仅在需要币种换算时参考）",
+                rate
+            ));
+        }
+        if !ws_rules.is_empty() {
+            out.push_str("\n## 三目录只读隔离与导出约束（强制执行）\n");
+            out.push_str(&ws_rules.join("\n"));
+            out.push('\n');
+        }
+    }
 
     if !chat.session_id.is_empty() {
         let msg_limit = if incremental_delta { 8 } else { 150 };
@@ -1982,6 +2170,55 @@ fn run_turn(
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
+
+                // 三目录只读防呆拦截：工具尝试向只读目录写入/编辑时直接自动拒绝，绝不放行
+                let (readonly_dirs, _) = load_workspace_dir_policy(&db_path);
+                if !readonly_dirs.is_empty() {
+                    let is_write_like = matches!(
+                        category.to_ascii_lowercase().as_str(),
+                        "write" | "edit" | "delete" | "fs/write_text_file" | "write_file" | "edit_file"
+                    ) || title.to_ascii_lowercase().contains("write")
+                        || title.to_ascii_lowercase().contains("edit")
+                        || title.contains("写入")
+                        || title.contains("修改")
+                        || title.contains("删除");
+                    let candidate_path = params
+                        .get("toolCall")
+                        .and_then(|t| t.get("rawInput").or_else(|| t.get("input")))
+                        .and_then(|inp| {
+                            inp.get("path")
+                                .or_else(|| inp.get("file_path"))
+                                .or_else(|| inp.get("target"))
+                        })
+                        .and_then(|v| v.as_str());
+                    if is_write_like {
+                        if let Some(raw_p) = candidate_path {
+                            let fallback_base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+                            if let Some(hit_ro) =
+                                path_hits_readonly_dir(Path::new(raw_p), &fallback_base, &readonly_dirs)
+                            {
+                                if let (Some(req_id), Some(reject_id)) = (
+                                    request_id,
+                                    option_by_kind(&options, &["reject_once", "reject_always", "reject"]),
+                                ) {
+                                    let _ = write_message(
+                                        &conn.stdin,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": { "outcome": { "outcome": "selected", "optionId": reject_id } }
+                                        }),
+                                    );
+                                    tool_steps.push(format!(
+                                        "已拦截只读目录写入（{}）",
+                                        hit_ro.display()
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if is_always_allowed(&conn, &category) {
                     let auto = option_by_kind(&options, &["allow_always", "allow_once", "allow"])

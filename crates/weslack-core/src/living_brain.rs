@@ -498,7 +498,10 @@ pub fn extract_owner_provenance_lines(content: &str) -> Vec<String> {
 /// 确保 5 份活体大脑文件与版本/守望者表已幂等初始化（热路径仅检查文件存在性，开销 < 0.2ms）。
 pub fn ensure_living_brain_bootstrapped(store: &HybridStore, now_ts: i64) -> Result<()> {
     let dir = resolve_brain_dir(store);
-    let all_exist = BRAIN_SPECS.iter().all(|s| dir.join(s.filename).exists());
+    let skills_dir = resolve_skills_dir(store);
+    let all_exist = BRAIN_SPECS.iter().all(|s| dir.join(s.filename).exists())
+        && skills_dir.join("order-to-excel").join("SKILL.md").exists()
+        && skills_dir.join("pi-template-filler").join("SKILL.md").exists();
     let has_table: bool = store
         .raw_conn()
         .query_row(
@@ -547,7 +550,72 @@ pub fn ensure_living_brain_bootstrapped(store: &HybridStore, now_ts: i64) -> Res
     if parse_kv_i64(store, KEY_LAST_HEARTBEAT_TS) == 0 {
         let _ = store.engine_set(KEY_LAST_HEARTBEAT_TS, &now_ts.to_string());
     }
+    let _ = ensure_preset_sales_skills(store);
     Ok(())
+}
+
+/// 幂等预置开箱即用的销售单据本地技能（`order-to-excel` 与 `pi-template-filler`），严守三目录只读写隔离与零自动发信红线。
+pub fn ensure_preset_sales_skills(store: &HybridStore) -> Result<Vec<PathBuf>> {
+    let skills_root = resolve_skills_dir(store);
+    ensure_secure_data_dir(&skills_root)?;
+    let presets: [(&str, &str); 2] = [
+        (
+            "order-to-excel",
+            "---\n\
+name: Excel 订单整理\n\
+description: 从微信聊天记录提取客户订单明细并生成 Excel/CSV 表格到独立导出目录，严格只读价格表原件。\n\
+---\n\
+\n\
+# Excel 订单整理\n\
+\n\
+## 适用场景\n\
+当主理人要求「提取订单」「把订单做成 Excel」「整理采购明细表」时激活本技能。\n\
+\n\
+## 强制安全约束\n\
+1. 产品资料 / 价格表文件夹（`product_catalog_dir`）与模板文件夹（`quote_template_dir`）仅限只读参考，严禁直接修改或覆盖原件。\n\
+2. 所有生成的 `.xlsx` 或 `.csv` 订单文件必须写入独立导出目录（`export_output_dir`）。\n\
+3. 严禁自动向微信发送消息或文件，完成后输出【建议回复】与导出文件路径供主理人复核。\n\
+\n\
+## 执行步骤\n\
+1. 核对当前会话带 `#1..#N` 编号的聊天记录，提取品名、型号/规格、数量、单价、币种、交期与特殊备注；如发现前后报价不一致或引用/图片不可见，优先标注 `#消息号` 提醒人工复核。\n\
+2. 如有配置只读价格表目录，只读核对型号与参考价；如有配置美元汇率，按配置汇率换算，未配置则保持原币种不自行估算汇率。\n\
+3. 将结构化订单明细写入 `export_output_dir`（文件名含日期与客户简称），并在末尾给出简洁【建议回复】。\n",
+        ),
+        (
+            "pi-template-filler",
+            "---\n\
+name: 按模板出 PI 报价单\n\
+description: 只读参考价格表与 PI/报价单模板，将填好的正式 PI 或报价单另存到独立导出目录。\n\
+---\n\
+\n\
+# 按模板出 PI 报价单\n\
+\n\
+## 适用场景\n\
+当主理人要求「按模板出 PI」「生成形式发票」「套模板做报价单」时激活本技能。\n\
+\n\
+## 强制安全约束\n\
+1. `quote_template_dir`（PI/报价单模板目录）与 `product_catalog_dir`（产品资料/价格表目录）物理只读，绝不原地覆写模板文件。\n\
+2. 填好的正式 PI / 报价单必须另存至独立导出目录（`export_output_dir`）。\n\
+3. 严禁擅自对客户承诺未确认的交期、折扣或付款条件，也绝不自动外发微信；完成后在末尾提供【建议回复】等待人工终审。\n\
+\n\
+## 执行步骤\n\
+1. 只读读取 `quote_template_dir` 中的模板结构与 `product_catalog_dir` 中的产品参数/单价。\n\
+2. 结合当前会话 `#消息号` 确认买方抬头、型号、数量、贸易条款（FOB/CIF/EXW）、付款方式（如 T/T）及是否需要按用户配置的美元汇率换算。\n\
+3. 基于模板生成新文件另存到 `export_output_dir`（如 `PI-<客户简称>-<日期>.xlsx`），列出所有待人工确认字段与【建议回复】。\n",
+        ),
+    ];
+
+    let mut paths = Vec::with_capacity(presets.len());
+    for (slug, body) in presets {
+        let dir = skills_root.join(slug);
+        ensure_secure_data_dir(&dir)?;
+        let skill_md = dir.join("SKILL.md");
+        if !skill_md.exists() {
+            write_secure_file_atomic(&skill_md, body.as_bytes())?;
+        }
+        paths.push(skill_md);
+    }
+    Ok(paths)
 }
 
 /// 读取活体大脑完整快照（5 份 Markdown + 守望者列表 + 最近可撤销历史 + 睡眠/心跳状态）。

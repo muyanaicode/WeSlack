@@ -4395,6 +4395,14 @@ impl HybridStore {
         Ok(out)
     }
 
+    pub fn clear_agent_chat_turns(&self, chat_id: &str) -> Result<usize> {
+        let deleted = self.conn.execute(
+            "DELETE FROM agent_chat_turns WHERE chat_id = ?1",
+            params![chat_id],
+        )?;
+        Ok(deleted)
+    }
+
     pub fn list_pending_agent_turns(&self) -> Result<Vec<AgentChatTurn>> {
         let mut stmt = self.conn.prepare(
             "SELECT turn_id, chat_id, seq, role, agent_id, content, status, context_refs_json,

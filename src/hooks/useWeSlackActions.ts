@@ -1,9 +1,10 @@
 import type { FormEvent } from "react";
-import { callBackendRpc } from "../lib/bridge";
+import { callBackendRpc, syncSidecarBounds } from "../lib/bridge";
 import { copyTextWithFallback } from "../lib/clipboard";
 import {
   CIRCLE_META,
   extractSuggestedReply,
+  isTextOnlyModelHint,
   toProviderDraft,
   TRIAGE_INBOX_CHANNEL_ID,
 } from "../lib/formatters";
@@ -38,6 +39,7 @@ import type {
   DaemonRuntimeStatus,
   DailyPulseCard,
   DailyPulseReport,
+  DailyTokenMeter,
   DualStrategyReplyBundle,
   DailyRhythmBrief,
   EntityJourneyReport,
@@ -136,7 +138,10 @@ export function createWeSlackActions(s: StateHandle) {
     e.preventDefault();
     if (!s.settings) return;
     s.setBusyAction("save-settings");
-    const res = await callBackendRpc<{ settings: AppSettings }>("save_settings", {
+    const res = await callBackendRpc<{
+      settings: AppSettings;
+      daily_token_meter?: DailyTokenMeter | null;
+    }>("save_settings", {
       settings: s.settings,
     });
     if (!res.ok) {
@@ -144,6 +149,9 @@ export function createWeSlackActions(s: StateHandle) {
       s.setErrorState(res.error);
       s.settingsDialogRef.current?.close();
       return;
+    }
+    if (res.data.daily_token_meter) {
+      s.setDailyTokenMeter(res.data.daily_token_meter);
     }
     let nextSettings = res.data.settings;
     if (s.providerDraft) {
@@ -177,8 +185,11 @@ export function createWeSlackActions(s: StateHandle) {
     }
     s.setBusyAction(null);
     s.setSettings(nextSettings);
+    if (nextSettings.snap_to_wechat_right) {
+      void syncSidecarBounds(440, true);
+    }
     s.settingsDialogRef.current?.close();
-    s.pushToast("本地白名单、模型与连接器配置已保存");
+    s.pushToast("本地白名单、模型与工作目录设置已保存");
   };
 
   const handleApplyProviderPreset = (preset: ProviderPresetItem) => {
@@ -196,6 +207,7 @@ export function createWeSlackActions(s: StateHandle) {
           base_url: preset.base_url,
           model: preset.default_model,
           api_key_env: preset.env_var_hint || cur.api_key_env,
+          vision_enabled: isTextOnlyModelHint(preset.default_model) ? false : cur.vision_enabled,
         },
       },
     });
@@ -1940,20 +1952,34 @@ export function createWeSlackActions(s: StateHandle) {
     return true;
   };
 
-  const sendPersonalAgentTurn = async (message: string): Promise<PersonalTurnResult | null> => {
+  const sendPersonalAgentTurn = async (
+    message: string,
+    options?: {
+      quickAction?: "summarize" | "suggest_reply" | "extract_order";
+      sessionId?: string;
+    },
+  ): Promise<PersonalTurnResult | null> => {
     const trimmed = message.trim();
-    if (!trimmed) return null;
+    const quickAction = options?.quickAction;
+    if (!trimmed && !quickAction) return null;
     const targetChatId = s.activeChatId || s.chiefChatId || "chat-chief-of-staff";
     const lockKey = `personal-turn:${targetChatId}`;
     if (!s.sendLockRef.current.tryAcquire(lockKey)) return null;
 
+    const displayUserText =
+      trimmed ||
+      (quickAction === "summarize"
+        ? "总结当前会话"
+        : quickAction === "suggest_reply"
+          ? "生成回复建议"
+          : "提取订单");
     const nowTs = Math.floor(Date.now() / 1000);
     const userTurnId = `pt-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const pendingTurnId = `pt-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const userTurn: LivingThreadTurn = {
       turn_id: userTurnId,
       role: "user",
-      text: trimmed,
+      text: displayUserText,
       created_ts: nowTs,
       status: "done",
     };
@@ -1970,8 +1996,10 @@ export function createWeSlackActions(s: StateHandle) {
 
     try {
       const res = await callBackendRpc<PersonalTurnResult>("personal_agent_turn", {
-        message: trimmed,
+        message: displayUserText,
         chat_id: targetChatId,
+        session_id: options?.sessionId || s.activeSessionId || undefined,
+        quick_action: quickAction,
       });
       if (!res.ok) {
         s.setPersonalTurns((prev) =>
@@ -2003,11 +2031,13 @@ export function createWeSlackActions(s: StateHandle) {
                 diff_receipt: data.diff_receipt ?? null,
                 investigation: data.investigation ?? null,
                 delegated_chat_id: data.delegated_chat_id ?? null,
+                dual_reply_bundle: data.dual_reply_bundle ?? null,
                 suggested_reply: suggested,
               }
             : t,
         ),
       );
+      void s.refreshDailyTokenMeterSilent();
 
       if (data.diff_receipt) {
         void s.refreshLivingBrainSilent();
@@ -2024,7 +2054,7 @@ export function createWeSlackActions(s: StateHandle) {
         s.switchComposerChat(delegateId);
         const sent = await callBackendRpc<{ turns: AgentChatTurn[]; chats: AgentChat[] }>(
           "agent_chat_send",
-          { chat_id: delegateId, text: trimmed, agent: s.agentChoice },
+          { chat_id: delegateId, text: displayUserText, agent: s.agentChoice },
         );
         if (sent.ok) {
           s.setAgentTurns(sent.data.turns);
@@ -2039,6 +2069,21 @@ export function createWeSlackActions(s: StateHandle) {
       s.sendLockRef.current.release(lockKey);
       s.setBusyAction(null);
     }
+  };
+
+  const clearConversation = async (): Promise<void> => {
+    const targetChatId = s.activeChatId || s.chiefChatId || "chat-chief-of-staff";
+    s.setPersonalTurns([]);
+    s.setAgentTurns([]);
+    s.setFastInvestigation(null);
+    const res = await callBackendRpc<{ cleared: number; chat_id: string }>(
+      "clear_agent_chat_turns",
+      { chat_id: targetChatId },
+    );
+    if (!res.ok) {
+      console.warn("[WeSlack] clear_agent_chat_turns failed:", res.error.error_code);
+    }
+    s.pushToast("已清空当前分身对话记录（微信原始聊天与长期记忆均保留）");
   };
 
   const completePulseCard = async (card: DailyPulseCard): Promise<void> => {
@@ -2116,6 +2161,7 @@ export function createWeSlackActions(s: StateHandle) {
     upsertWatcher,
     deleteWatcher,
     sendPersonalAgentTurn,
+    clearConversation,
     completePulseCard,
     dismissPulseCardWithLearn,
     handleSanitizePersonalAgent,

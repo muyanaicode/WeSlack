@@ -1,10 +1,28 @@
-import { memo, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
-import { IconCheck, IconClose, IconCopy, IconSendExternal } from "../components/Icons";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactElement,
+} from "react";
+import {
+  IconCheck,
+  IconClose,
+  IconCopy,
+  IconPaperclip,
+  IconSendExternal,
+  IconTrash,
+} from "../components/Icons";
 import { type DecisionFilter, type UnifiedDecisionItem } from "../lib/decisionStream";
 import { extractSuggestedReply, formatClock, formatDateTimeShort, type ShellMode } from "../lib/formatters";
 import { ContextDropzone, type DroppedContextFile } from "../ui/primitives/index";
 import { BrainDiffCard } from "./BrainDiffCard";
 import { DailyPulseDeck } from "./DailyPulseDeck";
+import { DualStrategyReplyDeck } from "./DualStrategyReplyDeck";
 import { EvidenceAnswerCard } from "./EvidenceAnswerCard";
 import type {
   AgendaSlot, AgentChat, AgentChatTurn, AgentDeliverables, AgentExecutor, AgentSkillSummary,
@@ -48,8 +66,16 @@ export interface ChiefOfStaffViewProps {
   fastInvestigation?: EvidenceReport | null;
   agentAlwaysAllowed?: string[];
   sessions?: ChatSession[];
+  activeSessionId?: string;
   onAgentDraftChange: (text: string) => void;
-  onSendPersonalTurn?: (message: string) => void;
+  onSendPersonalTurn?: (
+    message: string,
+    options?: {
+      quickAction?: "summarize" | "suggest_reply" | "extract_order";
+      sessionId?: string;
+    },
+  ) => void;
+  onClearConversation?: () => void;
   onSendDirectPrompt?: (promptText: string) => void;
   onUndoBrainRevision?: (revisionId: string) => void;
   onRefreshDailyPulse?: () => void;
@@ -150,10 +176,12 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
     fastInvestigation = null,
     agentAlwaysAllowed = [],
     sessions = [],
+    activeSessionId = "",
   } = props;
 
   const [contextFiles, setContextFiles] = useState<DroppedContextFile[]>([]);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const attachInputRef = useRef<HTMLInputElement | null>(null);
 
   const ownerName =
     ownerVoiceProfile?.detected_owner_name && ownerVoiceProfile.detected_owner_name !== "我"
@@ -171,6 +199,15 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
     () => new Map(sessions.map((sess) => [sess.session_id, sess.title])),
     [sessions],
   );
+  const effectiveSessionId = useMemo(() => {
+    if (activeSessionId && sessionTitleMap.has(activeSessionId)) return activeSessionId;
+    const firstCardSid = dailyPulse?.cards?.[0]?.session_id;
+    if (firstCardSid) return firstCardSid;
+    return sessions.find((s) => s.whitelisted && !s.blacklisted)?.session_id ?? "";
+  }, [activeSessionId, sessionTitleMap, dailyPulse, sessions]);
+  const effectiveSessionTitle = effectiveSessionId
+    ? sessionTitleMap.get(effectiveSessionId) || "当前会话"
+    : "";
 
   const unifiedTurns = useMemo<LivingThreadTurn[]>(() => {
     const recentAgent = agentTurns.slice(-10).map<LivingThreadTurn>((t) => ({
@@ -230,14 +267,20 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
 
   const trimmedDraft = agentDraft.trim();
 
-  const submitPrompt = (text: string) => {
+  const submitPrompt = (
+    text: string,
+    quickAction?: "summarize" | "suggest_reply" | "extract_order",
+  ) => {
     const clean = text.trim();
-    if (!clean || isRunning) return;
+    if ((!clean && !quickAction) || isRunning) return;
     const attachmentNote =
       contextFiles.length > 0 ? `\n\n参考文件：${contextFiles.map((f) => f.name).join("、")}` : "";
     const payload = `${clean}${attachmentNote}`;
     if (props.onSendPersonalTurn) {
-      props.onSendPersonalTurn(payload);
+      props.onSendPersonalTurn(payload, {
+        quickAction,
+        sessionId: effectiveSessionId || undefined,
+      });
     } else if (props.onSendDirectPrompt) {
       props.onSendDirectPrompt(payload);
     }
@@ -245,6 +288,42 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
     window.requestAnimationFrame(() => {
       threadEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
     });
+  };
+
+  const handleQuickChip = (
+    action: "summarize" | "suggest_reply" | "extract_order",
+    fallbackLabel: string,
+  ) => {
+    if (isRunning) return;
+    const userHint = agentDraft.trim();
+    const promptText = userHint
+      ? `${fallbackLabel}：${userHint}`
+      : effectiveSessionTitle
+        ? `${fallbackLabel}（${effectiveSessionTitle}）`
+        : fallbackLabel;
+    submitPrompt(promptText, action);
+  };
+
+  const handleAttachInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? []);
+    if (picked.length === 0) return;
+    const existingKeys = new Set(contextFiles.map((f) => `${f.name}:${f.size}`));
+    const additions: DroppedContextFile[] = [];
+    for (const file of picked) {
+      const key = `${file.name}:${file.size}`;
+      if (existingKeys.has(key)) continue;
+      additions.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name,
+        size: file.size,
+        type: file.type || "文件",
+      });
+    }
+    if (additions.length > 0) {
+      setContextFiles((prev) => [...prev, ...additions].slice(-10));
+      props.onNotify?.(`已添加 ${additions.length} 份本地参考文件（仅留本机）`);
+    }
+    e.target.value = "";
   };
 
   const handleComposerSubmit = (e: FormEvent<HTMLFormElement>) => {
@@ -375,7 +454,20 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
                 />
               )}
 
-              {turn.suggested_reply && (
+              {turn.dual_reply_bundle && (
+                <DualStrategyReplyDeck
+                  bundle={turn.dual_reply_bundle}
+                  sessionTitle={effectiveSessionTitle || undefined}
+                  busy={isRunning}
+                  onCopyToWeChat={(replyText) =>
+                    props.onStageHandoff("copy_reply", replyText, undefined, true)
+                  }
+                  onPickReply={(replyText) => props.onAgentDraftChange(replyText)}
+                  onRefresh={() => handleQuickChip("suggest_reply", "回复建议")}
+                />
+              )}
+
+              {turn.suggested_reply && !turn.dual_reply_bundle && (
                 <div className="handoff-bar" data-testid="turn-handoff-bar">
                   <span className="field-label">建议回复（仅复制，绝不自动代发）</span>
                   <p className="handoff-reply-preview">{turn.suggested_reply}</p>
@@ -414,7 +506,91 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
       onSubmit={handleComposerSubmit}
       data-testid="chief-composer-form"
     >
+      <div className="composer-quick-bar" data-testid="composer-quick-bar">
+        <div className="composer-quick-actions" role="group" aria-label="会话快捷指令">
+          <button
+            type="button"
+            className="btn btn-compact"
+            data-testid="quick-action-summarize"
+            disabled={isRunning}
+            onClick={() => handleQuickChip("summarize", "总结")}
+          >
+            总结
+          </button>
+          <button
+            type="button"
+            className="btn btn-compact"
+            data-testid="quick-action-suggest-reply"
+            disabled={isRunning}
+            onClick={() => handleQuickChip("suggest_reply", "回复建议")}
+          >
+            回复建议
+          </button>
+          <button
+            type="button"
+            className="btn btn-compact"
+            data-testid="quick-action-extract-order"
+            disabled={isRunning}
+            onClick={() => handleQuickChip("extract_order", "提取订单")}
+          >
+            提取订单
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="btn btn-compact"
+          data-testid="clear-conversation-btn"
+          disabled={isRunning || (unifiedTurns.length === 0 && !fastInvestigation)}
+          onClick={() => props.onClearConversation?.()}
+        >
+          <IconTrash size={16} />
+          <span>清空对话</span>
+        </button>
+      </div>
+
+      {contextFiles.length > 0 && (
+        <ul className="composer-attachment-strip" aria-label="已附带的本地文件">
+          {contextFiles.map((file) => (
+            <li key={file.id} className="ws-file-chip">
+              <span className="ws-file-chip-name">{file.name}</span>
+              <button
+                type="button"
+                className="anchor-chip-remove"
+                aria-label={`移除附件 ${file.name}`}
+                onClick={() =>
+                  setContextFiles((prev) => prev.filter((item) => item.id !== file.id))
+                }
+              >
+                <IconClose size={16} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
       <div className="single-composer-row">
+        <input
+          ref={attachInputRef}
+          type="file"
+          multiple
+          className="visually-hidden"
+          aria-label="选择本地附件文件"
+          data-testid="composer-attach-input"
+          onChange={handleAttachInputChange}
+        />
+        <button
+          type="button"
+          className="btn btn-compact composer-attach-btn"
+          data-testid="composer-attach-btn"
+          aria-label="添加本地文档或图片附件"
+          title="添加本地文档或图片附件（仅留本机）"
+          disabled={isRunning}
+          onClick={() => attachInputRef.current?.click()}
+        >
+          <IconPaperclip size={16} />
+        </button>
+
         <label htmlFor="chief-agent-input" className="visually-hidden">
           向微信分身提问、交代规矩或派活
         </label>
@@ -423,7 +599,7 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
             id="chief-agent-input"
             type="text"
             className="text-input"
-            placeholder="问微信里的事、立规矩，或说「帮我盯住…」"
+            placeholder="问聊天、做 Excel 订单、按模板出 PI / 报价单，或交代规矩…"
             value={agentDraft}
             onChange={(e) => props.onAgentDraftChange(e.target.value)}
           />
@@ -432,7 +608,7 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
             id="chief-agent-input"
             className="textarea-input"
             rows={1}
-            placeholder="问微信里的事、立一条规矩（如「某群只看报价」），或让分身替你整理资料… 回车发送"
+            placeholder="问聊天、交代规矩，或让我干活：把订单做成 Excel、按模板出 PI / 报价单、记住客户偏好… 回车发送"
             value={agentDraft}
             onChange={(e) => props.onAgentDraftChange(e.target.value)}
             onKeyDown={(e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -471,7 +647,7 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
       {shellMode === "studio" && (
         <details className="raw-details">
           <summary className="raw-summary">
-            {contextFiles.length > 0 ? `已附带 ${contextFiles.length} 份本地文件` : "附带本地文档或图片（选填）"}
+            {contextFiles.length > 0 ? `已附带 ${contextFiles.length} 份本地文件` : "拖放本地文档或图片（选填）"}
           </summary>
           <ContextDropzone files={contextFiles} onFilesChange={setContextFiles} onNotify={props.onNotify} compact />
         </details>

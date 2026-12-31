@@ -8,8 +8,8 @@
 
 use crate::error::{Result, WeSlackError};
 use crate::models::{
-    AppSettings, ProviderPresetItem, ProviderProtocol, ProviderSlotId, PublicCrmConnectorSettings,
-    PublicProviderMap, PublicProviderSettings, PublicProviderSlot,
+    ApiProtocolMode, AppSettings, ProviderPresetItem, ProviderProtocol, ProviderSlotId,
+    PublicCrmConnectorSettings, PublicProviderMap, PublicProviderSettings, PublicProviderSlot,
 };
 use crate::net_guard::normalized_url_origin;
 use crate::security::{
@@ -35,6 +35,32 @@ pub struct StoredProviderSlot {
     pub api_key: String,
     #[serde(default)]
     pub api_key_env: String,
+    #[serde(default)]
+    pub api_protocol: ApiProtocolMode,
+    #[serde(default)]
+    pub vision_enabled: bool,
+}
+
+/// 识别已知纯文本模型（如 DeepSeek 等），用于前端防呆灰置并关闭视觉看图开关。
+pub fn is_text_only_model_hint(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const TEXT_ONLY_HINTS: &[&str] = &[
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "deepseek-v3",
+        "deepseek-r1",
+        "deepseek-coder",
+        "qwq",
+        "qwen-turbo",
+        "local-rule",
+    ];
+    if lower.contains("vl") || lower.contains("vision") || lower.contains("omni") {
+        return false;
+    }
+    TEXT_ONLY_HINTS.iter().any(|h| lower.contains(h))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +122,8 @@ impl Default for StoredProviderConfig {
                     model: local_model,
                     api_key: String::new(),
                     api_key_env: String::new(),
+                    api_protocol: ApiProtocolMode::ChatCompletions,
+                    vision_enabled: false,
                 },
                 byok: StoredProviderSlot {
                     provider_type: ProviderProtocol::Openai,
@@ -103,6 +131,8 @@ impl Default for StoredProviderConfig {
                     model: "deepseek-chat".to_string(),
                     api_key: String::new(),
                     api_key_env: "DEEPSEEK_API_KEY".to_string(),
+                    api_protocol: ApiProtocolMode::ChatCompletions,
+                    vision_enabled: false,
                 },
                 cloud: StoredProviderSlot {
                     provider_type: ProviderProtocol::Openai,
@@ -110,6 +140,8 @@ impl Default for StoredProviderConfig {
                     model: "weslack-cloud-pro".to_string(),
                     api_key: String::new(),
                     api_key_env: "WESLACK_CLOUD_API_KEY".to_string(),
+                    api_protocol: ApiProtocolMode::ChatCompletions,
+                    vision_enabled: false,
                 },
             },
             crm_connector: StoredCrmConnector::default(),
@@ -245,6 +277,16 @@ fn merge_saved_slot(dst: &mut StoredProviderSlot, src: Option<&Value>, allow_key
     if let Some(v) = obj.get("api_key_env").and_then(|x| x.as_str()) {
         dst.api_key_env = v.trim().to_string();
     }
+    if let Some(v) = obj.get("api_protocol").and_then(|x| x.as_str()) {
+        dst.api_protocol = match v.trim().to_ascii_lowercase().as_str() {
+            "responses" => ApiProtocolMode::Responses,
+            "chat_completions" => ApiProtocolMode::ChatCompletions,
+            _ => dst.api_protocol,
+        };
+    }
+    if let Some(v) = obj.get("vision_enabled").and_then(|x| x.as_bool()) {
+        dst.vision_enabled = v;
+    }
     if allow_key {
         if let Some(v) = obj.get("api_key").and_then(|x| x.as_str()) {
             dst.api_key = v.trim().to_string();
@@ -323,6 +365,12 @@ pub fn to_public_settings(cfg: &StoredProviderConfig) -> PublicProviderSettings 
             base_url: s.base_url.clone(),
             model: s.model.clone(),
             api_key_env: s.api_key_env.clone(),
+            api_protocol: s.api_protocol,
+            vision_enabled: if is_text_only_model_hint(&s.model) {
+                false
+            } else {
+                s.vision_enabled
+            },
             has_key,
             has_saved_key,
         }
@@ -577,6 +625,25 @@ fn apply_slot_patch(
     }
     if let Some(v) = obj.get("api_key_env").and_then(|x| x.as_str()) {
         cur.api_key_env = v.trim().to_string();
+    }
+    if let Some(v) = obj.get("api_protocol").and_then(|x| x.as_str()) {
+        cur.api_protocol = match v.trim().to_ascii_lowercase().as_str() {
+            "responses" => ApiProtocolMode::Responses,
+            "chat_completions" => ApiProtocolMode::ChatCompletions,
+            other => {
+                return Err(WeSlackError::InvalidInput(format!(
+                    "不支持的接口模式「{}」，仅允许 chat_completions 或 responses",
+                    other
+                )))
+            }
+        };
+    }
+    if let Some(v) = obj.get("vision_enabled").and_then(|x| x.as_bool()) {
+        cur.vision_enabled = if is_text_only_model_hint(&cur.model) {
+            false
+        } else {
+            v
+        };
     }
     if allow_key {
         if clear {

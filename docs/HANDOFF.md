@@ -2,6 +2,12 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 2026-12-31 · Wave 2 · P1-1 磁吸跟随 + 三目录只读写拦截 + 防呆设置/Responses/日 Token 熔断 + 快捷三键与预置技能（`[checkpoint]` 本地已提交待集成）
+
+- **做了什么**：① 磁吸真跟随：`window_tracker.rs` 节流降至 `1000ms` 并新增 `<=4px` 防抖判定，`src-tauri/src/lib.rs` 防抖重定位，`bridge.ts`/`useWeSlackState.ts` 接通 `sync_sidecar_bounds`（`1200ms` 节流，非 Tauri 优雅空降级）并在设置新增 `snap_to_wechat_right`；② 三目录物理只读写拦截：`models.rs` 扩展 `product_catalog_dir`/`quote_template_dir`/`export_output_dir`，`agent_acp.rs` 落地逐组件防软链/防 `..` 穿越 `validate_workspace_write_path` 并在 `fs/write_text_file` 与权限请求中 100% fail-closed 拦截只读目录；③ 防呆设置与日 Token 硬熔断：`provider_config.rs`/`deep_analysis.rs` 支持 OpenAI `/v1/responses` 解析与空响应兜底、纯文本模型视觉自动灰置关闭、可选 `usd_cny_rate` 注入报价上下文，`ai_metering.rs`/`local_runtime.rs`/`rpc.rs` 上线自然日 `daily_token_limit`（79% `normal`/80% `amber_80`/100% `blocked_100` 硬熔断降级 Tier 1/0），新增 `TokenMeterBar.tsx` 与 `SalesWorkspaceSettingsSection.tsx`（`App.tsx` `1104<=1200`）；④ 快捷三键与预置技能：`ChiefOfStaffView.tsx`/`personal_agent_loop.rs`/`storage.rs` 落地常驻 `总结`/`回复建议`/`提取订单` + `清空对话` + 双形态纯 SVG 回形针附件入口，`living_brain.rs`/`skills_registry.rs` 预置 `order-to-excel` 与 `pi-template-filler` 技能。
+- **验证结果**：新增 `p1_1_sidecar_dirs_and_token_cap` 5/5 + 全仓 Rust 164/164 PASS（release `perf_100x_budget` PASS，`bootstrap=4.76ms`、`src-tauri` 0 错 0 警）；`npm test`（`lint-invariants` 0/19 + `--selftest` 19/19、`tsc` 0 错、`node --test` 16/16、`verify:d041` 36/36）+ `npm run build` + `design doctor --strict`（0 错 0 警）+ `verify-modern-web --changed-only`（0 发现）+ `verify-novice-readiness`（5 组件全 100/100/100、0 P0/0 P1）。
+- **阻碍与下一步**：本机高负载下 unoptimized debug `perf_100x_budget` 存在宿主机抖动，release 稳定 PASS（`bootstrap=4.76ms`）；本任务仅本地 `[checkpoint]` 提交未推送，待 Wave 2 汇合验收。
+
 ## 2026-12-30 · Wave 1 · P0-1 WeSlack 微信销售回复大脑核心升级（`[checkpoint]` 本地已提交待集成）
 
 - **做了什么**：① 新增 `crates/weslack-core/src/sales_audit.rs` 并接入 `ops_engine.rs`/`agent_acp.rs`/`rpc.rs`，实现会话内 `#1..#N` 连续消息编号、`QuoteCollapsed`/`ImageEncrypted` 等不可见反幻觉透传与 Prompt 硬指令、150 条长窗口 6 维履约欠账扫描（含「本月/尽快」模糊交期纠偏）及确定性软硬承诺词风控审计（`audit_reply_commitments`，纯共情自动标注无承诺）；② 修复 `memory.rs` 金额提取漏检与单次 `find` 限制，支持 `2w`/`4w`/`20万`/`5k`/`1.5万`/`¥`/`$` 全量提取归一化，并上线跨消息报价矛盾检测（`#21` vs `#22`）；③ 在 `models.rs`/`rpc.rs` 扩展向后兼容 `DualStrategyReplyBundle`（保留原 `suggested_reply`、双正交策略卡、外贸「中文意思」、元决策推荐顺序，注册 `generate_dual_strategy_replies`/`session_sales_audit` 且保持 `followup_draft_generate` 向后兼容）；④ 前端新增纯令牌组件 `src/features/DualStrategyReplyDeck.tsx` 并挂载到 `DecisionReplyEditor`/`DailyPulseDeck`（`App.tsx` 行数不变 `1092<=1200`，仅剪贴板+唤微信零自动发信）。

@@ -1,8 +1,14 @@
 import { memo, useDeferredValue, useId, useMemo, useState, type FormEvent, type ReactElement, type RefObject } from "react";
 import { IconChevronDown, IconClose } from "../components/Icons";
-import { PROVIDER_META, type ProviderDraftState, type ShellMode } from "../lib/formatters";
+import {
+  isTextOnlyModelHint,
+  PROVIDER_META,
+  type ProviderDraftState,
+  type ShellMode,
+} from "../lib/formatters";
 import type { UxTelemetryCounters } from "../lib/frictionTelemetry";
 import type {
+  ApiProtocolMode,
   AppSettings,
   ChatSession,
   CloudCatalog,
@@ -14,6 +20,7 @@ import type {
   PublicProviderSettings,
   TrustAndUsageState,
 } from "../types";
+import { SalesWorkspaceSettingsSection } from "./SalesWorkspaceSettingsSection";
 import { SettingsAdvancedPanel } from "./SettingsAdvancedPanel";
 import { TrustAndUsageSection } from "./TrustAndUsageSection";
 
@@ -305,6 +312,75 @@ export const SettingsDialog = memo(function SettingsDialog(props: SettingsDialog
                         />
                       </div>
                     )}
+                    {isActive && (slotId !== "local" || draft.type === "openai") && (
+                      <div className="form-stack">
+                        <div className="field-group">
+                          <label htmlFor={`prov-api-protocol-${slotId}`} className="field-label">
+                            接口模式
+                          </label>
+                          <div className="select-wrap">
+                            <select
+                              id={`prov-api-protocol-${slotId}`}
+                              className="select-control"
+                              data-testid={`prov-api-protocol-${slotId}`}
+                              value={draft.api_protocol}
+                              onChange={(e) =>
+                                onProviderDraftChange({
+                                  ...providerDraft,
+                                  providers: {
+                                    ...providerDraft.providers,
+                                    [slotId]: {
+                                      ...draft,
+                                      api_protocol: e.target.value as ApiProtocolMode,
+                                    },
+                                  },
+                                })
+                              }
+                            >
+                              <option value="chat_completions">标准对话（默认推荐）</option>
+                              <option value="responses">
+                                Responses（回答总是空的时候换这个）
+                              </option>
+                            </select>
+                            <IconChevronDown size={16} className="select-chevron" />
+                          </div>
+                        </div>
+                        {(() => {
+                          const textOnly = isTextOnlyModelHint(draft.model);
+                          return (
+                            <div className="field-group">
+                              <label className="checkbox-label">
+                                <input
+                                  type="checkbox"
+                                  className="checkbox-input"
+                                  data-testid={`prov-vision-toggle-${slotId}`}
+                                  disabled={textOnly}
+                                  checked={textOnly ? false : draft.vision_enabled}
+                                  onChange={(e) =>
+                                    onProviderDraftChange({
+                                      ...providerDraft,
+                                      providers: {
+                                        ...providerDraft.providers,
+                                        [slotId]: {
+                                          ...draft,
+                                          vision_enabled: textOnly ? false : e.target.checked,
+                                        },
+                                      },
+                                    })
+                                  }
+                                />
+                                <span>模型能看图片（DeepSeek 等纯文本模型请关掉）</span>
+                              </label>
+                              {textOnly && (
+                                <span className="field-hint">
+                                  当前模型只支持纯文字，已自动关闭看图开关（图片仍由本机离线识字）。
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -352,6 +428,22 @@ export const SettingsDialog = memo(function SettingsDialog(props: SettingsDialog
                 </div>
               </div>
             </div>
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                className="checkbox-input"
+                data-testid="snap-to-wechat-right-toggle"
+                checked={Boolean(settings.snap_to_wechat_right)}
+                onChange={(e) =>
+                  onSettingsChange({
+                    ...settings,
+                    snap_to_wechat_right: e.target.checked,
+                    auto_snap_wechat: e.target.checked,
+                  })
+                }
+              />
+              <span>吸附在微信窗口右边（微信移动时自动紧贴跟随）</span>
+            </label>
             <div className="msg-item">
               <div className="card-header">
                 <span className="field-label">开源免费版与托管方案</span>
@@ -369,6 +461,11 @@ export const SettingsDialog = memo(function SettingsDialog(props: SettingsDialog
               </button>
             </div>
           </fieldset>
+
+          <SalesWorkspaceSettingsSection
+            settings={settings}
+            onSettingsChange={onSettingsChange}
+          />
 
           <TrustAndUsageSection
             trustState={props.trustState}

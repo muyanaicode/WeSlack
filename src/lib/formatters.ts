@@ -1,6 +1,7 @@
 import type {
   ActionTodo,
   AnchorType,
+  ApiProtocolMode,
   ChannelKind,
   CircleTier,
   DegradationKind,
@@ -28,6 +29,8 @@ export interface ProviderDraftState {
       base_url: string;
       model: string;
       api_key_env: string;
+      api_protocol: ApiProtocolMode;
+      vision_enabled: boolean;
       api_key: string;
       clear_key: boolean;
     }
@@ -149,6 +152,25 @@ export function richCardBadgeLabel(displayText: string): string | null {
   return null;
 }
 
+export function isTextOnlyModelHint(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  if (!lower) return false;
+  if (lower.includes("vl") || lower.includes("vision") || lower.includes("omni")) {
+    return false;
+  }
+  const hints = [
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "deepseek-v3",
+    "deepseek-r1",
+    "deepseek-coder",
+    "qwq",
+    "qwen-turbo",
+    "local-rule",
+  ];
+  return hints.some((h) => lower.includes(h));
+}
+
 export function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState {
   return {
     active: ps.active,
@@ -158,6 +180,8 @@ export function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState 
         base_url: ps.providers.local.base_url,
         model: ps.providers.local.model,
         api_key_env: ps.providers.local.api_key_env,
+        api_protocol: ps.providers.local.api_protocol ?? "chat_completions",
+        vision_enabled: Boolean(ps.providers.local.vision_enabled),
         api_key: "",
         clear_key: false,
       },
@@ -166,6 +190,8 @@ export function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState 
         base_url: ps.providers.byok.base_url,
         model: ps.providers.byok.model,
         api_key_env: ps.providers.byok.api_key_env,
+        api_protocol: ps.providers.byok.api_protocol ?? "chat_completions",
+        vision_enabled: Boolean(ps.providers.byok.vision_enabled),
         api_key: "",
         clear_key: false,
       },
@@ -174,6 +200,8 @@ export function toProviderDraft(ps: PublicProviderSettings): ProviderDraftState 
         base_url: ps.providers.cloud.base_url,
         model: ps.providers.cloud.model,
         api_key_env: ps.providers.cloud.api_key_env,
+        api_protocol: ps.providers.cloud.api_protocol ?? "chat_completions",
+        vision_enabled: Boolean(ps.providers.cloud.vision_enabled),
         api_key: "",
         clear_key: false,
       },

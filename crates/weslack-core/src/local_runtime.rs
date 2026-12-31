@@ -555,6 +555,8 @@ fn synthetic_loopback_cfg(base_url: &str, model: &str) -> StoredProviderConfig {
             model: model.to_string(),
             api_key: String::new(),
             api_key_env: String::new(),
+            api_protocol: crate::models::ApiProtocolMode::ChatCompletions,
+            vision_enabled: false,
         },
         byok: cfg.providers.byok,
         cloud: cfg.providers.cloud,

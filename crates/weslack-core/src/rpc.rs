@@ -148,7 +148,9 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .unwrap_or_default();
             let memory_profiles: Vec<Value> =
                 crate::memory::enrich_memory_profiles_batch(&store, &memory_profiles_raw);
-            let agent_skills = crate::skills_registry::discover_local_skills();
+            let extra_skills_dir = crate::living_brain::resolve_skills_dir(&store);
+            let agent_skills =
+                crate::skills_registry::discover_local_skills_with_extra(&[extra_skills_dir]);
             let provider_presets = list_provider_presets();
             let agent_persona = store.load_agent_persona().unwrap_or_default();
             let unified_counters = crate::ops_engine::compute_unified_counters(
@@ -157,6 +159,8 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 true,
             )
             .ok();
+            let daily_token_meter =
+                crate::ai_metering::get_daily_token_status(store.raw_conn(), now_ts_boot).ok();
             Ok(json!({
                 "sessions": sessions,
                 "contacts": contacts,
@@ -180,6 +184,7 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 "daemon_status": daemon_status,
                 "proactive_rev": proactive_rev,
                 "unified_counters": unified_counters,
+                "daily_token_meter": daily_token_meter,
                 "agent_tasks": store.list_agent_tasks(30).unwrap_or_default(),
                 "agent_chats": store.list_agent_chats(40).unwrap_or_default(),
                 "chief_chat_id": chief_chat_id,
@@ -623,11 +628,22 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                     .ok_or_else(|| WeSlackError::InvalidInput("缺少 settings 对象".into()))?,
             )
             .map_err(|e| WeSlackError::InvalidInput(format!("设置字段格式错误: {}", e)))?;
+            let now_ts = chrono::Utc::now().timestamp();
             store.save_settings(&next)?;
+            let _ = crate::ai_metering::set_daily_token_limit(
+                store.raw_conn(),
+                next.daily_token_limit,
+                now_ts,
+            );
             crate::vault_adapter::invalidate_vault_status_cache();
             crate::local_runtime::invalidate_local_runtime_cache();
             crate::personal_brain::invalidate_owner_voice_cache();
-            Ok(json!({ "settings": store.load_settings()? }))
+            let daily_token_meter =
+                crate::ai_metering::get_daily_token_status(store.raw_conn(), now_ts).ok();
+            Ok(json!({
+                "settings": store.load_settings()?,
+                "daily_token_meter": daily_token_meter
+            }))
         }
         "rebuild_vectors" => {
             let new_dim = params
@@ -959,7 +975,37 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let settings = store.load_settings()?;
-            let (draft, usage_opt) = analyze_text_with_usage(chat, text, &settings)?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let p_cfg_pre = load_provider_config(Some(&settings));
+            let budget_gate = if crate::provider_config::slot_leaves_computer(&p_cfg_pre) {
+                crate::ai_metering::check_cloud_budget_gate(store.raw_conn(), 0.01, now_ts).ok()
+            } else {
+                None
+            };
+            let (draft, usage_opt) = if let Some(ref gate) = budget_gate {
+                if !gate.allowed {
+                    let clean_chat: String = chat.trim().chars().take(200).collect();
+                    let (summary, todos, drafts, deep) =
+                        crate::deep_analysis::analyze_text_deterministic(&clean_chat, text.trim());
+                    (
+                        crate::deep_analysis::DraftAnalysisEntry {
+                            chat: clean_chat,
+                            raw: text.trim().to_string(),
+                            summary,
+                            todos,
+                            drafts,
+                            deep,
+                            engine_source: "local-rule-v2".to_string(),
+                            warning: gate.degraded_reason.clone(),
+                        },
+                        None,
+                    )
+                } else {
+                    analyze_text_with_usage(chat, text, &settings)?
+                }
+            } else {
+                analyze_text_with_usage(chat, text, &settings)?
+            };
             let entry = store.save_analysis_entry(&draft)?;
             if let Some(usage) = usage_opt {
                 let p_cfg = load_provider_config(Some(&settings));
@@ -3340,16 +3386,71 @@ fn execute_rpc(db_path: &Path, method: &str, params: &Value) -> Result<Value> {
             serde_json::to_value(report)
                 .map_err(|e| WeSlackError::StorageIo(format!("每日精选 Pulse 序列化失败：{e}")))
         }
+        "get_daily_token_meter" => {
+            let now_ts = chrono::Utc::now().timestamp();
+            let status = crate::ai_metering::get_daily_token_status(store.raw_conn(), now_ts)?;
+            serde_json::to_value(status)
+                .map_err(|e| WeSlackError::StorageIo(format!("每日 Token 计量序列化失败：{e}")))
+        }
+        "save_daily_token_limit" => {
+            let raw_limit = params.get("daily_token_limit").and_then(|v| v.as_u64());
+            let normalized = raw_limit.filter(|&v| v > 0);
+            let now_ts = chrono::Utc::now().timestamp();
+            crate::ai_metering::set_daily_token_limit(store.raw_conn(), normalized, now_ts)?;
+            let mut settings = store.load_settings()?;
+            settings.daily_token_limit = normalized;
+            let _ = store.save_settings(&settings);
+            let status = crate::ai_metering::get_daily_token_status(store.raw_conn(), now_ts)?;
+            Ok(json!({
+                "saved": true,
+                "daily_token_meter": status
+            }))
+        }
+        "clear_agent_chat_turns" => {
+            let chat_id = params
+                .get("chat_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(crate::models::CHIEF_OF_STAFF_CHAT_ID);
+            let cleared = store.clear_agent_chat_turns(chat_id)?;
+            Ok(json!({
+                "cleared": cleared,
+                "chat_id": chat_id
+            }))
+        }
         "personal_agent_turn" => {
-            let message = req_str(params, "message")?;
+            let message = params
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let quick_action = params
+                .get("quick_action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if message.trim().is_empty() && quick_action.is_none() {
+                return Err(WeSlackError::InvalidInput("缺少必填参数 `message`".into()));
+            }
             let chat_id = params
                 .get("chat_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let session_id = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let now_ts = chrono::Utc::now().timestamp();
-            let result = crate::personal_agent_loop::execute_personal_agent_turn(
-                &store, &message, chat_id, "owner", now_ts,
+            let result = crate::personal_agent_loop::execute_personal_agent_turn_with_options(
+                &store,
+                message,
+                chat_id,
+                session_id,
+                quick_action,
+                "owner",
+                now_ts,
             )?;
             serde_json::to_value(result)
                 .map_err(|e| WeSlackError::StorageIo(format!("分身对话结果序列化失败：{e}")))

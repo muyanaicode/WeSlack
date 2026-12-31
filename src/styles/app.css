@@ -3936,6 +3936,95 @@ dialog.modal-sheet::backdrop {
   min-inline-size: 0;
 }
 
+/* Wave 2 P1-1: 常驻快捷三键 + Sidecar SVG 附件入口 + 底栏实时 Token 计量条（100% Token 变量） */
+.composer-quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-1-5);
+  padding-block-end: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.composer-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.composer-attachment-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1);
+  margin: var(--space-0);
+  padding: var(--space-0) var(--space-0) var(--space-1-5);
+  list-style: none;
+  min-inline-size: 0;
+}
+
+.composer-attach-btn {
+  flex-shrink: 0;
+  min-inline-size: var(--control-height-sm);
+  justify-content: center;
+}
+
+.token-meter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-block-start: var(--space-2);
+  padding: var(--space-1-5) var(--space-2-5);
+  border-radius: var(--radius-md);
+  border: var(--border-hairline) solid var(--color-border);
+  background-color: var(--color-surface);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  min-inline-size: 0;
+}
+
+.token-meter-amber {
+  border-color: var(--color-warning);
+  background-color: var(--color-warning-soft);
+  color: var(--color-warning);
+}
+
+.token-meter-blocked {
+  border-color: var(--color-danger);
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.token-meter-copy {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.token-meter-badge {
+  padding: var(--space-0-5) var(--space-1-5);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+}
+
+.token-meter-badge-amber {
+  background-color: var(--color-surface);
+  color: var(--color-warning);
+}
+
+.token-meter-badge-blocked {
+  background-color: var(--color-surface);
+  color: var(--color-danger);
+}
+
 /* Progressive superellipse curvature (modern WebKit/Chromium; graceful border-radius fallback) */
 @supports (corner-shape: squircle) {
   .topbar,

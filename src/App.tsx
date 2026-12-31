@@ -18,6 +18,7 @@ import { MemoryHubView } from "./features/MemoryHubView";
 import { MemorySheet360Dialog } from "./features/MemorySheet360Dialog";
 import { OnboardingOverlay } from "./features/OnboardingOverlay";
 import { SettingsDialog } from "./features/SettingsDialog";
+import { TokenMeterBar } from "./features/TokenMeterBar";
 import { createWeSlackActions } from "./hooks/useWeSlackActions";
 import { CLOUD_CATALOG, useWeSlackState } from "./hooks/useWeSlackState";
 import { callBackendRpc } from "./lib/bridge";
@@ -144,7 +145,11 @@ export function App(): ReactElement {
       agentDraftChange: (text: string) => latestRef.current.s.setAgentDraft(text),
       sendAgentMessage: (e: FormEvent<HTMLFormElement>) => void latestRef.current.a.handleSendAgentMessage(e),
       sendChiefDirectPrompt: (txt: string) => void latestRef.current.a.handleSendChiefDirectPrompt(txt),
-      sendPersonalTurn: (msg: string) => void latestRef.current.a.sendPersonalAgentTurn(msg),
+      sendPersonalTurn: (
+        msg: string,
+        opts?: { quickAction?: "summarize" | "suggest_reply" | "extract_order"; sessionId?: string },
+      ) => void latestRef.current.a.sendPersonalAgentTurn(msg, opts),
+      clearConversation: () => void latestRef.current.a.clearConversation(),
       saveLivingBrainFile: (key: Parameters<typeof a.saveLivingBrainFile>[0], content: string, reason?: string) =>
         void latestRef.current.a.saveLivingBrainFile(key, content, reason),
       undoBrainRevision: (revId: string) => void latestRef.current.a.undoBrainRevision(revId),
@@ -706,9 +711,11 @@ export function App(): ReactElement {
                     fastInvestigation={s.fastInvestigation}
                     agentAlwaysAllowed={s.agentAlwaysAllowed}
                     sessions={s.sessions}
+                    activeSessionId={s.activeSessionId}
                     onAgentDraftChange={cb.agentDraftChange}
                     onSendDirectPrompt={cb.sendChiefDirectPrompt}
                     onSendPersonalTurn={cb.sendPersonalTurn}
+                    onClearConversation={cb.clearConversation}
                     onUndoBrainRevision={cb.undoBrainRevision}
                     onRefreshDailyPulse={cb.refreshDailyPulse}
                     onCompletePulseCard={cb.completePulseCard}
@@ -945,6 +952,11 @@ export function App(): ReactElement {
           </div>
         </main>
       )}
+
+      <TokenMeterBar
+        meter={s.dailyTokenMeter}
+        onOpenSettings={() => a.openSettingsModal(false)}
+      />
 
       <CommandPaletteDialog
         dialogRef={s.commandDialogRef}
