@@ -2,6 +2,11 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 🟢 2026-12-31 · Track 4 最后一公里闭环正式推送 `origin/main` 并签名安装 `/Applications/WeSlack.app`（`c208711`）
+
+- **Round 4 收口与全门禁**：补齐水印原件单句柄 `O_NOFOLLOW` + `(dev, ino)` 同步流式哈希拷贝（50 MB 上限）、PDF 120 页上限、`validate_watermark_text_input` & `xml_escape` 双向控制符拦截、非 macOS 显式报错、报价空单价/税率/汇率校验及 `template_untouched === true` 如实渲染；全仓 Rust 170/170 + `npm test`（16/16 + d041 36/36）+ `design doctor --strict` 0/0 + `verify-modern-web` 0 + D-044 `100/100/100` + `factory-guard` exit 0 + 跨模型盲审双路（Rust + React）`VERDICT: PASS` + AGOS `RUN-018` `ALLOW`。
+- **推送与桌面交付**：已推至 `github.com/muyanaicode/WeSlack` `main`（`c2087111f2150844d8221e5201bfab57611e254e`，`gh` 已自动切回 `iPythoning`），离线编译并通过 `WeSlack Local Signer` 重签安装至 `/Applications/WeSlack.app`（`arm64` v0.4.0，`2026-12-31 20:34:30`）。回滚：`git revert c208711 7e642bc 713a199 10cf992`。
+
 ## 2026-12-31 · Track 4 · Last-Mile Novice-Visible Loop：原生目录选择 + 原件只读加水印 + 一键公式 `.xlsx` 报价单 + Round 2 盲审全量清零（`[checkpoint]` 本地已提交）
 
 - **做了什么**：① 原生 macOS 文件夹/文件选择与访达定位：`src-tauri/src/lib.rs` 新增显式 argv（零 `sh -c`/零按键模拟）命令 `pick_directory` / `pick_deliverable_file` / `reveal_in_finder`，`src/lib/bridge.ts` 补齐桌面调用与浏览器预览降级，`SalesWorkspaceSettingsSection.tsx` 统一「文件夹」文案并为三目录补齐「选择文件夹」与「打开导出文件夹」（使用 `latestSettingsRef` 防异步覆写）；② Round 2 后端安全加固（`sales_deliverables.rs` + `src-tauri/src/lib.rs`）：全部 `python3` 子进程强制 `-I` 并给所有 `python3`/`magick`/`pdftoppm` 设置隔离 `0o700` `.current_dir`；源图先拷入隔离 `source_input.<ext>` 阻断 ImageMagick `[`/`(` 语法注入且物理隔离原件；校验 `export_dir` 与 `source_path` 非敏感/非 bundle/非软链；文件名拒绝控制字符/双向控制符与错误后缀；改用原子 `hard_link`（遇冲突 `_2`/`_3`，跨卷 `EXDEV` 回退 `create_new`+`copy`）防覆写，且落盘后完整性校验失败立即清理 `dst_path`；`validate_reveal_or_open_path` 与共用 `reveal_validated_export_path_native` 统一展开 `~`、拒绝末段及中间软链、严格限定导出文件夹与交付白名单后缀（`.xlsx`/`.pdf`/`.png`/`.jpg`/`.jpeg`/`.webp`）、`O_NOFOLLOW`+`(dev,ino)` 防 TOCTOU 并统一 `/usr/bin/open -R --` 仅访达高亮绝不执行；③ Round 2 小白体验加固（`SalesDeliverablesDialog.tsx` / `FormulaQuoteExportPanel.tsx` / `SalesWorkspaceSettingsSection.tsx` / `ChiefOfStaffView.tsx`）：`handlePickSourceFile` 增 `pickingSourceRef`/`pickingSource` + `finally` 防重入；水印结果卡据真实字段动态渲染绿/警双态并彻底去除 SHA-256 十六进制与「指纹」黑话；清除「公式报价单/斜铺/资料夹/PI」黑话、移除输入汇总条 `aria-live="polite"` 并在编辑明细时自动清理过期回执。
