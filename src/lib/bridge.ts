@@ -294,14 +294,14 @@ export async function pickDeliverableFile(
   }
 }
 
-/** 在访达中显示或直接打开已导出的文件/目录（Tauri 走原生命令，浏览器预览走受控本地 RPC）。 */
+/** 在访达中定位已导出的文件或导出文件夹（永不直接执行文件；Tauri 走原生命令，浏览器预览走受控本地 RPC）。 */
 export async function revealInFinder(
   path: string,
   openFile = false,
 ): Promise<{ ok: boolean; hint?: string; error?: string }> {
   const clean = path.trim();
   if (!clean) {
-    return { ok: false, error: "路径为空，请先选择或填写导出目录。" };
+    return { ok: false, error: "路径为空，请先选择或填写导出文件夹。" };
   }
   const tauriInvoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
   if (isTauriRuntime() && tauriInvoke) {
@@ -309,7 +309,7 @@ export async function revealInFinder(
       await tauriInvoke<void>("reveal_in_finder", { path: clean, openFile });
       return {
         ok: true,
-        hint: openFile ? "已使用默认应用打开" : "已在访达中显示",
+        hint: "已在访达中定位，可直接预览或拖入微信",
       };
     } catch (err) {
       console.warn("[WeSlack Tauri] reveal_in_finder failed:", err);

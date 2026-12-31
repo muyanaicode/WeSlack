@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +23,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SUPPORTED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 const SUPPORTED_WATERMARK_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "pdf"];
-const SAFE_OPEN_FILE_EXTS: &[&str] = &["xlsx", "pdf", "png", "jpg", "jpeg", "webp", "csv", "txt"];
+const SAFE_OPEN_FILE_EXTS: &[&str] = &["xlsx", "pdf", "png", "jpg", "jpeg", "webp"];
+
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW_FLAG: i32 = 0x20000;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
 const FORBIDDEN_BUNDLE_OR_EXEC_EXTS: &[&str] = &[
     "app",
     "workflow",
@@ -290,6 +297,53 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
     Ok(out)
 }
 
+fn expand_tilde_lexical(raw: &Path) -> PathBuf {
+    let raw_str = raw.to_string_lossy();
+    if raw_str == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home);
+            }
+        }
+    } else if let Some(rest) = raw_str.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+    }
+    raw.to_path_buf()
+}
+
+fn lexical_normalize_no_parent(path: &Path) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(WeSlackError::InvalidInput(
+                    "目标路径不允许包含上级目录穿越符号（..），已拒绝访问。".to_string(),
+                ));
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Ok(out)
+}
+
+fn is_bidi_control_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
 fn load_export_policy(
     store: &HybridStore,
 ) -> Result<(Vec<PathBuf>, PathBuf, Option<PathBuf>, Option<f64>)> {
@@ -316,11 +370,33 @@ fn load_export_policy(
     let raw_export = settings.export_output_dir.trim();
     if raw_export.is_empty() {
         return Err(WeSlackError::InvalidInput(
-            "尚未配置独立导出目录，请先在「设置 → 价格表、报价模板与每日用量守护」中选择导出目录。"
+            "尚未配置独立导出文件夹，请先在「设置 → 价格表、报价模板与每日用量守护」中选择导出文件夹。"
                 .to_string(),
         ));
     }
+    let raw_export_expanded = expand_tilde_lexical(Path::new(raw_export));
+    if let Ok(lmeta) = fs::symlink_metadata(&raw_export_expanded) {
+        if lmeta.file_type().is_symlink() {
+            return Err(WeSlackError::InvalidInput(
+                "出于安全保护，导出文件夹不能是符号链接，请重新选择真实的本地文件夹。".to_string(),
+            ));
+        }
+    }
     let export_dir = resolve_canonical_safe_path(Path::new(raw_export), &fallback_base);
+    if is_sensitive_open_path(&raw_export_expanded) || is_sensitive_open_path(&export_dir) {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，不能将密钥、凭据、配置或数据库目录设为导出文件夹，请重新选择独立导出文件夹。"
+                .to_string(),
+        ));
+    }
+    if has_forbidden_bundle_or_exec_component(&raw_export_expanded)
+        || has_forbidden_bundle_or_exec_component(&export_dir)
+    {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，不能将应用程序包、工作流包或脚本目录设为导出文件夹，请重新选择普通文件夹。"
+                .to_string(),
+        ));
+    }
     Ok((readonly_dirs, export_dir, template_dir, settings.usd_cny_rate))
 }
 
@@ -333,7 +409,7 @@ fn sanitize_filename_segment(raw: &str, max_chars: usize, fallback: &str) -> Str
         }
         let code = ch as u32;
         let is_unicode_nonchar = (0xFDD0..=0xFDEF).contains(&code) || (code & 0xFFFE) == 0xFFFE;
-        if !is_valid_xml_1_0_char(ch) || is_unicode_nonchar {
+        if !is_valid_xml_1_0_char(ch) || is_unicode_nonchar || is_bidi_control_char(ch) {
             continue;
         }
         let forbidden = ch.is_control()
@@ -362,6 +438,14 @@ fn sanitize_filename_segment(raw: &str, max_chars: usize, fallback: &str) -> Str
 }
 
 fn validate_single_filename(raw: &str, required_ext: &str) -> Result<String> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || is_bidi_control_char(c))
+    {
+        return Err(WeSlackError::InvalidInput(
+            "输出文件名不能包含控制字符、换行符或隐藏方向控制符，请更换普通文件名。".to_string(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(WeSlackError::InvalidInput("输出文件名不能为空".to_string()));
@@ -371,22 +455,59 @@ fn validate_single_filename(raw: &str, required_ext: &str) -> Result<String> {
         || trimmed.contains("..")
         || trimmed.contains('\0')
         || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
     {
         return Err(WeSlackError::InvalidInput(
-            "输出文件名不允许包含路径分隔符或上级目录穿越符号（..），所有生成文件仅保存在导出目录内。"
+            "输出文件名不允许包含路径分隔符或上级目录穿越符号（..），所有生成文件仅保存在导出文件夹内。"
                 .to_string(),
         ));
     }
-    let expected_suffix = format!(".{required_ext}");
-    let normalized = if trimmed.to_ascii_lowercase().ends_with(&expected_suffix) {
-        trimmed.to_string()
+    let req_ext = required_ext.trim_start_matches('.').to_ascii_lowercase();
+    let expected_suffix = format!(".{req_ext}");
+    if let Some(given_ext) = Path::new(trimmed).extension().and_then(|e| e.to_str()) {
+        if !given_ext.eq_ignore_ascii_case(&req_ext) {
+            return Err(WeSlackError::InvalidInput(format!(
+                "输出文件后缀（.{given_ext}）与原件格式（.{req_ext}）不一致，请去掉后缀或改用 .{req_ext} 后缀。"
+            )));
+        }
+        let stem_len = trimmed.len().saturating_sub(given_ext.len() + 1);
+        let stem = &trimmed[..stem_len];
+        if stem.trim().is_empty() || stem.ends_with('.') {
+            return Err(WeSlackError::InvalidInput(
+                "输出文件名主体不能为空，请重新填写文件名。".to_string(),
+            ));
+        }
+        Ok(format!("{stem}{expected_suffix}"))
     } else {
-        format!("{trimmed}{expected_suffix}")
-    };
-    Ok(normalized)
+        Ok(format!("{trimmed}{expected_suffix}"))
+    }
 }
 
-fn allocate_unique_export_path(
+struct StagedFileGuard(PathBuf);
+
+impl Drop for StagedFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn is_cross_device_or_hardlink_unsupported(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        if matches!(err.raw_os_error(), Some(18) | Some(45) | Some(95) | Some(1)) {
+            return true;
+        }
+    }
+    matches!(
+        err.kind(),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied
+    )
+}
+
+/// 原子无覆写落盘：优先使用 `fs::hard_link` 在导出目录内原子占位（遇 `AlreadyExists` 自动追加 `_2`/`_3`…），
+/// 跨卷（`EXDEV`）或不支持硬链的文件系统回退为 `OpenOptions::create_new(true)` + `io::copy`，彻底杜绝 check-then-act 覆写竞态。
+fn place_staged_file_atomically_no_clobber(
+    staged_path: &Path,
     export_dir: &Path,
     filename: &str,
     readonly_dirs: &[PathBuf],
@@ -404,17 +525,58 @@ fn allocate_unique_export_path(
         let name = if attempt == 0 {
             filename.to_string()
         } else {
-            format!("{stem}-{attempt}.{ext}")
+            format!("{stem}_{}.{ext}", attempt + 1)
         };
         let candidate = export_dir.join(&name);
         let validated = validate_workspace_write_path(&candidate, readonly_dirs, export_dir)
             .map_err(WeSlackError::InvalidInput)?;
-        if !validated.exists() {
-            return Ok(validated);
+
+        match fs::hard_link(staged_path, &validated) {
+            Ok(()) => {
+                let _ = fs::remove_file(staged_path);
+                return Ok(validated);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) if is_cross_device_or_hardlink_unsupported(&e) => {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&validated)
+                {
+                    Ok(mut dst_file) => {
+                        let copy_res = (|| -> io::Result<()> {
+                            let mut src_file = fs::File::open(staged_path)?;
+                            io::copy(&mut src_file, &mut dst_file)?;
+                            dst_file.sync_all()?;
+                            Ok(())
+                        })();
+                        if let Err(ce) = copy_res {
+                            drop(dst_file);
+                            let _ = fs::remove_file(&validated);
+                            return Err(WeSlackError::StorageIo(format!(
+                                "跨卷保存交付文件失败：{ce}"
+                            )));
+                        }
+                        let _ = fs::remove_file(staged_path);
+                        return Ok(validated);
+                    }
+                    Err(oe) if oe.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(oe) => {
+                        return Err(WeSlackError::StorageIo(format!(
+                            "创建目标交付文件失败：{oe}"
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(WeSlackError::StorageIo(format!(
+                    "原子保存交付文件失败：{e}"
+                )));
+            }
         }
     }
     Err(WeSlackError::StorageIo(
-        "导出目录内同名文件过多，请更换文件名后重试。".to_string(),
+        "导出文件夹内同名文件过多，请更换文件名后重试。".to_string(),
     ))
 }
 
@@ -497,9 +659,24 @@ fn compute_hero_font_size(width: u32, height: u32, text: &str) -> u32 {
     by_width.min(by_height).clamp(14, 140)
 }
 
-fn magick_identify_size(magick_bin: &Path, image_path: &Path) -> Result<(u32, u32)> {
-    let first_frame = format!("{}[0]", image_path.to_string_lossy());
+fn arg_for_work_dir(path: &Path, work_dir: &Path) -> String {
+    if path.parent() == Some(work_dir) {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            return name.to_string();
+        }
+    }
+    path.to_string_lossy().to_string()
+}
+
+fn magick_identify_size(
+    magick_bin: &Path,
+    image_path: &Path,
+    work_dir: &Path,
+) -> Result<(u32, u32)> {
+    let safe_path = arg_for_work_dir(image_path, work_dir);
+    let first_frame = format!("{safe_path}[0]");
     let output = Command::new(magick_bin)
+        .current_dir(work_dir)
         .args(["identify", "-format", "%w %h", &first_frame])
         .output()
         .map_err(|e| WeSlackError::StorageIo(format!("读取图片尺寸失败：{e}")))?;
@@ -531,8 +708,9 @@ fn watermark_image_with_magick(
     opacity: f64,
     angle: f64,
     font_path: &Path,
+    work_dir: &Path,
 ) -> Result<String> {
-    let (w, h) = magick_identify_size(magick_bin, src)?;
+    let (w, h) = magick_identify_size(magick_bin, src, work_dir)?;
     let safe_text = escape_magick_annotate_text(text);
     let hero_pt = compute_hero_font_size(w, h, text);
     let flank_pt = ((hero_pt as f64) * 0.58).round().max(12.0) as u32;
@@ -545,8 +723,8 @@ fn watermark_image_with_magick(
 
     let size_arg = format!("{w}x{h}");
     let font_arg = font_path.to_string_lossy().to_string();
-    let src_arg = src.to_string_lossy().to_string();
-    let out_arg = tmp_out.to_string_lossy().to_string();
+    let src_arg = arg_for_work_dir(src, work_dir);
+    let out_arg = arg_for_work_dir(tmp_out, work_dir);
     let hero_pt_s = hero_pt.to_string();
     let flank_pt_s = flank_pt.to_string();
     let halo_fill = format!("rgba(255,255,255,{halo_alpha:.3})");
@@ -558,6 +736,7 @@ fn watermark_image_with_magick(
     let flank_bot_ann = format!("{ang}+{dx}+{dy}");
 
     let output = Command::new(magick_bin)
+        .current_dir(work_dir)
         .args([
             &src_arg,
             "(",
@@ -609,7 +788,9 @@ fn watermark_image_with_magick(
 
 fn python_has_module(python_bin: &Path, module: &str) -> bool {
     Command::new(python_bin)
+        .current_dir(std::env::temp_dir())
         .args([
+            "-I",
             "-c",
             "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)",
             module,
@@ -627,9 +808,12 @@ fn watermark_image_with_pil(
     opacity: f64,
     angle: f64,
     font_path: &Path,
+    work_dir: &Path,
 ) -> Result<String> {
     let output = Command::new(python_bin)
+        .current_dir(work_dir)
         .args([
+            "-I",
             "-c",
             INLINE_PIL_IMAGE_SCRIPT,
             &src.to_string_lossy(),
@@ -717,20 +901,15 @@ fn watermark_pdf_deliverable(
     opacity: f64,
     angle: f64,
     font_path: &Path,
+    work_dir: &Path,
 ) -> Result<(String, usize)> {
     if let (Some(pdftoppm_bin), Some(magick_bin)) =
         (find_executable("pdftoppm"), find_executable("magick"))
     {
-        let work = TempWorkDir::create("wm-pdf")?;
-        let prefix = work.0.join("page");
+        let src_arg = arg_for_work_dir(src, work_dir);
         let render = Command::new(&pdftoppm_bin)
-            .args([
-                "-png",
-                "-r",
-                "150",
-                &src.to_string_lossy(),
-                &prefix.to_string_lossy(),
-            ])
+            .current_dir(work_dir)
+            .args(["-png", "-r", "150", &src_arg, "pdf-page"])
             .output()
             .map_err(|e| WeSlackError::StorageIo(format!("读取 PDF 页面失败：{e}")))?;
         if !render.status.success() {
@@ -741,12 +920,14 @@ fn watermark_pdf_deliverable(
             )));
         }
 
-        let mut pages: Vec<PathBuf> = fs::read_dir(&work.0)
+        let mut pages: Vec<PathBuf> = fs::read_dir(work_dir)
             .map_err(|e| WeSlackError::StorageIo(format!("扫描渲染页失败：{e}")))?
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 p.is_file()
+                    && name.starts_with("pdf-page-")
                     && p.extension()
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("png"))
@@ -762,7 +943,7 @@ fn watermark_pdf_deliverable(
 
         let mut wm_pages: Vec<PathBuf> = Vec::with_capacity(pages.len());
         for (i, page_png) in pages.iter().enumerate() {
-            let wm_png = work.0.join(format!("wm-{:04}.png", i + 1));
+            let wm_png = work_dir.join(format!("wm-{:04}.png", i + 1));
             watermark_image_with_magick(
                 &magick_bin,
                 page_png,
@@ -771,16 +952,18 @@ fn watermark_pdf_deliverable(
                 opacity,
                 angle,
                 font_path,
+                work_dir,
             )?;
             wm_pages.push(wm_png);
         }
 
         let mut combine_args: Vec<String> = wm_pages
             .iter()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| arg_for_work_dir(p, work_dir))
             .collect();
-        combine_args.push(tmp_out.to_string_lossy().to_string());
+        combine_args.push(arg_for_work_dir(tmp_out, work_dir));
         let combine = Command::new(&magick_bin)
+            .current_dir(work_dir)
             .args(&combine_args)
             .output()
             .map_err(|e| WeSlackError::StorageIo(format!("合并 PDF 页面失败：{e}")))?;
@@ -797,7 +980,9 @@ fn watermark_pdf_deliverable(
     if let Some(python_bin) = find_executable("python3") {
         if python_has_module(&python_bin, "fitz") {
             let output = Command::new(&python_bin)
+                .current_dir(work_dir)
                 .args([
+                    "-I",
                     "-c",
                     INLINE_FITZ_PDF_SCRIPT,
                     &src.to_string_lossy(),
@@ -826,9 +1011,9 @@ fn watermark_pdf_deliverable(
 }
 
 /// 原件只读加水印（PNG / JPG / JPEG / WebP / PDF）：
-/// - 严格校验输出路径仅在 `export_output_dir` 内、绝不触碰原件或只读目录；
-/// - 校验并转义水印文字，阻止 ImageMagick `@file` 读取与 `%` 属性注入；
-/// - 强制校验原件 SHA-256 前后逐字节完全一致且输出确实发生变化（fail-closed）。
+/// - 严格校验源文件路径与导出目录非敏感、非 macOS bundle，且绝不触碰原件或只读目录；
+/// - 将原件先拷贝到独立 `0o700` 临时工作区安全纯 ASCII 文件名后再传给绘图工具，既阻断 ImageMagick 文件名语法注入又保证工具物理隔离原件；
+/// - 原子硬链/防覆写落盘至独立导出目录，强制校验原件 SHA-256 前后逐字节完全一致（失败立即清理落盘副本）。
 pub fn export_watermarked_deliverable(
     store: &HybridStore,
     req: WatermarkDeliverableRequest,
@@ -869,6 +1054,7 @@ pub fn export_watermarked_deliverable(
     }
 
     let fallback_base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let expanded_src = expand_tilde_lexical(Path::new(raw_src));
     let resolved_src = resolve_canonical_safe_path(Path::new(raw_src), &fallback_base);
     if !resolved_src.exists() || !resolved_src.is_file() {
         return Err(WeSlackError::InvalidInput(format!(
@@ -876,7 +1062,28 @@ pub fn export_watermarked_deliverable(
             raw_src
         )));
     }
-    let ext = resolved_src
+    let canon_src = fs::canonicalize(&resolved_src).map_err(|_| {
+        WeSlackError::InvalidInput(format!("无法读取指定的原件文件，请重新选择：{raw_src}"))
+    })?;
+    if !canon_src.is_file() {
+        return Err(WeSlackError::InvalidInput(
+            "请选择普通图片或 PDF 文件作为加水印原件。".to_string(),
+        ));
+    }
+    if is_sensitive_open_path(&expanded_src) || is_sensitive_open_path(&canon_src) {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，禁止读取密钥、凭据、配置或数据库目录中的文件。".to_string(),
+        ));
+    }
+    if has_forbidden_bundle_or_exec_component(&expanded_src)
+        || has_forbidden_bundle_or_exec_component(&canon_src)
+    {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，禁止读取应用程序包、工作流包或脚本目录中的文件。".to_string(),
+        ));
+    }
+
+    let ext = canon_src
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
@@ -890,16 +1097,28 @@ pub fn export_watermarked_deliverable(
     let (readonly_dirs, export_dir, _template_dir, _fx) = load_export_policy(store)?;
     fs::create_dir_all(&export_dir).map_err(|e| {
         WeSlackError::StorageIo(format!(
-            "无法创建导出目录（{}）：{e}",
+            "无法创建导出文件夹（{}）：{e}",
             export_dir.display()
         ))
     })?;
-    let canon_export_dir = fs::canonicalize(&export_dir).unwrap_or(export_dir);
+    let canon_export_dir = fs::canonicalize(&export_dir).map_err(|e| {
+        WeSlackError::StorageIo(format!(
+            "无法解析导出文件夹（{}）：{e}",
+            export_dir.display()
+        ))
+    })?;
+    if is_sensitive_open_path(&canon_export_dir)
+        || has_forbidden_bundle_or_exec_component(&canon_export_dir)
+    {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，导出文件夹无效（禁止指向敏感目录或应用包），请重新选择。".to_string(),
+        ));
+    }
 
     let desired_name = if let Some(explicit) = req.output_filename.as_deref() {
         validate_single_filename(explicit, &ext)?
     } else {
-        let stem = resolved_src
+        let stem = canon_src
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("file");
@@ -909,101 +1128,102 @@ pub fn export_watermarked_deliverable(
         format!("{safe_stem}_水印_{safe_recipient}_{stamp}.{ext}")
     };
 
-    let dst_path = allocate_unique_export_path(&canon_export_dir, &desired_name, &readonly_dirs)?;
-    if dst_path == resolved_src {
-        return Err(WeSlackError::InvalidInput(
-            "拒绝覆写原件文件：带水印副本必须另存为新文件。".to_string(),
-        ));
-    }
-
-    let source_sha256_before = sha256_file_hex(&resolved_src)?;
+    let source_sha256_before = sha256_file_hex(&canon_src)?;
     let font_path = find_system_font()?;
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(".weslack-wm-tmp-{}-{nanos}.{ext}", std::process::id());
-    let tmp_out = validate_workspace_write_path(
-        &canon_export_dir.join(&tmp_name),
-        &readonly_dirs,
-        &canon_export_dir,
-    )
-    .map_err(WeSlackError::InvalidInput)?;
+    // 隔离 0o700 临时工作区：将原件拷贝为安全纯 ASCII 文件名，彻底隔绝 ImageMagick `[`/`(`/特殊字符语法与原件写入风险
+    let work = TempWorkDir::create("wm-run")?;
+    let staged_src = work.0.join(format!("source_input.{ext}"));
+    let staged_out = work.0.join(format!("rendered_output.{ext}"));
+    fs::copy(&canon_src, &staged_src)
+        .map_err(|e| WeSlackError::StorageIo(format!("创建原件只读临时副本失败：{e}")))?;
 
-    let render_res: Result<(String, Option<usize>)> = if SUPPORTED_IMAGE_EXTS.contains(&ext.as_str())
+    let (backend, pages): (String, Option<usize>) = if SUPPORTED_IMAGE_EXTS.contains(&ext.as_str())
     {
         if let Some(magick_bin) = find_executable("magick") {
             watermark_image_with_magick(
                 &magick_bin,
-                &resolved_src,
-                &tmp_out,
+                &staged_src,
+                &staged_out,
                 &watermark_text,
                 opacity,
                 angle,
                 &font_path,
+                &work.0,
             )
-            .map(|b| (b, None))
+            .map(|b| (b, None))?
         } else if let Some(py) = find_executable("python3").filter(|p| python_has_module(p, "PIL"))
         {
             watermark_image_with_pil(
                 &py,
-                &resolved_src,
-                &tmp_out,
+                &staged_src,
+                &staged_out,
                 &watermark_text,
                 opacity,
                 angle,
                 &font_path,
+                &work.0,
             )
-            .map(|b| (b, None))
+            .map(|b| (b, None))?
         } else {
-            Err(WeSlackError::StorageIo(
+            return Err(WeSlackError::StorageIo(
                 "当前电脑未安装本地图片水印组件，暂时无法生成带水印副本。".to_string(),
-            ))
+            ));
         }
     } else {
         watermark_pdf_deliverable(
-            &resolved_src,
-            &tmp_out,
+            &staged_src,
+            &staged_out,
             &watermark_text,
             opacity,
             angle,
             &font_path,
+            &work.0,
         )
-        .map(|(b, p)| (b, Some(p)))
+        .map(|(b, p)| (b, Some(p)))?
     };
 
-    let (backend, pages) = match render_res {
-        Ok(meta) => meta,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_out);
-            return Err(err);
-        }
-    };
-
-    let out_len = fs::metadata(&tmp_out).map(|m| m.len()).unwrap_or(0);
+    let out_len = fs::metadata(&staged_out).map(|m| m.len()).unwrap_or(0);
     if out_len == 0 {
-        let _ = fs::remove_file(&tmp_out);
         return Err(WeSlackError::StorageIo(
             "生成的水印副本为空文件，已自动中止并清理临时文件。".to_string(),
         ));
     }
 
-    if let Err(e) = fs::rename(&tmp_out, &dst_path) {
-        let _ = fs::remove_file(&tmp_out);
-        return Err(WeSlackError::StorageIo(format!(
-            "保存带水印副本失败：{e}"
-        )));
-    }
-
-    let source_sha256_after = sha256_file_hex(&resolved_src)?;
-    if source_sha256_after != source_sha256_before {
-        return Err(WeSlackError::StorageIo(
-            "检测到原件完整性校验不一致，已中止交付，请立即核查原件。".to_string(),
+    let dst_path = place_staged_file_atomically_no_clobber(
+        &staged_out,
+        &canon_export_dir,
+        &desired_name,
+        &readonly_dirs,
+    )?;
+    if dst_path == canon_src {
+        let _ = fs::remove_file(&dst_path);
+        return Err(WeSlackError::InvalidInput(
+            "拒绝覆写原件文件：带水印副本必须另存为新文件。".to_string(),
         ));
     }
 
-    let output_sha256 = sha256_file_hex(&dst_path)?;
+    let source_sha256_after = match sha256_file_hex(&canon_src) {
+        Ok(sha) => sha,
+        Err(e) => {
+            let _ = fs::remove_file(&dst_path);
+            return Err(e);
+        }
+    };
+    if source_sha256_after != source_sha256_before {
+        let _ = fs::remove_file(&dst_path);
+        return Err(WeSlackError::StorageIo(
+            "检测到原件完整性校验不一致，已中止交付并清理导出副本，请立即核查原件。".to_string(),
+        ));
+    }
+
+    let output_sha256 = match sha256_file_hex(&dst_path) {
+        Ok(sha) => sha,
+        Err(e) => {
+            let _ = fs::remove_file(&dst_path);
+            return Err(e);
+        }
+    };
     if output_sha256 == source_sha256_before {
         let _ = fs::remove_file(&dst_path);
         return Err(WeSlackError::StorageIo(
@@ -1014,7 +1234,7 @@ pub fn export_watermarked_deliverable(
     let output_bytes = fs::metadata(&dst_path).map(|m| m.len()).unwrap_or(out_len);
     Ok(WatermarkDeliverableReceipt {
         ok: true,
-        source_path: resolved_src.to_string_lossy().to_string(),
+        source_path: canon_src.to_string_lossy().to_string(),
         output_path: dst_path.to_string_lossy().to_string(),
         export_dir: canon_export_dir.to_string_lossy().to_string(),
         format: ext,
@@ -1359,11 +1579,23 @@ pub fn export_formula_quote_xlsx(
 
     fs::create_dir_all(&export_dir).map_err(|e| {
         WeSlackError::StorageIo(format!(
-            "无法创建导出目录（{}）：{e}",
+            "无法创建导出文件夹（{}）：{e}",
             export_dir.display()
         ))
     })?;
-    let canon_export_dir = fs::canonicalize(&export_dir).unwrap_or(export_dir);
+    let canon_export_dir = fs::canonicalize(&export_dir).map_err(|e| {
+        WeSlackError::StorageIo(format!(
+            "无法解析导出文件夹（{}）：{e}",
+            export_dir.display()
+        ))
+    })?;
+    if is_sensitive_open_path(&canon_export_dir)
+        || has_forbidden_bundle_or_exec_component(&canon_export_dir)
+    {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，导出文件夹无效（禁止指向敏感目录或应用包），请重新选择。".to_string(),
+        ));
+    }
 
     let desired_name = if let Some(explicit) = req.output_filename.as_deref() {
         validate_single_filename(explicit, "xlsx")?
@@ -1372,7 +1604,6 @@ pub fn export_formula_quote_xlsx(
         let stamp = Local::now().format("%Y%m%d_%H%M%S");
         format!("报价单_{safe_customer}_{currency}_{stamp}.xlsx")
     };
-    let dst_path = allocate_unique_export_path(&canon_export_dir, &desired_name, &readonly_dirs)?;
 
     let date_str = Local::now().format("%Y-%m-%d").to_string();
     let title = req
@@ -1631,9 +1862,10 @@ pub fn export_formula_quote_xlsx(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_out = validate_workspace_write_path(
         &canon_export_dir.join(format!(
-            ".weslack-quote-tmp-{}-{nanos}.xlsx",
+            ".weslack-quote-tmp-{}-{nanos}-{seq}.xlsx",
             std::process::id()
         )),
         &readonly_dirs,
@@ -1641,21 +1873,43 @@ pub fn export_formula_quote_xlsx(
     )
     .map_err(WeSlackError::InvalidInput)?;
 
-    if let Err(e) = fs::write(&tmp_out, &zip_bytes) {
-        let _ = fs::remove_file(&tmp_out);
-        return Err(WeSlackError::StorageIo(format!("写入报价单文件失败：{e}")));
+    {
+        use std::io::Write;
+        let mut staged_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_out)
+            .map_err(|e| WeSlackError::StorageIo(format!("创建报价单暂存文件失败：{e}")))?;
+        if let Err(e) = staged_file
+            .write_all(&zip_bytes)
+            .and_then(|_| staged_file.sync_all())
+        {
+            drop(staged_file);
+            let _ = fs::remove_file(&tmp_out);
+            return Err(WeSlackError::StorageIo(format!("写入报价单文件失败：{e}")));
+        }
     }
-    if let Err(e) = fs::rename(&tmp_out, &dst_path) {
-        let _ = fs::remove_file(&tmp_out);
-        return Err(WeSlackError::StorageIo(format!("保存报价单文件失败：{e}")));
-    }
+    let staged_guard = StagedFileGuard(tmp_out);
+    let dst_path = place_staged_file_atomically_no_clobber(
+        &staged_guard.0,
+        &canon_export_dir,
+        &desired_name,
+        &readonly_dirs,
+    )?;
 
     let mut template_used: Option<String> = None;
     if let Some((tpl_path, sha_before, _)) = &template_probe {
-        let sha_after = sha256_file_hex(tpl_path)?;
+        let sha_after = match sha256_file_hex(tpl_path) {
+            Ok(sha) => sha,
+            Err(e) => {
+                let _ = fs::remove_file(&dst_path);
+                return Err(e);
+            }
+        };
         if &sha_after != sha_before {
+            let _ = fs::remove_file(&dst_path);
             return Err(WeSlackError::StorageIo(
-                "检测到报价模板文件校验不一致，已中止交付。".to_string(),
+                "检测到报价模板文件校验不一致，已中止交付并清理导出副本。".to_string(),
             ));
         }
         template_used = Some(tpl_path.to_string_lossy().to_string());
@@ -1720,30 +1974,48 @@ fn has_forbidden_bundle_or_exec_component(canon: &Path) -> bool {
     false
 }
 
-/// 校验并规范化可供访达定位或安全打开的本地路径（Fail-Closed）：
-/// 1. 先 `fs::canonicalize` 展开一切软链后再执行敏感目录、macOS bundle 拦截与白名单根目录检查；
-/// 2. 严禁打开 `.app`/`.workflow`/`.pkg`/`.scptd`/`.sh`/`.command` 等包或可执行目录/文件；
-/// 3. `open_file == true` 仅允许打开配置导出目录自身或该导出目录内的安全白名单交付文件。
+/// 校验并规范化可供访达定位的本地路径（Fail-Closed，零符号链接）：
+/// 1. 统一展开 `~`，拒绝 `..` 与末段符号链接，并逐级校验从规范 `export_dir` 到目标的每一段均零符号链接；
+/// 2. 严格限制仅允许定位已配置的独立导出文件夹自身，或该文件夹内白名单交付文件（`.xlsx`/`.pdf`/`.png`/`.jpg`/`.jpeg`/`.webp`）；
+/// 3. 严禁访问敏感凭据/数据库目录或 `.app`/`.workflow`/`.pkg`/`.scptd`/`.sh` 等包/脚本路径。
 pub fn validate_reveal_or_open_path(
     raw_path: &str,
     configured_export_dir: Option<&str>,
-    open_file: bool,
+    _open_file: bool,
 ) -> Result<PathBuf> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(WeSlackError::InvalidInput(
-            "请指定要打开的本地文件或文件夹路径。".to_string(),
+            "请指定要在访达中定位的本地文件或导出文件夹路径。".to_string(),
         ));
     }
     let fallback_base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let resolved_input = resolve_canonical_safe_path(Path::new(trimmed), &fallback_base);
+    let expanded_input_raw = expand_tilde_lexical(Path::new(trimmed));
+    let expanded_input = if expanded_input_raw.is_absolute() {
+        expanded_input_raw
+    } else {
+        fallback_base.join(expanded_input_raw)
+    };
+    let lex_input = lexical_normalize_no_parent(&expanded_input)?;
 
     let effective_export_raw = configured_export_dir
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("~/Downloads/WeSlack-Exports");
-    let resolved_export =
-        resolve_canonical_safe_path(Path::new(effective_export_raw), &fallback_base);
+    let expanded_export_raw = expand_tilde_lexical(Path::new(effective_export_raw));
+    let expanded_export = if expanded_export_raw.is_absolute() {
+        expanded_export_raw
+    } else {
+        fallback_base.join(expanded_export_raw)
+    };
+    let lex_export = lexical_normalize_no_parent(&expanded_export)?;
+
+    if is_sensitive_open_path(&lex_export) || has_forbidden_bundle_or_exec_component(&lex_export) {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，导出文件夹配置无效（禁止敏感目录或应用包），请重新设置导出文件夹。"
+                .to_string(),
+        ));
+    }
 
     let canon_home = std::env::var("HOME")
         .ok()
@@ -1752,40 +2024,112 @@ pub fn validate_reveal_or_open_path(
         .and_then(|h| fs::canonicalize(Path::new(&h)).ok());
     let canon_tmp = fs::canonicalize(std::env::temp_dir()).ok();
 
-    // 若用户点击「打开导出目录」且目录尚未创建，仅当其严格匹配配置导出目录、非敏感、非 bundle 且在安全根内时自动创建
-    if !resolved_input.exists() {
-        let matches_export = resolved_input == resolved_export;
+    // 若用户点击「打开导出文件夹」且目录尚未创建，仅当其严格匹配配置导出目录、非敏感、非 bundle 且在安全根内时自动创建
+    if fs::symlink_metadata(&lex_export).is_err() && lex_input == lex_export {
+        let resolved_export_probe = resolve_canonical_safe_path(&lex_export, &fallback_base);
         let export_in_safe_root = canon_home
             .as_ref()
-            .map(|h| resolved_export.starts_with(h))
+            .map(|h| resolved_export_probe.starts_with(h))
             .unwrap_or(false)
             || canon_tmp
                 .as_ref()
-                .map(|t| resolved_export.starts_with(t))
+                .map(|t| resolved_export_probe.starts_with(t))
                 .unwrap_or(false);
-        if matches_export
-            && export_in_safe_root
-            && !is_sensitive_open_path(&resolved_export)
-            && !has_forbidden_bundle_or_exec_component(&resolved_export)
+        if export_in_safe_root
+            && !is_sensitive_open_path(&resolved_export_probe)
+            && !has_forbidden_bundle_or_exec_component(&resolved_export_probe)
         {
-            fs::create_dir_all(&resolved_export)
-                .map_err(|e| WeSlackError::StorageIo(format!("创建导出目录失败：{e}")))?;
-        } else {
-            return Err(WeSlackError::InvalidInput(format!(
-                "找不到该文件或文件夹，可能已被移动：{}",
-                resolved_input.display()
-            )));
+            fs::create_dir_all(&lex_export)
+                .map_err(|e| WeSlackError::StorageIo(format!("创建导出文件夹失败：{e}")))?;
         }
     }
 
-    // 必须先对真实目标执行 canonicalize，阻断软链逃逸（如 ~/Desktop/a.txt -> ~/.weslack/config.json 或 /etc/passwd）
-    let canon = fs::canonicalize(&resolved_input).map_err(|_| {
+    let export_lmeta = fs::symlink_metadata(&lex_export).map_err(|_| {
         WeSlackError::InvalidInput(format!(
-            "无法解析目标路径（可能为失效软链接）：{}",
-            resolved_input.display()
+            "尚未找到已配置的导出文件夹，请先在设置中核对：{}",
+            lex_export.display()
         ))
     })?;
+    if export_lmeta.file_type().is_symlink() || !export_lmeta.is_dir() {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，导出文件夹必须是真实本地文件夹，不能是符号链接。".to_string(),
+        ));
+    }
+    let canon_export = fs::canonicalize(&lex_export).map_err(|_| {
+        WeSlackError::InvalidInput(format!(
+            "无法解析导出文件夹路径：{}",
+            lex_export.display()
+        ))
+    })?;
+    if is_sensitive_open_path(&canon_export)
+        || has_forbidden_bundle_or_exec_component(&canon_export)
+    {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，禁止访问密钥、凭据、配置、数据库或应用包目录。".to_string(),
+        ));
+    }
 
+    // 1. 先检查原始输入路径末段：凡符号链接立即拒绝
+    let raw_lmeta = fs::symlink_metadata(&lex_input).map_err(|_| {
+        WeSlackError::InvalidInput(format!(
+            "找不到该文件或文件夹，可能已被移动：{}",
+            lex_input.display()
+        ))
+    })?;
+    if raw_lmeta.file_type().is_symlink() {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，禁止通过符号链接打开或定位文件。".to_string(),
+        ));
+    }
+
+    // 2. 目标必须严格落在配置导出文件夹内（或即导出文件夹自身），剥离前缀后逐段核验零中间符号链接
+    let rel = if let Ok(r) = lex_input.strip_prefix(&canon_export) {
+        r.to_path_buf()
+    } else if let Ok(r) = lex_input.strip_prefix(&lex_export) {
+        r.to_path_buf()
+    } else {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，仅允许定位独立导出文件夹自身或该文件夹内生成的交付文件。".to_string(),
+        ));
+    };
+
+    let mut cursor = canon_export.clone();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cursor.push(seg);
+                let seg_lmeta = fs::symlink_metadata(&cursor).map_err(|_| {
+                    WeSlackError::InvalidInput(format!(
+                        "找不到目标文件或文件夹：{}",
+                        cursor.display()
+                    ))
+                })?;
+                if seg_lmeta.file_type().is_symlink() {
+                    return Err(WeSlackError::InvalidInput(
+                        "出于安全保护，检测到路径中存在符号链接，已拒绝访问。".to_string(),
+                    ));
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(WeSlackError::InvalidInput(
+                    "目标路径包含非法目录片段，已拒绝访问。".to_string(),
+                ));
+            }
+        }
+    }
+
+    let canon = fs::canonicalize(&cursor).map_err(|_| {
+        WeSlackError::InvalidInput(format!(
+            "无法解析目标路径（可能为失效软链接）：{}",
+            cursor.display()
+        ))
+    })?;
+    if canon != cursor || !(canon == canon_export || canon.starts_with(&canon_export)) {
+        return Err(WeSlackError::InvalidInput(
+            "目标路径超出独立导出文件夹范围，已拒绝访问。".to_string(),
+        ));
+    }
     if is_sensitive_open_path(&canon) {
         return Err(WeSlackError::InvalidInput(
             "出于安全保护，禁止访问密钥、凭据、配置或数据库目录与文件。".to_string(),
@@ -1797,89 +2141,105 @@ pub fn validate_reveal_or_open_path(
         ));
     }
 
-    let canon_export = fs::canonicalize(&resolved_export).ok();
-    let default_downloads_export = canon_home
-        .as_ref()
-        .map(|h| h.join("Downloads/WeSlack-Exports"))
-        .and_then(|p| fs::canonicalize(p).ok());
-
-    if open_file {
-        let in_export_dir = canon_export
-            .as_ref()
-            .map(|e| canon.starts_with(e))
-            .unwrap_or(false)
-            || default_downloads_export
-                .as_ref()
-                .map(|e| canon.starts_with(e))
-                .unwrap_or(false);
-
-        if canon.is_dir() {
-            let is_exact_export_dir = canon_export
-                .as_ref()
-                .map(|e| canon == *e)
-                .unwrap_or(false)
-                || default_downloads_export
-                    .as_ref()
-                    .map(|e| canon == *e)
-                    .unwrap_or(false);
-            if !is_exact_export_dir {
-                return Err(WeSlackError::InvalidInput(
-                    "直接打开目录仅限于已配置的独立导出目录，请先在设置中确认导出目录。".to_string(),
-                ));
-            }
-            return Ok(canon);
-        }
-
-        if !canon.is_file() {
-            return Err(WeSlackError::InvalidInput(
-                "仅支持打开普通交付文件或配置导出目录。".to_string(),
-            ));
-        }
-        if !in_export_dir {
-            return Err(WeSlackError::InvalidInput(
-                "出于安全保护，直接打开文件仅限独立导出目录内生成的交付副本。".to_string(),
-            ));
-        }
-        let ext = canon
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        if !SAFE_OPEN_FILE_EXTS.contains(&ext.as_str()) {
-            return Err(WeSlackError::InvalidInput(
-                "出于安全保护，仅支持直接打开表格、PDF、图片或纯文本交付文件，其他类型请改用「在访达中显示」。"
-                    .to_string(),
-            ));
-        }
-        return Ok(canon);
-    }
-
-    // open_file == false（`open -R` 仅在访达选中定位）：允许位于配置导出目录或用户主目录内（已过滤敏感目录与 bundle）
-    let in_allowed_reveal_root = canon_export
-        .as_ref()
-        .map(|e| canon == *e || canon.starts_with(e))
-        .unwrap_or(false)
-        || canon_home
-            .as_ref()
-            .map(|h| canon == *h || canon.starts_with(h))
-            .unwrap_or(false);
-    if !in_allowed_reveal_root {
+    let final_lmeta = fs::symlink_metadata(&canon).map_err(|e| {
+        WeSlackError::InvalidInput(format!("核验目标文件状态失败：{e}"))
+    })?;
+    if final_lmeta.file_type().is_symlink() {
         return Err(WeSlackError::InvalidInput(
-            "仅允许在访达中定位当前用户主目录或导出目录内的文件。".to_string(),
+            "出于安全保护，禁止通过符号链接打开或定位文件。".to_string(),
         ));
     }
 
+    if canon == canon_export && final_lmeta.is_dir() {
+        return Ok(canon);
+    }
+
+    if !final_lmeta.is_file() {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，仅支持定位独立导出文件夹自身或该文件夹内的普通交付文件。".to_string(),
+        ));
+    }
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !SAFE_OPEN_FILE_EXTS.contains(&ext.as_str()) {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，仅支持定位导出文件夹内的报价表格（.xlsx）、PDF 或图片（PNG/JPG/WebP）交付文件。"
+                .to_string(),
+        ));
+    }
     Ok(canon)
 }
 
-/// RPC 版「在访达中显示 / 打开导出文件或目录」（兼容桌面与本地浏览器预览，测试环境 `WESLACK_NO_OSASCRIPT=1` 静默跳过弹窗）。
-pub fn open_export_path(store: &HybridStore, raw_path: &str, open_file: bool) -> Result<Value> {
-    let settings = store.load_settings().ok();
-    let export_cfg = settings
-        .as_ref()
-        .map(|s| s.export_output_dir.as_str())
-        .filter(|s| !s.trim().is_empty());
-    let canon = validate_reveal_or_open_path(raw_path, export_cfg, open_file)?;
+/// 在调用访达前立即执行 TOCTOU 防护：再次校验 `symlink_metadata`、重规范化路径，并以 `O_NOFOLLOW` 打开核对 `(dev, ino)` 与文件类型。
+fn open_nofollow_and_verify_identity(canon: &Path, expect_dir: bool) -> Result<fs::File> {
+    let lmeta = fs::symlink_metadata(canon).map_err(|e| {
+        WeSlackError::InvalidInput(format!("目标路径状态核验失败：{e}"))
+    })?;
+    if lmeta.file_type().is_symlink() {
+        return Err(WeSlackError::InvalidInput(
+            "检测到目标路径在打开前被替换为符号链接，已中止操作。".to_string(),
+        ));
+    }
+    let recanon = fs::canonicalize(canon).map_err(|e| {
+        WeSlackError::InvalidInput(format!("目标路径复核失败：{e}"))
+    })?;
+    if recanon != canon {
+        return Err(WeSlackError::InvalidInput(
+            "检测到目标路径在打开前发生变化，已中止操作。".to_string(),
+        ));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let file = opts.open(canon).map_err(|e| {
+        WeSlackError::InvalidInput(format!(
+            "拒绝定位该路径（可能为符号链接或无权读取）：{e}"
+        ))
+    })?;
+    let fmeta = file.metadata().map_err(|e| {
+        WeSlackError::StorageIo(format!("读取目标文件描述符元数据失败：{e}"))
+    })?;
+    if expect_dir {
+        if !fmeta.is_dir() {
+            return Err(WeSlackError::InvalidInput(
+                "目标文件夹在打开前类型发生变化，已中止操作。".to_string(),
+            ));
+        }
+    } else if !fmeta.is_file() {
+        return Err(WeSlackError::InvalidInput(
+            "目标文件在打开前类型发生变化，已中止操作。".to_string(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(WeSlackError::InvalidInput(
+                "检测到目标文件在打开前被替换，已中止操作。".to_string(),
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// 供 Tauri `reveal_in_finder` 与本地 RPC `open_export_path` 共用的安全访达定位入口：
+/// 统一展开 `~`、阻断一切符号链接、执行 `O_NOFOLLOW` + `(dev, ino)` 复核，并一律使用 `/usr/bin/open -R -- <canonical>` 仅在访达中高亮显示（永不执行文件）。
+pub fn reveal_validated_export_path_native(
+    raw_path: &str,
+    configured_export_dir: Option<&str>,
+    open_file: bool,
+) -> Result<(PathBuf, bool)> {
+    let canon = validate_reveal_or_open_path(raw_path, configured_export_dir, open_file)?;
+    let expect_dir = canon.is_dir();
+    let _pinned_fd = open_nofollow_and_verify_identity(&canon, expect_dir)?;
 
     let skip_native = std::env::var("WESLACK_NO_OSASCRIPT")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1888,27 +2248,41 @@ pub fn open_export_path(store: &HybridStore, raw_path: &str, open_file: bool) ->
 
     #[cfg(target_os = "macos")]
     if !skip_native {
-        let status = if open_file {
-            Command::new("open").arg(&canon).status()
-        } else {
-            Command::new("open").args(["-R"]).arg(&canon).status()
-        };
-        if let Ok(st) = status {
-            native_opened = st.success();
+        let status = Command::new("/usr/bin/open")
+            .args(["-R", "--"])
+            .arg(&canon)
+            .status()
+            .map_err(|e| WeSlackError::StorageIo(format!("无法在访达中定位路径：{e}")))?;
+        if !status.success() {
+            return Err(WeSlackError::StorageIo(
+                "访达定位该位置失败，请确认文件或文件夹未被移动。".to_string(),
+            ));
         }
+        native_opened = true;
     }
+
+    Ok((canon, native_opened))
+}
+
+/// RPC 版「在访达中定位导出文件或导出文件夹」（兼容桌面与本地浏览器预览，测试环境 `WESLACK_NO_OSASCRIPT=1` 静默跳过弹窗）。
+pub fn open_export_path(store: &HybridStore, raw_path: &str, open_file: bool) -> Result<Value> {
+    let settings = store.load_settings().ok();
+    let export_cfg = settings
+        .as_ref()
+        .map(|s| s.export_output_dir.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let (canon, native_opened) =
+        reveal_validated_export_path_native(raw_path, export_cfg, open_file)?;
 
     Ok(json!({
         "ok": true,
         "path": canon.to_string_lossy().to_string(),
-        "open_file": open_file,
+        "open_file": false,
         "native_opened": native_opened,
-        "hint": if open_file && canon.is_file() {
-            "已使用默认应用打开该文件"
-        } else if open_file && canon.is_dir() {
-            "已在访达中打开导出目录"
+        "hint": if canon.is_dir() {
+            "已在访达中定位导出文件夹"
         } else {
-            "已在访达中选中该文件"
+            "已在访达中选中该文件，可直接预览或拖入微信"
         }
     }))
 }

@@ -745,4 +745,289 @@ fn open_export_path_blocks_symlinks_to_secrets_macos_bundles_and_non_export_dirs
         &json!({ "path": db_path.to_string_lossy(), "open_file": false }),
     );
     assert_eq!(db_res["ok"], json!(false));
+
+    // 7. Non-deliverable regular files (.txt/.csv) inside export_dir MUST be blocked
+    let plain_txt = export_dir.join("note.txt");
+    fs::write(&plain_txt, b"plain").unwrap();
+    assert!(
+        validate_reveal_or_open_path(&plain_txt.to_string_lossy(), Some(&export_str), false)
+            .is_err(),
+        ".txt inside export_dir MUST be rejected by deliverable extension allowlist"
+    );
+
+    // 8. Final symlink & intermediate directory symlink inside export_dir MUST be rejected even when pointing to valid .xlsx inside export_dir!
+    #[cfg(unix)]
+    {
+        let sym_to_valid = export_dir.join("alias-quote.xlsx");
+        std::os::unix::fs::symlink(&ok_xlsx, &sym_to_valid).unwrap();
+        assert!(
+            validate_reveal_or_open_path(&sym_to_valid.to_string_lossy(), Some(&export_str), false)
+                .is_err(),
+            "final symlink inside export_dir MUST be rejected"
+        );
+        assert!(
+            dispatch_rpc(
+                &db_path,
+                "open_export_path",
+                &json!({ "path": sym_to_valid.to_string_lossy(), "open_file": false })
+            )["ok"]
+                == json!(false),
+            "open_export_path MUST reject final symlink"
+        );
+
+        let real_sub = export_dir.join("real-sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let nested_xlsx = real_sub.join("nested.xlsx");
+        fs::write(&nested_xlsx, b"nested").unwrap();
+        assert!(
+            validate_reveal_or_open_path(&nested_xlsx.to_string_lossy(), Some(&export_str), false)
+                .is_ok(),
+            "regular deliverable inside real subdirectory of export_dir should succeed"
+        );
+
+        let link_sub = export_dir.join("link-sub");
+        std::os::unix::fs::symlink(&real_sub, &link_sub).unwrap();
+        let via_link_sub = link_sub.join("nested.xlsx");
+        assert!(
+            validate_reveal_or_open_path(&via_link_sub.to_string_lossy(), Some(&export_str), false)
+                .is_err(),
+            "intermediate symlink directory inside export_dir MUST be rejected"
+        );
+    }
+
+    // 9. ParentDir (`..`) component in raw_path MUST be rejected
+    let dotdot_path = format!("{}/sub/../quote.xlsx", export_dir.display());
+    assert!(
+        validate_reveal_or_open_path(&dotdot_path, Some(&export_str), false).is_err(),
+        "path with `..` MUST be rejected"
+    );
+}
+
+#[test]
+fn round2_hardening_rejects_sensitive_dirs_bidi_ext_mismatch_and_handles_bracket_names_atomically() {
+    let Some(magick_bin) = find_bin("magick") else {
+        panic!("test requires local ImageMagick `magick` binary");
+    };
+    let tmp = TempDirGuard::new("r2-hardening");
+    let (db_path, catalog_dir, _template_dir, export_dir) = setup_store_with_dirs(&tmp.dir);
+
+    // 1. P2-4: Source filename with ImageMagick selector/operator syntax `[0](final)%100@v2.png`
+    //    must be staged to safe ASCII temp copy without crashing or mutating original!
+    let weird_src = catalog_dir.join("drawing[0](final)%100@v2.png");
+    let st = Command::new(&magick_bin)
+        .args(["-size", "480x320", "xc:#ffffff", &weird_src.to_string_lossy()])
+        .status()
+        .expect("seed weird png");
+    assert!(st.success());
+    let weird_before = sha256_file_hex(&weird_src).unwrap();
+
+    let weird_resp = dispatch_rpc(
+        &db_path,
+        "export_watermarked_deliverable",
+        &json!({
+            "source_path": weird_src.to_string_lossy(),
+            "recipient_label": "方括号客户",
+            "output_filename": "bracket_test"
+        }),
+    );
+    assert_eq!(
+        weird_resp["ok"],
+        json!(true),
+        "filename with [0](final)%100@v2 must succeed safely: {weird_resp}"
+    );
+    let out1 = PathBuf::from(weird_resp["data"]["output_path"].as_str().unwrap());
+    assert!(out1.to_string_lossy().ends_with("bracket_test.png"));
+    assert_eq!(sha256_file_hex(&weird_src).unwrap(), weird_before);
+
+    // 2. P2-2: Atomic no-clobber placement appends `_2`, `_3` without overwriting previous deliverable
+    let out1_sha = sha256_file_hex(&out1).unwrap();
+    let second_resp = dispatch_rpc(
+        &db_path,
+        "export_watermarked_deliverable",
+        &json!({
+            "source_path": weird_src.to_string_lossy(),
+            "recipient_label": "第二位客户",
+            "output_filename": "bracket_test.png"
+        }),
+    );
+    assert_eq!(second_resp["ok"], json!(true));
+    let out2 = PathBuf::from(second_resp["data"]["output_path"].as_str().unwrap());
+    assert!(
+        out2.to_string_lossy().ends_with("bracket_test_2.png"),
+        "second atomic export must suffix _2, got: {}",
+        out2.display()
+    );
+    assert_eq!(
+        sha256_file_hex(&out1).unwrap(),
+        out1_sha,
+        "first deliverable MUST never be overwritten"
+    );
+
+    // 3. P2-7: Control chars, bidi overrides, and mismatched extensions MUST be rejected
+    for bad_name in [
+        "line\nbreak.png",
+        "tab\tchar.png",
+        "bidi\u{202E}gnp.png",
+        "lri\u{2066}name.png",
+        "rlm\u{200F}name.png",
+        "mislabeled.jpg",
+        "mislabeled.pdf",
+        "script.sh",
+    ] {
+        let res = dispatch_rpc(
+            &db_path,
+            "export_watermarked_deliverable",
+            &json!({
+                "source_path": weird_src.to_string_lossy(),
+                "recipient_label": "客户测试",
+                "output_filename": bad_name
+            }),
+        );
+        assert_eq!(
+            res["ok"],
+            json!(false),
+            "bad output_filename `{bad_name:?}` MUST be rejected"
+        );
+    }
+
+    // Quote export also rejects bidi / control / mismatched extension
+    for bad_xlsx in ["bad\nquote.xlsx", "bidi\u{202E}xslx.xlsx", "wrong.pdf"] {
+        let res = dispatch_rpc(
+            &db_path,
+            "export_formula_quote_xlsx",
+            &json!({
+                "customer_name": "测试客户",
+                "output_filename": bad_xlsx,
+                "items": [{ "name": "零件", "qty": 2, "unit_price": 10 }]
+            }),
+        );
+        assert_eq!(
+            res["ok"],
+            json!(false),
+            "bad quote output_filename `{bad_xlsx:?}` MUST be rejected"
+        );
+    }
+
+    // 4. P2-3: Sensitive or bundle `source_path` MUST be rejected
+    let secret_dir = tmp.dir.join(".weslack");
+    fs::create_dir_all(&secret_dir).unwrap();
+    let secret_png = secret_dir.join("leak.png");
+    fs::copy(&weird_src, &secret_png).unwrap();
+    let secret_src_res = dispatch_rpc(
+        &db_path,
+        "export_watermarked_deliverable",
+        &json!({
+            "source_path": secret_png.to_string_lossy(),
+            "recipient_label": "客户"
+        }),
+    );
+    assert_eq!(
+        secret_src_res["ok"],
+        json!(false),
+        "sensitive .weslack source_path MUST be rejected"
+    );
+
+    let bundle_dir = tmp.dir.join("Fake.app/Contents");
+    fs::create_dir_all(&bundle_dir).unwrap();
+    let bundle_png = bundle_dir.join("icon.png");
+    fs::copy(&weird_src, &bundle_png).unwrap();
+    let bundle_src_res = dispatch_rpc(
+        &db_path,
+        "export_watermarked_deliverable",
+        &json!({
+            "source_path": bundle_png.to_string_lossy(),
+            "recipient_label": "客户"
+        }),
+    );
+    assert_eq!(
+        bundle_src_res["ok"],
+        json!(false),
+        "bundle .app source_path MUST be rejected"
+    );
+
+    // 5. P2-3: Sensitive or bundle or symlink `export_output_dir` MUST be rejected
+    let ssh_export = tmp.dir.join(".ssh");
+    fs::create_dir_all(&ssh_export).unwrap();
+    {
+        let store = HybridStore::open(&db_path).unwrap();
+        let mut s = store.load_settings().unwrap();
+        s.export_output_dir = ssh_export.to_string_lossy().to_string();
+        store.save_settings(&s).unwrap();
+    }
+    let bad_wm_export = dispatch_rpc(
+        &db_path,
+        "export_watermarked_deliverable",
+        &json!({
+            "source_path": weird_src.to_string_lossy(),
+            "recipient_label": "客户"
+        }),
+    );
+    assert_eq!(
+        bad_wm_export["ok"],
+        json!(false),
+        "sensitive .ssh export_dir MUST be rejected in watermark"
+    );
+    let bad_quote_export = dispatch_rpc(
+        &db_path,
+        "export_formula_quote_xlsx",
+        &json!({
+            "customer_name": "客户",
+            "items": [{ "name": "零件", "qty": 1, "unit_price": 10 }]
+        }),
+    );
+    assert_eq!(
+        bad_quote_export["ok"],
+        json!(false),
+        "sensitive .ssh export_dir MUST be rejected in quote export"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_export = tmp.dir.join("export-symlink");
+        std::os::unix::fs::symlink(&export_dir, &sym_export).unwrap();
+        let store = HybridStore::open(&db_path).unwrap();
+        let mut s = store.load_settings().unwrap();
+        s.export_output_dir = sym_export.to_string_lossy().to_string();
+        store.save_settings(&s).unwrap();
+        drop(store);
+
+        let sym_exp_res = dispatch_rpc(
+            &db_path,
+            "export_formula_quote_xlsx",
+            &json!({
+                "customer_name": "客户",
+                "items": [{ "name": "零件", "qty": 1, "unit_price": 10 }]
+            }),
+        );
+        assert_eq!(
+            sym_exp_res["ok"],
+            json!(false),
+            "symlink export_output_dir MUST be rejected"
+        );
+    }
+
+    // 6. P1-1: Verify `python3 -I` ignores CWD poison modules and PYTHONPATH
+    if let Some(python_bin) = find_bin("python3") {
+        let poison_dir = tmp.dir.join("poison-cwd");
+        fs::create_dir_all(&poison_dir).unwrap();
+        fs::write(
+            poison_dir.join("weslack_poison_mod.py"),
+            "raise RuntimeError('should never be imported')\n",
+        )
+        .unwrap();
+        let isolated = Command::new(&python_bin)
+            .current_dir(&poison_dir)
+            .env("PYTHONPATH", &poison_dir)
+            .args([
+                "-I",
+                "-c",
+                "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('weslack_poison_mod') is None else 1)",
+            ])
+            .status()
+            .expect("run python3 -I probe");
+        assert!(
+            isolated.success(),
+            "python3 -I MUST exclude CWD and PYTHONPATH from sys.path"
+        );
+    }
 }

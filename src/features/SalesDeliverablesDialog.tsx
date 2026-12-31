@@ -10,7 +10,7 @@ import {
   type ReactElement,
   type RefObject,
 } from "react";
-import { IconAlert, IconCheck, IconClose, IconFile, IconFolder } from "../components/Icons";
+import { IconAlert, IconCheck, IconClose, IconFolder } from "../components/Icons";
 import { callBackendRpc, pickDeliverableFile, revealInFinder } from "../lib/bridge";
 import type { AppSettings, WatermarkDeliverableReceipt } from "../types";
 import { FormulaQuoteExportPanel } from "./FormulaQuoteExportPanel";
@@ -61,11 +61,14 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
   });
   const [wmSubmitted, setWmSubmitted] = useState<boolean>(false);
   const [wmBusy, setWmBusy] = useState<boolean>(false);
+  const [pickingSource, setPickingSource] = useState<boolean>(false);
   const [wmError, setWmError] = useState<string | null>(null);
   const [wmReceipt, setWmReceipt] = useState<WatermarkDeliverableReceipt | null>(null);
+  const [wmCompletedAt, setWmCompletedAt] = useState<string>("");
 
   const wasOpenRef = useRef<boolean>(false);
   const wmInFlightRef = useRef<boolean>(false);
+  const pickingSourceRef = useRef<boolean>(false);
   const wmTabRef = useRef<HTMLButtonElement | null>(null);
   const quoteTabRef = useRef<HTMLButtonElement | null>(null);
   const srcInputRef = useRef<HTMLInputElement | null>(null);
@@ -102,7 +105,9 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
   };
 
   const handlePickSourceFile = async () => {
-    if (wmInFlightRef.current) return;
+    if (pickingSourceRef.current || wmInFlightRef.current) return;
+    pickingSourceRef.current = true;
+    setPickingSource(true);
     setWmError(null);
     try {
       const res = await pickDeliverableFile("选择要加水印的图片或 PDF 原件（绝不改动原件）");
@@ -124,12 +129,15 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
     } catch (err) {
       console.error("[SalesDeliverablesDialog] pickDeliverableFile failed:", err);
       setWmError("打开文件选择窗口时发生意外中断，请重试或直接粘贴原件路径。");
+    } finally {
+      pickingSourceRef.current = false;
+      setPickingSource(false);
     }
   };
 
   const handleRunWatermark = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (wmInFlightRef.current) return;
+    if (wmInFlightRef.current || pickingSourceRef.current) return;
     setWmSubmitted(true);
     setWmError(null);
     const cleanSrc = sourcePath.trim();
@@ -154,15 +162,16 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
       );
       if (!res.ok) {
         setWmError(
-          `${res.error.message} ${res.error.hint || "请核对文件路径和导出目录后重试。"}`,
+          `${res.error.message} ${res.error.hint || "请核对文件路径和导出文件夹后重试。"}`,
         );
         return;
       }
       setWmReceipt(res.data);
-      onNotify?.("已生成带水印副本（原件完好未改动），可打开预览或拖入微信。");
+      setWmCompletedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+      onNotify?.("已生成带水印副本（原件完好未改动），可在访达中定位后预览或拖入微信。");
     } catch (err) {
       console.error("[SalesDeliverablesDialog] export_watermarked_deliverable failed:", err);
-      setWmError("生成带水印副本时发生意外中断，请检查原件路径与导出目录后重试。");
+      setWmError("生成带水印副本时发生意外中断，请检查原件路径与导出文件夹后重试。");
     } finally {
       wmInFlightRef.current = false;
       setWmBusy(false);
@@ -174,17 +183,24 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
       try {
         const res = await revealInFinder(targetPath, openFile);
         if (!res.ok) {
-          onNotify?.(res.error || "未能打开目标位置，请先在设置中核对导出目录后重试。");
+          onNotify?.(res.error || "未能打开目标位置，请先在设置中核对导出文件夹后重试。");
           return;
         }
-        onNotify?.(res.hint || (openFile ? "已用默认应用打开文件" : "已在访达中定位该文件"));
+        onNotify?.(res.hint || "已在访达中定位该文件，可直接预览或拖入微信");
       } catch (err) {
         console.error("[SalesDeliverablesDialog] revealInFinder failed:", err);
-        onNotify?.("打开目标位置失败，请核对导出目录后重试。");
+        onNotify?.("定位目标文件失败，请核对导出文件夹后重试。");
       }
     },
     [onNotify],
   );
+
+  const originalVerified =
+    wmReceipt !== null &&
+    Boolean(wmReceipt.original_untouched) &&
+    wmReceipt.source_unchanged !== false &&
+    Boolean(wmReceipt.source_sha256_before) &&
+    wmReceipt.source_sha256_before === wmReceipt.source_sha256_after;
 
   return (
     <dialog
@@ -242,7 +258,7 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
               data-testid="deliverables-tab-quote"
               onClick={() => setActiveTab("quote")}
             >
-              公式报价单
+              自动算价 Excel 报价单
             </button>
           </div>
 
@@ -257,7 +273,7 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
             data-testid="watermark-panel"
           >
               <p className="field-hint">
-                给图纸、截图或报价文档印上客户专属水印；原件绝对只读不改，新副本只保存到导出目录（
+                给图纸、截图或报价文档印上客户专属水印；原件绝对只读不改，新副本只保存到导出文件夹（
                 <span className="mono">{exportDirLabel}</span>）。
               </p>
 
@@ -280,17 +296,18 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
                     onChange={(e) => {
                       setSourcePath(e.target.value);
                       setWmError(null);
+                      setWmReceipt(null);
                     }}
                   />
                   <button
                     type="button"
                     className="btn btn-compact"
                     data-testid="watermark-pick-file-btn"
-                    disabled={wmBusy}
+                    disabled={pickingSource || wmBusy}
                     onClick={() => void handlePickSourceFile()}
                   >
                     <IconFolder size={16} />
-                    <span>选择图片或文档</span>
+                    <span>{pickingSource ? "选择中…" : "选择图片或文档"}</span>
                   </button>
                 </div>
                 {showSrcError && (
@@ -303,7 +320,7 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
 
               <div className="field-group">
                 <label htmlFor={recipientInputId} className="field-label">
-                  第二步：发给哪位客户（客户姓名 / 手机号，将斜铺印在画面中央）
+                  第二步：发给哪位客户（客户姓名或手机号，水印文字会轻柔铺满整页画面）
                 </label>
                 <input
                   ref={recipientInputRef}
@@ -320,6 +337,7 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
                   onChange={(e) => {
                     setRecipientLabel(e.target.value);
                     setWmError(null);
+                    setWmReceipt(null);
                   }}
                 />
                 {showRecipientError && (
@@ -345,7 +363,7 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
                   type="submit"
                   className="btn btn-primary"
                   data-testid="watermark-submit-btn"
-                  disabled={wmBusy}
+                  disabled={wmBusy || pickingSource}
                 >
                   <IconCheck size={16} />
                   <span>{wmBusy ? "正在生成水印副本…" : "生成带水印副本"}</span>
@@ -354,19 +372,34 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
 
               {wmReceipt && (
                 <section
-                  className="status-banner status-banner-success"
-                  aria-live="polite"
+                  className={
+                    originalVerified
+                      ? "status-banner status-banner-success"
+                      : "status-banner status-banner-error"
+                  }
+                  role={originalVerified ? "status" : "alert"}
+                  aria-live={originalVerified ? "polite" : undefined}
                   data-testid="watermark-result-card"
                 >
                   <div className="banner-title-row">
-                    <IconCheck size={16} />
-                    <span>原件完好未改动 · 已保存到导出目录</span>
+                    {originalVerified ? <IconCheck size={16} /> : <IconAlert size={16} />}
+                    <span>
+                      {originalVerified
+                        ? "原件完好未改动 · 已保存到导出文件夹"
+                        : "原件完好检查未通过 · 发送前请先核对文件"}
+                    </span>
                   </div>
-                  <p className="body-copy">
-                    已保存副本，可打开预览或拖入微信 · 水印：{wmReceipt.watermark_text}（
-                    {wmReceipt.format.toUpperCase()} · {formatFileSize(wmReceipt.output_bytes)}
-                    {wmReceipt.pages ? ` · 共 ${wmReceipt.pages} 页` : ""}）
-                  </p>
+                  {originalVerified ? (
+                    <p className="body-copy">
+                      原件完好检查：已通过，未对原文件做任何修改。水印文字：{wmReceipt.watermark_text}
+                      （{wmReceipt.format.toUpperCase()} · {formatFileSize(wmReceipt.output_bytes)}
+                      {wmReceipt.pages ? ` · 共 ${wmReceipt.pages} 页` : ""}）
+                    </p>
+                  ) : (
+                    <p className="body-copy">
+                      系统未能确认原文件在处理前后完全一致，请先在访达中检查原件与导出副本内容，确认无误后再发送给客户。
+                    </p>
+                  )}
                   <p className="muted-copy mono">{wmReceipt.output_path}</p>
                   <div className="deliverable-actions">
                     <button
@@ -376,24 +409,20 @@ export const SalesDeliverablesDialog = memo(function SalesDeliverablesDialog({
                       onClick={() => void handleRevealOrOpen(wmReceipt.output_path, false)}
                     >
                       <IconFolder size={16} />
-                      <span>在访达中显示</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-compact"
-                      data-testid="watermark-open-btn"
-                      onClick={() => void handleRevealOrOpen(wmReceipt.output_path, true)}
-                    >
-                      <IconFile size={16} />
-                      <span>打开文件预览</span>
+                      <span>在访达中显示文件</span>
                     </button>
                   </div>
                   <details className="raw-details">
-                    <summary className="raw-summary">查看原件未改动核验摘要</summary>
-                    <span className="muted-copy mono">
-                      原件处理前指纹：{wmReceipt.source_sha256_before.slice(0, 16)}… · 处理后指纹：
-                      {wmReceipt.source_sha256_after.slice(0, 16)}…（前后完全一致）
-                    </span>
+                    <summary className="raw-summary">查看保存位置与导出信息</summary>
+                    <p className="muted-copy">
+                      原件完好状态：
+                      {originalVerified
+                        ? "已通过核对，原文件未被修改"
+                        : "未通过自动核对，请人工核对原件与副本"}
+                      {wmCompletedAt ? ` · 导出时间：${wmCompletedAt}` : ""}
+                      {wmReceipt.pages ? ` · 共 ${wmReceipt.pages} 页` : " · 单页图片"}
+                    </p>
+                    <p className="muted-copy mono">保存位置：{wmReceipt.output_path}</p>
                   </details>
                 </section>
               )}

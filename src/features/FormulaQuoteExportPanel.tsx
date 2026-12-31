@@ -12,7 +12,6 @@ import {
   IconAlert,
   IconCheck,
   IconChevronDown,
-  IconFile,
   IconFolder,
   IconPlus,
   IconTrash,
@@ -130,10 +129,12 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
     const nextId = `row-${nextRowIdRef.current}`;
     nextRowIdRef.current += 1;
     setRows((prev) => [...prev, createEmptyRow(nextId)]);
+    setQuoteReceipt(null);
   };
 
   const handleRemoveRow = (id: string) => {
     setRows((prev) => (prev.length <= 1 ? prev : prev.filter((r) => r.id !== id)));
+    setQuoteReceipt(null);
   };
 
   const handleUpdateRow = (
@@ -142,6 +143,8 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
     value: string,
   ) => {
     setRows((prev) => prev.map((r) => (r.id === id ? { ...r, [field]: value } : r)));
+    setQuoteError(null);
+    setQuoteReceipt(null);
   };
 
   const handleExportQuote = async (e: FormEvent<HTMLFormElement>) => {
@@ -193,15 +196,15 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
       });
       if (!res.ok) {
         setQuoteError(
-          `${res.error.message} ${res.error.hint || "请核对客户信息与导出目录后重试。"}`,
+          `${res.error.message} ${res.error.hint || "请核对客户信息与导出文件夹后重试。"}`,
         );
         return;
       }
       setQuoteReceipt(res.data);
-      onNotify?.("公式报价单已保存到导出目录，可打开预览或拖入微信。");
+      onNotify?.("自动算价 Excel 报价单已保存到导出文件夹，可在访达中定位后预览或拖入微信。");
     } catch (err) {
       console.error("[FormulaQuoteExportPanel] export_formula_quote_xlsx failed:", err);
-      setQuoteError("生成 Excel 报价单时发生意外中断，请检查明细数字与导出目录后重试。");
+      setQuoteError("生成 Excel 报价单时发生意外中断，请检查明细数字与导出文件夹后重试。");
     } finally {
       quoteInFlightRef.current = false;
       setQuoteBusy(false);
@@ -219,9 +222,9 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
       onSubmit={handleExportQuote}
       data-testid="formula-quote-panel"
     >
-      <h3 className="visually-hidden">一键生成公式报价单</h3>
+      <h3 className="visually-hidden">一键生成自动算价 Excel 报价单</h3>
       <p className="field-hint">
-        生成的 Excel 报价单内置实时可算公式（数量×单价、自动汇总、税额与汇率折算），只保存到导出目录（
+        生成的自动算价 Excel 报价单，打开 Excel 修改数量或单价会自动重算（含小计、税额与汇率换算），只保存到导出文件夹（
         <span className="mono">{exportDirLabel}</span>）。
       </p>
 
@@ -244,6 +247,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             onChange={(e) => {
               setCustomerName(e.target.value);
               setQuoteError(null);
+              setQuoteReceipt(null);
             }}
           />
           {showCustomerError && (
@@ -263,7 +267,10 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
               id={currencySelectId}
               className="select-control"
               value={currency}
-              onChange={(e) => setCurrency(e.target.value as "CNY" | "USD" | "EUR")}
+              onChange={(e) => {
+                setCurrency(e.target.value as "CNY" | "USD" | "EUR");
+                setQuoteReceipt(null);
+              }}
             >
               <option value="CNY">人民币（CNY）</option>
               <option value="USD">美元（USD）</option>
@@ -288,7 +295,10 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             className="text-input mono"
             placeholder="例如 7.25"
             value={fxRateDraft}
-            onChange={(e) => setFxRateDraft(e.target.value)}
+            onChange={(e) => {
+              setFxRateDraft(e.target.value);
+              setQuoteReceipt(null);
+            }}
           />
         </div>
 
@@ -305,7 +315,10 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
             className="text-input mono"
             placeholder="0"
             value={taxPercentDraft}
-            onChange={(e) => setTaxPercentDraft(e.target.value)}
+            onChange={(e) => {
+              setTaxPercentDraft(e.target.value);
+              setQuoteReceipt(null);
+            }}
           />
         </div>
       </div>
@@ -402,11 +415,14 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
           className="text-input"
           placeholder="例如：报价有效期 15 天，款到后 7 个工作日发货"
           value={quoteNotes}
-          onChange={(e) => setQuoteNotes(e.target.value)}
+          onChange={(e) => {
+            setQuoteNotes(e.target.value);
+            setQuoteReceipt(null);
+          }}
         />
       </div>
 
-      <div className="quote-summary-strip" aria-live="polite">
+      <div className="quote-summary-strip">
         <span className="field-label">
           实时试算合计：{currency} {formatMoney(quotePreview.grand)}
         </span>
@@ -435,43 +451,35 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
           disabled={quoteBusy}
         >
           <IconCheck size={16} />
-          <span>{quoteBusy ? "正在生成 Excel 报价单…" : "一键生成 Excel 报价单"}</span>
+          <span>{quoteBusy ? "正在生成 Excel 报价单…" : "一键生成自动算价 Excel 报价单"}</span>
         </button>
       </div>
 
       {quoteReceipt && (
         <section
           className="status-banner status-banner-success"
+          role="status"
           aria-live="polite"
           data-testid="quote-result-card"
         >
           <div className="banner-title-row">
             <IconCheck size={16} />
-            <span>含自动汇总公式 · 已保存到导出目录</span>
+            <span>已保存到导出文件夹 · 打开 Excel 修改数量或单价会自动重算</span>
           </div>
           <p className="body-copy">
-            已保存副本，可打开预览或拖入微信 · {quoteReceipt.customer_name} · 共{" "}
+            已保存副本，可在访达中定位后预览或拖入微信 · {quoteReceipt.customer_name} · 共{" "}
             {quoteReceipt.item_count} 项产品 · 合计 {quoteReceipt.currency}{" "}
             {formatMoney(quoteReceipt.grand_total)}
             {quoteReceipt.converted_currency && quoteReceipt.converted_total != null
               ? `（折合 ${quoteReceipt.converted_currency} ${formatMoney(quoteReceipt.converted_total)}）`
               : ""}
-            · 内含 {quoteReceipt.formula_count} 条实时公式
+            · 已内置 {quoteReceipt.formula_count} 处自动汇总
           </p>
           {quoteReceipt.template_used && (
-            <p className="muted-copy">已只读参考模板夹命名，原模板完好未改动。</p>
+            <p className="muted-copy">已只读参考模板文件夹命名，原模板完好未改动。</p>
           )}
           <p className="muted-copy mono">{quoteReceipt.output_path}</p>
           <div className="deliverable-actions">
-            <button
-              type="button"
-              className="btn btn-compact"
-              data-testid="quote-open-file-btn"
-              onClick={() => void onRevealOrOpen(quoteReceipt.output_path, true)}
-            >
-              <IconFile size={16} />
-              <span>打开报价单</span>
-            </button>
             <button
               type="button"
               className="btn btn-compact"
@@ -479,7 +487,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
               onClick={() => void onRevealOrOpen(quoteReceipt.output_path, false)}
             >
               <IconFolder size={16} />
-              <span>在访达中显示</span>
+              <span>在访达中显示报价单</span>
             </button>
           </div>
         </section>

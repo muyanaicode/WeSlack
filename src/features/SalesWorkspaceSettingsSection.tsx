@@ -59,15 +59,15 @@ export const SalesWorkspaceSettingsSection = memo(function SalesWorkspaceSetting
     const target =
       latestSettingsRef.current.export_output_dir?.trim() || "~/Downloads/WeSlack-Exports";
     try {
-      const res = await revealInFinder(target, true);
+      const res = await revealInFinder(target, false);
       if (!res.ok) {
-        onNotify?.(res.error || "未能打开导出目录，请先检查目录路径并重试。");
+        onNotify?.(res.error || "未能打开导出文件夹，请先检查文件夹路径并重试。");
         return;
       }
-      onNotify?.(res.hint || "已在访达中打开导出目录");
+      onNotify?.(res.hint || "已在访达中定位导出文件夹");
     } catch (err) {
       console.error("[SalesWorkspaceSettingsSection] revealInFinder failed:", err);
-      onNotify?.("未能打开导出目录，请先检查目录路径并重试。");
+      onNotify?.("未能打开导出文件夹，请先检查文件夹路径并重试。");
     }
   };
 
@@ -76,7 +76,7 @@ export const SalesWorkspaceSettingsSection = memo(function SalesWorkspaceSetting
       <legend className="field-label">5. 价格表、报价模板与每日用量守护</legend>
       <h3 className="visually-hidden">价格表、报价模板与每日用量守护</h3>
       <span className="field-hint">
-        点右侧「选择文件夹」即可直接挑选，不用手敲路径；资料夹与模板夹只读不改原件，新生成文件只存到导出目录。
+        点右侧「选择文件夹」即可直接挑选，不用手敲路径；产品资料文件夹与模板文件夹只读不改原件，新生成文件只存到导出文件夹。
       </span>
 
       <div className="field-group">
@@ -115,7 +115,7 @@ export const SalesWorkspaceSettingsSection = memo(function SalesWorkspaceSetting
 
       <div className="field-group">
         <label htmlFor="dir-quote-template" className="field-label">
-          报价单模板文件夹（只读，填好的另存到导出目录）
+          报价单模板文件夹（只读，填好的另存到导出文件夹）
         </label>
         <div className="path-picker-row">
           <input
@@ -149,7 +149,7 @@ export const SalesWorkspaceSettingsSection = memo(function SalesWorkspaceSetting
 
       <div className="field-group">
         <label htmlFor="dir-export-output" className="field-label">
-          生成的文件放在（独立导出目录）
+          生成的文件放在（独立导出文件夹）
         </label>
         <div className="path-picker-row">
           <input
@@ -170,7 +170,7 @@ export const SalesWorkspaceSettingsSection = memo(function SalesWorkspaceSetting
             onClick={() =>
               void handlePickFolder(
                 "export_output_dir",
-                "选择导出目录（水印副本与报价单都将保存在这里）",
+                "选择导出文件夹（水印副本与报价单都将保存在这里）",
                 exportDirValue,
               )
             }
@@ -186,7 +186,7 @@ export const SalesWorkspaceSettingsSection = memo(function SalesWorkspaceSetting
             onClick={() => void handleOpenExportDir()}
           >
             <IconFolder size={16} />
-            <span>打开导出目录</span>
+            <span>打开导出文件夹</span>
           </button>
         </div>
       </div>

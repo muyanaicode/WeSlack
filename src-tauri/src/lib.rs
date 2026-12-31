@@ -286,31 +286,19 @@ async fn reveal_in_finder(
             .ok()
             .and_then(|s| s.load_settings().ok())
             .map(|cfg| cfg.export_output_dir);
-        let canon = weslack_core::sales_deliverables::validate_reveal_or_open_path(
-            &path,
-            configured_export.as_deref(),
-            open_direct,
-        )
-        .map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
         {
-            let status = if open_direct {
-                std::process::Command::new("open").arg(&canon).status()
-            } else {
-                std::process::Command::new("open")
-                    .args(["-R"])
-                    .arg(&canon)
-                    .status()
-            }
-            .map_err(|e| format!("无法在访达中打开路径：{e}"))?;
-            if !status.success() {
-                return Err("访达打开该位置失败，请确认文件或文件夹未被移动。".to_string());
-            }
-            Ok(())
+            weslack_core::sales_deliverables::reveal_validated_export_path_native(
+                &path,
+                configured_export.as_deref(),
+                open_direct,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = canon;
+            let _ = (path, configured_export, open_direct);
             Err("当前系统暂不支持直接唤起访达。".to_string())
         }
     })

@@ -610,7 +610,7 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
             id="chief-agent-input"
             type="text"
             className="text-input"
-            placeholder="问聊天、做 Excel 订单、按模板出 PI / 报价单，或交代规矩…"
+            placeholder="问聊天、把订单做成 Excel、按模板出报价单，或交代规矩…"
             value={agentDraft}
             onChange={(e) => props.onAgentDraftChange(e.target.value)}
           />
@@ -619,7 +619,7 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
             id="chief-agent-input"
             className="textarea-input"
             rows={1}
-            placeholder="问聊天、交代规矩，或让我干活：把订单做成 Excel、按模板出 PI / 报价单、记住客户偏好… 回车发送"
+            placeholder="问聊天、交代规矩，或让我干活：把订单做成 Excel、按模板出报价单、记住客户偏好… 回车发送"
             value={agentDraft}
             onChange={(e) => props.onAgentDraftChange(e.target.value)}
             onKeyDown={(e: KeyboardEvent<HTMLTextAreaElement>) => {
