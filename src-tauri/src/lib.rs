@@ -294,7 +294,7 @@ async fn reveal_in_finder(
         .map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
         {
-            let status = if open_direct || canon.is_dir() {
+            let status = if open_direct {
                 std::process::Command::new("open").arg(&canon).status()
             } else {
                 std::process::Command::new("open")

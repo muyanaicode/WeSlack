@@ -1,9 +1,11 @@
 //! 面向零基础小白的「最后一公里」本地交付工具（Track 4）：
 //! 1. 原件只读加水印（PNG / JPG / JPEG / WebP / PDF）：严格只读原件，输出仅落入独立导出目录，
-//!    并无条件校验原件 SHA-256 前后逐字节一致（fail-closed）；
+//!    防御 ImageMagick `@file` / `%` 注入，并无条件校验原件 SHA-256 前后逐字节一致（fail-closed）；
 //! 2. 一键生成带真实公式的 Excel 报价单（.xlsx）：纯 Rust 零外部依赖生成标准 OOXML 压缩包，
-//!    含真实可算公式（`=C*D`、`=SUM(...)`、税额、总计、汇率折算），零 `#REF!`，只读参考模板目录绝不改动原件；
-//! 3. 安全打开/访达定位导出文件或导出目录（全部外部进程严格使用显式 argv，零 `sh -c`、零模拟按键）。
+//!    含真实可算公式（`=C*D`、`=SUM(...)`、税额、总计、汇率折算），防御公式注入与非有限数值溢出，
+//!    严格 XML 1.0 转义，零 `#REF!`，只读参考模板目录绝不改动原件；
+//! 3. 安全打开/访达定位导出文件或导出目录（先 canonicalize 再校验敏感目录与 macOS bundle 拦截，
+//!    全部外部进程严格使用显式 argv，零 `sh -c`、零模拟按键）。
 
 use crate::agent_acp::{resolve_canonical_safe_path, validate_workspace_write_path};
 use crate::error::{Result, WeSlackError};
@@ -13,17 +15,85 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SUPPORTED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 const SUPPORTED_WATERMARK_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "pdf"];
-const SAFE_OPEN_FILE_EXTS: &[&str] = &[
-    "xlsx", "xls", "csv", "pdf", "png", "jpg", "jpeg", "webp", "docx", "doc", "txt", "md", "ics",
+const SAFE_OPEN_FILE_EXTS: &[&str] = &["xlsx", "pdf", "png", "jpg", "jpeg", "webp", "csv", "txt"];
+const FORBIDDEN_BUNDLE_OR_EXEC_EXTS: &[&str] = &[
+    "app",
+    "workflow",
+    "action",
+    "framework",
+    "plugin",
+    "bundle",
+    "prefpane",
+    "pkg",
+    "mpkg",
+    "scptd",
+    "scpt",
+    "applescript",
+    "command",
+    "sh",
+    "bash",
+    "zsh",
+    "csh",
+    "ksh",
+    "py",
+    "rb",
+    "pl",
+    "dmg",
+    "iso",
+    "osax",
+    "qlgenerator",
+    "mdimporter",
+    "kext",
+    "xpc",
+    "service",
+    "terminal",
+    "webloc",
+    "inetloc",
+    "fileloc",
+    "mobileconfig",
+];
+const SENSITIVE_DIR_OR_FILE_NAMES: &[&str] = &[
+    ".weslack",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".netrc",
+    ".npmrc",
+    ".git-credentials",
+    ".kube",
+    ".docker",
+    ".env",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "known_hosts",
+    "authorized_keys",
+];
+const SENSITIVE_FILE_SUFFIXES: &[&str] = &[
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".sqlite",
+    ".sqlite3",
+    ".pem",
+    ".p12",
+    ".pfx",
+    ".key",
+    ".keychain",
+    ".keychain-db",
 ];
 const ALLOWED_CURRENCIES: &[&str] = &["CNY", "USD", "EUR", "HKD", "GBP", "JPY"];
+const MAX_WATERMARK_TEXT_CHARS: usize = 120;
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const FONT_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/STHeiti Medium.ttc",
@@ -143,6 +213,7 @@ pub struct WatermarkDeliverableReceipt {
     pub source_sha256_before: String,
     pub source_sha256_after: String,
     pub original_untouched: bool,
+    pub source_unchanged: bool,
     pub output_sha256: String,
     pub output_bytes: u64,
     pub backend: String,
@@ -219,7 +290,9 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
     Ok(out)
 }
 
-fn load_export_policy(store: &HybridStore) -> Result<(Vec<PathBuf>, PathBuf, Option<PathBuf>, Option<f64>)> {
+fn load_export_policy(
+    store: &HybridStore,
+) -> Result<(Vec<PathBuf>, PathBuf, Option<PathBuf>, Option<f64>)> {
     let settings = store.load_settings()?;
     let fallback_base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let mut readonly_dirs = Vec::new();
@@ -243,7 +316,8 @@ fn load_export_policy(store: &HybridStore) -> Result<(Vec<PathBuf>, PathBuf, Opt
     let raw_export = settings.export_output_dir.trim();
     if raw_export.is_empty() {
         return Err(WeSlackError::InvalidInput(
-            "尚未配置独立导出目录，请先在「设置 → 价格表、报价模板与每日用量守护」中选择导出目录。".to_string(),
+            "尚未配置独立导出目录，请先在「设置 → 价格表、报价模板与每日用量守护」中选择导出目录。"
+                .to_string(),
         ));
     }
     let export_dir = resolve_canonical_safe_path(Path::new(raw_export), &fallback_base);
@@ -257,10 +331,15 @@ fn sanitize_filename_segment(raw: &str, max_chars: usize, fallback: &str) -> Str
         if out.chars().count() >= max_chars {
             break;
         }
+        let code = ch as u32;
+        let is_unicode_nonchar = (0xFDD0..=0xFDEF).contains(&code) || (code & 0xFFFE) == 0xFFFE;
+        if !is_valid_xml_1_0_char(ch) || is_unicode_nonchar {
+            continue;
+        }
         let forbidden = ch.is_control()
             || matches!(
                 ch,
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' | '\''
             );
         if forbidden || ch.is_whitespace() {
             if !prev_sep && !out.is_empty() {
@@ -272,7 +351,9 @@ fn sanitize_filename_segment(raw: &str, max_chars: usize, fallback: &str) -> Str
             prev_sep = false;
         }
     }
-    let trimmed = out.trim_matches(|c| c == '_' || c == '.' || c == '-').to_string();
+    let trimmed = out
+        .trim_matches(|c| matches!(c, '_' | '.' | '-' | '=' | '+' | '@'))
+        .to_string();
     if trimmed.is_empty() {
         fallback.to_string()
     } else {
@@ -292,7 +373,8 @@ fn validate_single_filename(raw: &str, required_ext: &str) -> Result<String> {
         || trimmed.starts_with('.')
     {
         return Err(WeSlackError::InvalidInput(
-            "输出文件名不允许包含路径分隔符或上级目录穿越符号（..），所有生成文件仅保存在导出目录内。".to_string(),
+            "输出文件名不允许包含路径分隔符或上级目录穿越符号（..），所有生成文件仅保存在导出目录内。"
+                .to_string(),
         ));
     }
     let expected_suffix = format!(".{required_ext}");
@@ -336,19 +418,16 @@ fn allocate_unique_export_path(
     ))
 }
 
+/// 仅接受绝对路径中的可执行文件（跳过 `PATH` 中的相对路径项如 `.`，防止当前目录劫持）。
 fn find_executable(name: &str) -> Option<PathBuf> {
-    let extra_dirs = [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-    ];
+    let extra_dirs = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in path_env.split(':') {
-            if dir.is_empty() {
+            let dir_path = Path::new(dir);
+            if dir.is_empty() || !dir_path.is_absolute() {
                 continue;
             }
-            let cand = Path::new(dir).join(name);
+            let cand = dir_path.join(name);
             if cand.is_file() {
                 return Some(cand);
             }
@@ -373,6 +452,38 @@ fn find_system_font() -> Result<PathBuf> {
     Err(WeSlackError::StorageIo(
         "未在系统中找到可用的中文字体，暂时无法绘制水印。".to_string(),
     ))
+}
+
+/// 校验并规整水印文本：拒绝控制字符与换行符，限制总长度 <= 120 字符。
+fn validate_watermark_text_input(raw: &str, field_name: &str) -> Result<String> {
+    if raw.chars().any(|ch| ch.is_control()) {
+        return Err(WeSlackError::InvalidInput(format!(
+            "{field_name}不能包含换行符或不可见控制字符，请改为单行文字后重试。"
+        )));
+    }
+    let clean = raw.trim().to_string();
+    if clean.is_empty() {
+        return Err(WeSlackError::InvalidInput(format!("{field_name}不能为空。")));
+    }
+    if clean.chars().count() > MAX_WATERMARK_TEXT_CHARS {
+        return Err(WeSlackError::InvalidInput(format!(
+            "{field_name}不能超过 {MAX_WATERMARK_TEXT_CHARS} 个字符，请精简后重试。"
+        )));
+    }
+    Ok(clean)
+}
+
+/// 防御 ImageMagick `-annotate` 的 `@file` 读取与 `%` 属性/反斜杠转义注入：
+/// - `\` → `\\`（阻止 `\n` 等序列及双重反转义）
+/// - `%` → `%%`（阻止 `%f` / `%[...]` 等属性展开）
+/// - 首字符 `@` → `\@`（ImageMagick 实证验证：阻止 `@/etc/hosts` 读文件并按字面绘制 `@`）
+pub fn escape_magick_annotate_text(text: &str) -> String {
+    let escaped = text.trim().replace('\\', "\\\\").replace('%', "%%");
+    if escaped.starts_with('@') {
+        format!("\\{escaped}")
+    } else {
+        escaped
+    }
 }
 
 fn compute_hero_font_size(width: u32, height: u32, text: &str) -> u32 {
@@ -422,10 +533,12 @@ fn watermark_image_with_magick(
     font_path: &Path,
 ) -> Result<String> {
     let (w, h) = magick_identify_size(magick_bin, src)?;
+    let safe_text = escape_magick_annotate_text(text);
     let hero_pt = compute_hero_font_size(w, h, text);
     let flank_pt = ((hero_pt as f64) * 0.58).round().max(12.0) as u32;
     let halo_alpha = (opacity * 0.45).min(1.0);
     let flank_alpha = opacity * 0.55;
+    // In ImageMagick `-annotate tx x ty`, equal tx == ty rotates cleanly without shearing.
     let ang = format!("{angle:.2}x{angle:.2}");
     let dy = ((h as f64 * 0.17) as u32).max(hero_pt + 12);
     let dx = (w as f64 * 0.06) as u32;
@@ -461,22 +574,22 @@ fn watermark_image_with_magick(
             &halo_fill,
             "-annotate",
             &halo_ann,
-            text,
+            &safe_text,
             "-fill",
             &ink_fill,
             "-annotate",
             &hero_ann,
-            text,
+            &safe_text,
             "-pointsize",
             &flank_pt_s,
             "-fill",
             &flank_fill,
             "-annotate",
             &flank_top_ann,
-            text,
+            &safe_text,
             "-annotate",
             &flank_bot_ann,
-            text,
+            &safe_text,
             ")",
             "-composite",
             &out_arg,
@@ -556,18 +669,38 @@ fn parse_pdftoppm_page_index(path: &Path) -> (u32, String) {
 struct TempWorkDir(PathBuf);
 
 impl TempWorkDir {
+    /// 以独占 `create_dir` + Unix `0o700` 权限创建临时目录（不使用 `create_dir_all`，冲突时自动递增重试）。
     fn create(prefix: &str) -> Result<Self> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "weslack-{prefix}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir)
-            .map_err(|e| WeSlackError::StorageIo(format!("创建临时工作目录失败：{e}")))?;
-        Ok(Self(dir))
+        let base = std::env::temp_dir();
+        for attempt in 0..32u32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!(
+                "weslack-{prefix}-{}-{nanos}-{seq}-{attempt}",
+                std::process::id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(WeSlackError::StorageIo(format!(
+                        "创建隔离临时工作目录失败：{e}"
+                    )));
+                }
+            }
+        }
+        Err(WeSlackError::StorageIo(
+            "临时目录创建发生多次命名冲突，请稍后重试。".to_string(),
+        ))
     }
 }
 
@@ -687,12 +820,14 @@ fn watermark_pdf_deliverable(
     }
 
     Err(WeSlackError::StorageIo(
-        "当前电脑缺少 PDF 水印绘图组件，请先选择 PNG/JPG 图片或联系管理员补齐本地 PDF 渲染组件。".to_string(),
+        "当前电脑缺少 PDF 水印绘图组件，请先选择 PNG/JPG 图片或联系管理员补齐本地 PDF 渲染组件。"
+            .to_string(),
     ))
 }
 
 /// 原件只读加水印（PNG / JPG / JPEG / WebP / PDF）：
 /// - 严格校验输出路径仅在 `export_output_dir` 内、绝不触碰原件或只读目录；
+/// - 校验并转义水印文字，阻止 ImageMagick `@file` 读取与 `%` 属性注入；
 /// - 强制校验原件 SHA-256 前后逐字节完全一致且输出确实发生变化（fail-closed）。
 pub fn export_watermarked_deliverable(
     store: &HybridStore,
@@ -705,23 +840,20 @@ pub fn export_watermarked_deliverable(
         ));
     }
 
-    let recipient = req
-        .recipient_label
-        .replace(['\r', '\n'], " ")
-        .trim()
-        .to_string();
-    if recipient.is_empty() {
-        return Err(WeSlackError::InvalidInput(
-            "请填写发给哪位客户（客户姓名或手机号），以便印在水印里。".to_string(),
-        ));
-    }
-
-    let watermark_text = req
-        .watermark_text
-        .as_deref()
-        .map(|s| s.replace(['\r', '\n'], " ").trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("仅供 {recipient} 查阅 · 严禁外传"));
+    let recipient = validate_watermark_text_input(&req.recipient_label, "客户名称/手机号")?;
+    let watermark_text = match req.watermark_text.as_deref() {
+        Some(custom) if !custom.trim().is_empty() => {
+            validate_watermark_text_input(custom, "水印文字")?
+        }
+        _ => {
+            let candidate = format!("仅供 {recipient} 查阅 · 严禁外传");
+            if candidate.chars().count() > MAX_WATERMARK_TEXT_CHARS {
+                recipient.clone()
+            } else {
+                candidate
+            }
+        }
+    };
 
     let opacity = req.opacity.unwrap_or(0.28);
     if !opacity.is_finite() || opacity <= 0.05 || opacity > 0.85 {
@@ -890,6 +1022,7 @@ pub fn export_watermarked_deliverable(
         source_sha256_before,
         source_sha256_after,
         original_untouched: true,
+        source_unchanged: true,
         output_sha256,
         output_bytes,
         backend,
@@ -913,8 +1046,7 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// 纯 Rust 标准 PKZIP 2.0（STORE 无压缩，UTF-8 文件名标志 `0x0800`）写入器：
-/// ECMA-376 Open Packaging Conventions 原生支持，Excel / Apple Numbers / WPS / LibreOffice 直接零告警打开。
+/// 纯 Rust 标准 PKZIP 2.0（STORE 无压缩，UTF-8 文件名标志 `0x0800`）写入器。
 fn build_zip_store_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     let mut central_dir: Vec<u8> = Vec::new();
@@ -930,36 +1062,36 @@ fn build_zip_store_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
         // Local File Header
         buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        buf.extend_from_slice(&20u16.to_le_bytes()); // version needed 2.0
-        buf.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
-        buf.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORE
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&dos_time.to_le_bytes());
         buf.extend_from_slice(&dos_date.to_le_bytes());
         buf.extend_from_slice(&crc.to_le_bytes());
         buf.extend_from_slice(&size.to_le_bytes());
         buf.extend_from_slice(&size.to_le_bytes());
         buf.extend_from_slice(&name_len.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(name_bytes);
         buf.extend_from_slice(data);
 
         // Central Directory File Header
         central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central_dir.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&0x0800u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
         central_dir.extend_from_slice(&dos_time.to_le_bytes());
         central_dir.extend_from_slice(&dos_date.to_le_bytes());
         central_dir.extend_from_slice(&crc.to_le_bytes());
         central_dir.extend_from_slice(&size.to_le_bytes());
         central_dir.extend_from_slice(&size.to_le_bytes());
         central_dir.extend_from_slice(&name_len.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk start
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        central_dir.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u32.to_le_bytes());
         central_dir.extend_from_slice(&local_offset.to_le_bytes());
         central_dir.extend_from_slice(name_bytes);
     }
@@ -971,30 +1103,54 @@ fn build_zip_store_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
     // End of Central Directory Record
     buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
-    buf.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
     buf.extend_from_slice(&count.to_le_bytes());
     buf.extend_from_slice(&count.to_le_bytes());
     buf.extend_from_slice(&cd_size.to_le_bytes());
     buf.extend_from_slice(&cd_offset.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    buf.extend_from_slice(&0u16.to_le_bytes());
     buf
+}
+
+/// W3C XML 1.0 §2.2 合法字符过滤：剔除控制字符（除 `\t`/`\n`/`\r`）及 `U+FFFE`/`U+FFFF`。
+fn is_valid_xml_1_0_char(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
 }
 
 fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for ch in input.chars() {
+        if !is_valid_xml_1_0_char(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => {}
             c => out.push(c),
         }
     }
     out
+}
+
+/// 防御 Excel / CSV 公式与 DDE 注入：凡原始或去前导空白后以 `=`/`+`/`-`/`@`/`\t`/`\r` 开头的用户文本，
+/// 一律前置单引号 `'` 使 Excel 严格按字面文本显示，绝不触发公式或外部命令求值。
+pub fn neutralize_excel_formula_injection(input: &str) -> String {
+    let starts_dangerous = |s: &str| {
+        s.starts_with(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+    };
+    if starts_dangerous(input) || starts_dangerous(input.trim_start()) {
+        format!("'{input}")
+    } else {
+        input.to_string()
+    }
 }
 
 fn xml_inline_str_cell(cell_ref: &str, style_idx: u32, text: &str) -> String {
@@ -1004,7 +1160,14 @@ fn xml_inline_str_cell(cell_ref: &str, style_idx: u32, text: &str) -> String {
     } else {
         ""
     };
-    format!(r#"<c r="{cell_ref}" s="{style_idx}" t="inlineStr"><is><t{preserve}>{escaped}</t></is></c>"#)
+    format!(
+        r#"<c r="{cell_ref}" s="{style_idx}" t="inlineStr"><is><t{preserve}>{escaped}</t></is></c>"#
+    )
+}
+
+fn xml_user_str_cell(cell_ref: &str, style_idx: u32, text: &str) -> String {
+    let neutralized = neutralize_excel_formula_injection(text);
+    xml_inline_str_cell(cell_ref, style_idx, &neutralized)
 }
 
 fn xml_number_cell(cell_ref: &str, style_idx: u32, val: f64) -> String {
@@ -1013,11 +1176,24 @@ fn xml_number_cell(cell_ref: &str, style_idx: u32, val: f64) -> String {
 }
 
 fn xml_formula_cell(cell_ref: &str, style_idx: u32, formula: &str, cached_val: f64) -> String {
-    let clean = if cached_val.is_finite() { cached_val } else { 0.0 };
+    let clean = if cached_val.is_finite() {
+        cached_val
+    } else {
+        0.0
+    };
     format!(
         r#"<c r="{cell_ref}" s="{style_idx}"><f>{}</f><v>{clean:.6}</v></c>"#,
         xml_escape(formula)
     )
+}
+
+fn check_finite_money(val: f64, label: &str) -> Result<f64> {
+    if !val.is_finite() || !(val * 100.0).is_finite() {
+        return Err(WeSlackError::InvalidInput(format!(
+            "{label}超出有效数值范围，请核对数量与单价后重试。"
+        )));
+    }
+    Ok(val)
 }
 
 fn find_readonly_xlsx_template(template_dir: &Path) -> Option<PathBuf> {
@@ -1048,7 +1224,7 @@ fn find_readonly_xlsx_template(template_dir: &Path) -> Option<PathBuf> {
 /// 一键生成带真实可算 Excel 公式的报价单（`.xlsx`）：
 /// - 纯 Rust 原生生成标准 OOXML，所有明细行含 `=C{r}*D{r}`、小计含 `=SUM(E7:E{last})`、
 ///   税额含 `=E{sub}*$B$4`、合计含 `=E{sub}+E{tax}`，若配置美元汇率则附带实时折算公式；
-/// - 严格零 `#REF!`、所有字符串严格 XML 转义、只写 `export_output_dir`；
+/// - 严格零 `#REF!`、防御公式注入、XML 1.0 合法字符过滤、拒绝非有限溢出总计、只写 `export_output_dir`；
 /// - 若 `quote_template_dir` 存在 `.xlsx` 模板则只读参考其命名规范并校验前后 SHA-256 绝不改动。
 pub fn export_formula_quote_xlsx(
     store: &HybridStore,
@@ -1092,6 +1268,8 @@ pub fn export_formula_quote_xlsx(
                 idx + 1
             )));
         }
+        let line_total = item.qty * item.unit_price;
+        check_finite_money(line_total, &format!("第 {} 行「{name}」小计金额", idx + 1))?;
         clean_items.push(QuoteLineItemInput {
             name,
             qty: item.qty,
@@ -1126,10 +1304,43 @@ pub fn export_formula_quote_xlsx(
     let tax_decimal = tax_pct / 100.0;
 
     let (readonly_dirs, export_dir, template_dir, saved_fx) = load_export_policy(store)?;
+    if let Some(raw_fx) = req.usd_cny_rate {
+        if !raw_fx.is_finite() || raw_fx <= 0.0 {
+            return Err(WeSlackError::InvalidInput(
+                "美元汇率必须为大于 0 的有限数字。".to_string(),
+            ));
+        }
+    }
     let fx_rate = req
         .usd_cny_rate
         .or(saved_fx)
         .filter(|v| v.is_finite() && *v > 0.0);
+
+    // 先做全额有限性校验，确保绝不会出现 NaN / Infinity 落盘或 JSON 序列化成 null
+    let mut subtotal = 0.0_f64;
+    for (idx, item) in clean_items.iter().enumerate() {
+        let line_total = check_finite_money(
+            item.qty * item.unit_price,
+            &format!("第 {} 行小计金额", idx + 1),
+        )?;
+        subtotal = check_finite_money(subtotal + line_total, "报价单小计金额")?;
+    }
+    let tax_amount = check_finite_money(subtotal * tax_decimal, "报价单税额")?;
+    let grand_total = check_finite_money(subtotal + tax_amount, "报价单合计金额")?;
+
+    let mut converted_currency: Option<String> = None;
+    let mut converted_total_exact: Option<f64> = None;
+    if let Some(rate) = fx_rate {
+        if currency == "CNY" {
+            let usd = check_finite_money(grand_total / rate, "折合美元金额")?;
+            converted_currency = Some("USD".to_string());
+            converted_total_exact = Some(usd);
+        } else if currency == "USD" {
+            let cny = check_finite_money(grand_total * rate, "折合人民币金额")?;
+            converted_currency = Some("CNY".to_string());
+            converted_total_exact = Some(cny);
+        }
+    }
 
     // 只读探测模板夹（如存在 .xlsx 模板，记录前后 SHA-256 严格验证未改动原件）
     let template_probe = template_dir
@@ -1186,13 +1397,13 @@ pub fn export_formula_quote_xlsx(
     // Row 1: Title
     rows_xml.push_str(&format!(
         r#"<row r="1" ht="26" customHeight="1">{}</row>"#,
-        xml_inline_str_cell("A1", 1, &title)
+        xml_user_str_cell("A1", 1, &title)
     ));
     // Row 2: Customer + Date
     rows_xml.push_str(&format!(
         r#"<row r="2">{}{}{}{}</row>"#,
         xml_inline_str_cell("A2", 2, "客户名称"),
-        xml_inline_str_cell("B2", 3, &customer_name),
+        xml_user_str_cell("B2", 3, &customer_name),
         xml_inline_str_cell("C2", 2, "报价日期"),
         xml_inline_str_cell("D2", 3, &date_str),
     ));
@@ -1214,7 +1425,7 @@ pub fn export_formula_quote_xlsx(
         xml_inline_str_cell("A4", 2, "税率"),
         xml_number_cell("B4", 7, tax_decimal),
         xml_inline_str_cell("C4", 2, "备注说明"),
-        xml_inline_str_cell("D4", 3, &source_note),
+        xml_user_str_cell("D4", 3, &source_note),
     ));
     // Row 6: Table header
     rows_xml.push_str(&format!(
@@ -1228,22 +1439,20 @@ pub fn export_formula_quote_xlsx(
     ));
 
     let first_item_row: usize = 7;
-    let mut subtotal = 0.0_f64;
     let mut formula_count: usize = 0;
 
     for (idx, item) in clean_items.iter().enumerate() {
         let r = first_item_row + idx;
         let line_total = item.qty * item.unit_price;
-        subtotal += line_total;
         formula_count += 1;
         rows_xml.push_str(&format!(
             r#"<row r="{r}">{}{}{}{}{}{}</row>"#,
             xml_number_cell(&format!("A{r}"), 4, (idx + 1) as f64),
-            xml_inline_str_cell(&format!("B{r}"), 3, &item.name),
+            xml_user_str_cell(&format!("B{r}"), 3, &item.name),
             xml_number_cell(&format!("C{r}"), 4, item.qty),
             xml_number_cell(&format!("D{r}"), 5, item.unit_price),
             xml_formula_cell(&format!("E{r}"), 5, &format!("C{r}*D{r}"), line_total),
-            xml_inline_str_cell(&format!("F{r}"), 3, item.note.as_deref().unwrap_or("")),
+            xml_user_str_cell(&format!("F{r}"), 3, item.note.as_deref().unwrap_or("")),
         ));
     }
 
@@ -1251,9 +1460,6 @@ pub fn export_formula_quote_xlsx(
     let sub_row = last_item_row + 1;
     let tax_row = sub_row + 1;
     let grand_row = tax_row + 1;
-
-    let tax_amount = subtotal * tax_decimal;
-    let grand_total = subtotal + tax_amount;
 
     // Subtotal row: =SUM(E7:E{last_item_row})
     formula_count += 1;
@@ -1293,31 +1499,26 @@ pub fn export_formula_quote_xlsx(
     ));
 
     let mut next_row = grand_row + 1;
-    let mut converted_currency: Option<String> = None;
     let mut converted_total: Option<f64> = None;
 
-    if let Some(rate) = fx_rate {
-        if currency == "CNY" {
-            let usd = grand_total / rate;
+    if let (Some(conv_cur), Some(conv_val)) = (&converted_currency, converted_total_exact) {
+        if conv_cur == "USD" {
             formula_count += 1;
             rows_xml.push_str(&format!(
                 r#"<row r="{next_row}">{}{}</row>"#,
                 xml_inline_str_cell(&format!("D{next_row}"), 2, "折合美元 (USD)"),
-                xml_formula_cell(&format!("E{next_row}"), 5, &format!("E{grand_row}/$D$3"), usd),
+                xml_formula_cell(&format!("E{next_row}"), 5, &format!("E{grand_row}/$D$3"), conv_val),
             ));
-            converted_currency = Some("USD".to_string());
-            converted_total = Some((usd * 100.0).round() / 100.0);
+            converted_total = Some((conv_val * 100.0).round() / 100.0);
             next_row += 1;
-        } else if currency == "USD" {
-            let cny = grand_total * rate;
+        } else if conv_cur == "CNY" {
             formula_count += 1;
             rows_xml.push_str(&format!(
                 r#"<row r="{next_row}">{}{}</row>"#,
                 xml_inline_str_cell(&format!("D{next_row}"), 2, "折合人民币 (CNY)"),
-                xml_formula_cell(&format!("E{next_row}"), 5, &format!("E{grand_row}*$D$3"), cny),
+                xml_formula_cell(&format!("E{next_row}"), 5, &format!("E{grand_row}*$D$3"), conv_val),
             ));
-            converted_currency = Some("CNY".to_string());
-            converted_total = Some((cny * 100.0).round() / 100.0);
+            converted_total = Some((conv_val * 100.0).round() / 100.0);
             next_row += 1;
         }
     }
@@ -1327,7 +1528,7 @@ pub fn export_formula_quote_xlsx(
         rows_xml.push_str(&format!(
             r#"<row r="{next_row}">{}{}</row>"#,
             xml_inline_str_cell(&format!("A{next_row}"), 2, "条款说明"),
-            xml_inline_str_cell(&format!("B{next_row}"), 3, note_text),
+            xml_user_str_cell(&format!("B{next_row}"), 3, note_text),
         ));
     }
 
@@ -1431,7 +1632,10 @@ pub fn export_formula_quote_xlsx(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_out = validate_workspace_write_path(
-        &canon_export_dir.join(format!(".weslack-quote-tmp-{}-{nanos}.xlsx", std::process::id())),
+        &canon_export_dir.join(format!(
+            ".weslack-quote-tmp-{}-{nanos}.xlsx",
+            std::process::id()
+        )),
         &readonly_dirs,
         &canon_export_dir,
     )
@@ -1477,20 +1681,49 @@ pub fn export_formula_quote_xlsx(
     })
 }
 
-fn is_sensitive_open_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    lower.contains("/.weslack/")
-        || lower.contains("/.ssh/")
-        || lower.contains("/.gnupg/")
-        || lower.contains("/.aws/")
-        || lower.ends_with(".db")
-        || lower.ends_with(".db-wal")
-        || lower.ends_with(".db-shm")
-        || lower.ends_with("/config.json")
-        || lower.ends_with("/.env")
+/// 逐组件检查规范路径是否落入敏感目录或密钥/数据库文件（无论末尾有无斜杠均阻断）。
+fn is_sensitive_open_path(canon: &Path) -> bool {
+    for comp in canon.components() {
+        if let Component::Normal(seg) = comp {
+            let lower = seg.to_string_lossy().to_ascii_lowercase();
+            if SENSITIVE_DIR_OR_FILE_NAMES.contains(&lower.as_str())
+                || lower.starts_with(".env.")
+                || lower.contains("keychain")
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if SENSITIVE_FILE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+            return true;
+        }
+    }
+    let full_lower = canon.to_string_lossy().to_ascii_lowercase();
+    full_lower.ends_with("/.weslack/config.json")
 }
 
-/// 校验并规范化可供访达定位或安全打开的本地路径（严格限定在用户主目录/导出目录/临时目录内且排除敏感/可执行文件）。
+/// 阻断 macOS 应用包 / 工作流包 / 脚本与可执行包扩展名（含目录型 `.app`/`.workflow`/`.scptd` 等及祖先目录）。
+fn has_forbidden_bundle_or_exec_component(canon: &Path) -> bool {
+    for comp in canon.components() {
+        if let Component::Normal(seg) = comp {
+            let seg_path = Path::new(seg);
+            if let Some(ext) = seg_path.extension().and_then(|e| e.to_str()) {
+                let lower = ext.to_ascii_lowercase();
+                if FORBIDDEN_BUNDLE_OR_EXEC_EXTS.contains(&lower.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 校验并规范化可供访达定位或安全打开的本地路径（Fail-Closed）：
+/// 1. 先 `fs::canonicalize` 展开一切软链后再执行敏感目录、macOS bundle 拦截与白名单根目录检查；
+/// 2. 严禁打开 `.app`/`.workflow`/`.pkg`/`.scptd`/`.sh`/`.command` 等包或可执行目录/文件；
+/// 3. `open_file == true` 仅允许打开配置导出目录自身或该导出目录内的安全白名单交付文件。
 pub fn validate_reveal_or_open_path(
     raw_path: &str,
     configured_export_dir: Option<&str>,
@@ -1498,59 +1731,115 @@ pub fn validate_reveal_or_open_path(
 ) -> Result<PathBuf> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err(WeSlackError::InvalidInput("请指定要打开的本地文件或文件夹路径。".to_string()));
+        return Err(WeSlackError::InvalidInput(
+            "请指定要打开的本地文件或文件夹路径。".to_string(),
+        ));
     }
     let fallback_base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let resolved = resolve_canonical_safe_path(Path::new(trimmed), &fallback_base);
-    if is_sensitive_open_path(&resolved) {
-        return Err(WeSlackError::InvalidInput(
-            "出于安全保护，不允许打开凭据或数据库文件。".to_string(),
-        ));
-    }
+    let resolved_input = resolve_canonical_safe_path(Path::new(trimmed), &fallback_base);
 
-    let allowed_roots: Vec<PathBuf> = {
-        let mut roots = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.trim().is_empty() {
-                roots.push(resolve_canonical_safe_path(Path::new(home.trim()), &fallback_base));
-            }
-        }
-        if let Some(exp) = configured_export_dir.filter(|s| !s.trim().is_empty()) {
-            roots.push(resolve_canonical_safe_path(Path::new(exp.trim()), &fallback_base));
-        }
-        roots.push(resolve_canonical_safe_path(&std::env::temp_dir(), &fallback_base));
-        roots
-    };
+    let effective_export_raw = configured_export_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("~/Downloads/WeSlack-Exports");
+    let resolved_export =
+        resolve_canonical_safe_path(Path::new(effective_export_raw), &fallback_base);
 
-    let within_allowed = allowed_roots
-        .iter()
-        .any(|root| resolved == *root || resolved.starts_with(root));
-    if !within_allowed {
-        return Err(WeSlackError::InvalidInput(
-            "仅允许在访达中打开当前用户主目录或导出目录内的文件。".to_string(),
-        ));
-    }
+    let canon_home = std::env::var("HOME")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .and_then(|h| fs::canonicalize(Path::new(&h)).ok());
+    let canon_tmp = fs::canonicalize(std::env::temp_dir()).ok();
 
-    // 如果用户点击「打开导出目录」且目录尚未创建，自动在安全范围内创建
-    if !resolved.exists() {
-        let matches_export = configured_export_dir
-            .filter(|s| !s.trim().is_empty())
-            .map(|exp| resolve_canonical_safe_path(Path::new(exp.trim()), &fallback_base))
-            .map(|exp_resolved| resolved == exp_resolved)
-            .unwrap_or(false);
-        if matches_export {
-            fs::create_dir_all(&resolved)
+    // 若用户点击「打开导出目录」且目录尚未创建，仅当其严格匹配配置导出目录、非敏感、非 bundle 且在安全根内时自动创建
+    if !resolved_input.exists() {
+        let matches_export = resolved_input == resolved_export;
+        let export_in_safe_root = canon_home
+            .as_ref()
+            .map(|h| resolved_export.starts_with(h))
+            .unwrap_or(false)
+            || canon_tmp
+                .as_ref()
+                .map(|t| resolved_export.starts_with(t))
+                .unwrap_or(false);
+        if matches_export
+            && export_in_safe_root
+            && !is_sensitive_open_path(&resolved_export)
+            && !has_forbidden_bundle_or_exec_component(&resolved_export)
+        {
+            fs::create_dir_all(&resolved_export)
                 .map_err(|e| WeSlackError::StorageIo(format!("创建导出目录失败：{e}")))?;
         } else {
             return Err(WeSlackError::InvalidInput(format!(
                 "找不到该文件或文件夹，可能已被移动：{}",
-                resolved.display()
+                resolved_input.display()
             )));
         }
     }
 
-    let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
-    if open_file && canon.is_file() {
+    // 必须先对真实目标执行 canonicalize，阻断软链逃逸（如 ~/Desktop/a.txt -> ~/.weslack/config.json 或 /etc/passwd）
+    let canon = fs::canonicalize(&resolved_input).map_err(|_| {
+        WeSlackError::InvalidInput(format!(
+            "无法解析目标路径（可能为失效软链接）：{}",
+            resolved_input.display()
+        ))
+    })?;
+
+    if is_sensitive_open_path(&canon) {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，禁止访问密钥、凭据、配置或数据库目录与文件。".to_string(),
+        ));
+    }
+    if has_forbidden_bundle_or_exec_component(&canon) {
+        return Err(WeSlackError::InvalidInput(
+            "出于安全保护，禁止打开应用程序包、工作流包或可执行脚本。".to_string(),
+        ));
+    }
+
+    let canon_export = fs::canonicalize(&resolved_export).ok();
+    let default_downloads_export = canon_home
+        .as_ref()
+        .map(|h| h.join("Downloads/WeSlack-Exports"))
+        .and_then(|p| fs::canonicalize(p).ok());
+
+    if open_file {
+        let in_export_dir = canon_export
+            .as_ref()
+            .map(|e| canon.starts_with(e))
+            .unwrap_or(false)
+            || default_downloads_export
+                .as_ref()
+                .map(|e| canon.starts_with(e))
+                .unwrap_or(false);
+
+        if canon.is_dir() {
+            let is_exact_export_dir = canon_export
+                .as_ref()
+                .map(|e| canon == *e)
+                .unwrap_or(false)
+                || default_downloads_export
+                    .as_ref()
+                    .map(|e| canon == *e)
+                    .unwrap_or(false);
+            if !is_exact_export_dir {
+                return Err(WeSlackError::InvalidInput(
+                    "直接打开目录仅限于已配置的独立导出目录，请先在设置中确认导出目录。".to_string(),
+                ));
+            }
+            return Ok(canon);
+        }
+
+        if !canon.is_file() {
+            return Err(WeSlackError::InvalidInput(
+                "仅支持打开普通交付文件或配置导出目录。".to_string(),
+            ));
+        }
+        if !in_export_dir {
+            return Err(WeSlackError::InvalidInput(
+                "出于安全保护，直接打开文件仅限独立导出目录内生成的交付副本。".to_string(),
+            ));
+        }
         let ext = canon
             .extension()
             .and_then(|e| e.to_str())
@@ -1558,9 +1847,26 @@ pub fn validate_reveal_or_open_path(
             .unwrap_or_default();
         if !SAFE_OPEN_FILE_EXTS.contains(&ext.as_str()) {
             return Err(WeSlackError::InvalidInput(
-                "出于安全保护，仅支持直接打开表格、PDF 或图片类交付文件，其他类型请改用「在访达中显示」。".to_string(),
+                "出于安全保护，仅支持直接打开表格、PDF、图片或纯文本交付文件，其他类型请改用「在访达中显示」。"
+                    .to_string(),
             ));
         }
+        return Ok(canon);
+    }
+
+    // open_file == false（`open -R` 仅在访达选中定位）：允许位于配置导出目录或用户主目录内（已过滤敏感目录与 bundle）
+    let in_allowed_reveal_root = canon_export
+        .as_ref()
+        .map(|e| canon == *e || canon.starts_with(e))
+        .unwrap_or(false)
+        || canon_home
+            .as_ref()
+            .map(|h| canon == *h || canon.starts_with(h))
+            .unwrap_or(false);
+    if !in_allowed_reveal_root {
+        return Err(WeSlackError::InvalidInput(
+            "仅允许在访达中定位当前用户主目录或导出目录内的文件。".to_string(),
+        ));
     }
 
     Ok(canon)
@@ -1582,7 +1888,7 @@ pub fn open_export_path(store: &HybridStore, raw_path: &str, open_file: bool) ->
 
     #[cfg(target_os = "macos")]
     if !skip_native {
-        let status = if open_file || canon.is_dir() {
+        let status = if open_file {
             Command::new("open").arg(&canon).status()
         } else {
             Command::new("open").args(["-R"]).arg(&canon).status()
@@ -1599,8 +1905,8 @@ pub fn open_export_path(store: &HybridStore, raw_path: &str, open_file: bool) ->
         "native_opened": native_opened,
         "hint": if open_file && canon.is_file() {
             "已使用默认应用打开该文件"
-        } else if canon.is_dir() {
-            "已在访达中打开该文件夹"
+        } else if open_file && canon.is_dir() {
+            "已在访达中打开导出目录"
         } else {
             "已在访达中选中该文件"
         }

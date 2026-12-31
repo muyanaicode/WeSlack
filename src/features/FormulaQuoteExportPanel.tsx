@@ -1,0 +1,489 @@
+import {
+  memo,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactElement,
+} from "react";
+import {
+  IconAlert,
+  IconCheck,
+  IconChevronDown,
+  IconFile,
+  IconFolder,
+  IconPlus,
+  IconTrash,
+} from "../components/Icons";
+import { callBackendRpc } from "../lib/bridge";
+import type { FormulaQuoteExportReceipt } from "../types";
+
+export interface FormulaQuoteExportPanelProps {
+  panelId: string;
+  tabId: string;
+  hidden?: boolean;
+  exportDirLabel: string;
+  defaultFxRate?: number | null;
+  defaultCustomerName?: string;
+  openSignal: number;
+  onRevealOrOpen: (targetPath: string, openFile: boolean) => Promise<void>;
+  onNotify?: (message: string) => void;
+}
+
+interface DraftQuoteRow {
+  id: string;
+  name: string;
+  qty: string;
+  unitPrice: string;
+  note: string;
+}
+
+function formatMoney(val: number): string {
+  if (!Number.isFinite(val)) return "0.00";
+  return val.toLocaleString("zh-CN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function createEmptyRow(id: string): DraftQuoteRow {
+  return { id, name: "", qty: "1", unitPrice: "", note: "" };
+}
+
+export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
+  panelId,
+  tabId,
+  hidden = false,
+  exportDirLabel,
+  defaultFxRate = null,
+  defaultCustomerName = "",
+  openSignal,
+  onRevealOrOpen,
+  onNotify,
+}: FormulaQuoteExportPanelProps): ReactElement {
+  const customerInputId = useId();
+  const customerErrorId = useId();
+  const currencySelectId = useId();
+  const fxInputId = useId();
+  const taxInputId = useId();
+  const notesInputId = useId();
+
+  const [customerName, setCustomerName] = useState<string>("");
+  const [customerTouched, setCustomerTouched] = useState<boolean>(false);
+  const [quoteSubmitted, setQuoteSubmitted] = useState<boolean>(false);
+  const [currency, setCurrency] = useState<"CNY" | "USD" | "EUR">("CNY");
+  const [fxRateDraft, setFxRateDraft] = useState<string>("");
+  const [taxPercentDraft, setTaxPercentDraft] = useState<string>("0");
+  const [quoteNotes, setQuoteNotes] = useState<string>("");
+  const [rows, setRows] = useState<DraftQuoteRow[]>(() => [createEmptyRow("row-1")]);
+  const [quoteBusy, setQuoteBusy] = useState<boolean>(false);
+  const [quoteError, setQuoteError] = useState<string | null>(null);
+  const [quoteReceipt, setQuoteReceipt] = useState<FormulaQuoteExportReceipt | null>(null);
+
+  const nextRowIdRef = useRef<number>(2);
+  const lastSeedSignalRef = useRef<number>(0);
+  const quoteInFlightRef = useRef<boolean>(false);
+  const customerInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 仅在弹窗新打开（openSignal 递增）时回填默认汇率与客户名，绝不覆盖用户主动清空的操作
+  useEffect(() => {
+    if (openSignal === 0 || openSignal === lastSeedSignalRef.current) return;
+    lastSeedSignalRef.current = openSignal;
+    if (typeof defaultFxRate === "number" && Number.isFinite(defaultFxRate) && defaultFxRate > 0) {
+      setFxRateDraft((prev) => (prev.trim() ? prev : String(defaultFxRate)));
+    }
+    const cleanDefault = defaultCustomerName.trim();
+    if (cleanDefault) {
+      setCustomerName((prev) => (prev.trim() ? prev : cleanDefault));
+    }
+  }, [openSignal, defaultFxRate, defaultCustomerName]);
+
+  const showCustomerError = (quoteSubmitted || customerTouched) && !customerName.trim();
+
+  const quotePreview = useMemo(() => {
+    let subtotal = 0;
+    for (const r of rows) {
+      const q = Number(r.qty);
+      const p = Number(r.unitPrice);
+      if (Number.isFinite(q) && q > 0 && Number.isFinite(p) && p >= 0) {
+        const line = q * p;
+        if (Number.isFinite(line)) subtotal += line;
+      }
+    }
+    const taxPct = Number(taxPercentDraft);
+    const safeTaxPct = Number.isFinite(taxPct) && taxPct >= 0 && taxPct <= 100 ? taxPct : 0;
+    const tax = subtotal * (safeTaxPct / 100);
+    const grand = subtotal + tax;
+    const fx = Number(fxRateDraft);
+    const validFx = Number.isFinite(fx) && fx > 0 ? fx : null;
+    let convertedLabel: string | null = null;
+    if (validFx && Number.isFinite(grand) && grand > 0) {
+      if (currency === "CNY") convertedLabel = `约 USD ${formatMoney(grand / validFx)}`;
+      else if (currency === "USD") convertedLabel = `约 CNY ${formatMoney(grand * validFx)}`;
+    }
+    return { subtotal, tax, grand, convertedLabel };
+  }, [rows, taxPercentDraft, fxRateDraft, currency]);
+
+  const handleAddRow = () => {
+    const nextId = `row-${nextRowIdRef.current}`;
+    nextRowIdRef.current += 1;
+    setRows((prev) => [...prev, createEmptyRow(nextId)]);
+  };
+
+  const handleRemoveRow = (id: string) => {
+    setRows((prev) => (prev.length <= 1 ? prev : prev.filter((r) => r.id !== id)));
+  };
+
+  const handleUpdateRow = (
+    id: string,
+    field: "name" | "qty" | "unitPrice" | "note",
+    value: string,
+  ) => {
+    setRows((prev) => prev.map((r) => (r.id === id ? { ...r, [field]: value } : r)));
+  };
+
+  const handleExportQuote = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (quoteInFlightRef.current) return;
+    setQuoteSubmitted(true);
+    setQuoteError(null);
+    const cleanCustomer = customerName.trim();
+    if (!cleanCustomer) {
+      setQuoteError("请先填写客户名称，再点击生成 Excel 报价单。");
+      customerInputRef.current?.focus();
+      return;
+    }
+
+    const parsedItems = [];
+    for (let i = 0; i < rows.length; i += 1) {
+      const r = rows[i];
+      const name = r.name.trim();
+      const qty = Number(r.qty);
+      const unitPrice = Number(r.unitPrice);
+      if (!name) {
+        setQuoteError(`第 ${i + 1} 行还没填产品名称，请补全后再点生成。`);
+        return;
+      }
+      if (!Number.isFinite(qty) || qty <= 0) {
+        setQuoteError(`第 ${i + 1} 行「${name}」的数量需要大于 0，请检查后重试。`);
+        return;
+      }
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        setQuoteError(`第 ${i + 1} 行「${name}」的单价不能为负数，请检查后重试。`);
+        return;
+      }
+      parsedItems.push({ name, qty, unit_price: unitPrice, note: r.note.trim() || undefined });
+    }
+
+    const fxNum = Number(fxRateDraft.trim());
+    const taxNum = Number(taxPercentDraft.trim());
+
+    quoteInFlightRef.current = true;
+    setQuoteBusy(true);
+    try {
+      const res = await callBackendRpc<FormulaQuoteExportReceipt>("export_formula_quote_xlsx", {
+        customer_name: cleanCustomer,
+        currency,
+        usd_cny_rate: Number.isFinite(fxNum) && fxNum > 0 ? fxNum : undefined,
+        tax_rate_percent: Number.isFinite(taxNum) && taxNum >= 0 && taxNum <= 100 ? taxNum : 0,
+        notes: quoteNotes.trim() || undefined,
+        items: parsedItems,
+      });
+      if (!res.ok) {
+        setQuoteError(
+          `${res.error.message} ${res.error.hint || "请核对客户信息与导出目录后重试。"}`,
+        );
+        return;
+      }
+      setQuoteReceipt(res.data);
+      onNotify?.("公式报价单已保存到导出目录，可打开预览或拖入微信。");
+    } catch (err) {
+      console.error("[FormulaQuoteExportPanel] export_formula_quote_xlsx failed:", err);
+      setQuoteError("生成 Excel 报价单时发生意外中断，请检查明细数字与导出目录后重试。");
+    } finally {
+      quoteInFlightRef.current = false;
+      setQuoteBusy(false);
+    }
+  };
+
+  return (
+    <form
+      id={panelId}
+      role="tabpanel"
+      aria-labelledby={tabId}
+      hidden={hidden}
+      className="form-stack"
+      noValidate
+      onSubmit={handleExportQuote}
+      data-testid="formula-quote-panel"
+    >
+      <h3 className="visually-hidden">一键生成公式报价单</h3>
+      <p className="field-hint">
+        生成的 Excel 报价单内置实时可算公式（数量×单价、自动汇总、税额与汇率折算），只保存到导出目录（
+        <span className="mono">{exportDirLabel}</span>）。
+      </p>
+
+      <div className="inline-form-grid">
+        <div className="field-group">
+          <label htmlFor={customerInputId} className="field-label">
+            客户名称
+          </label>
+          <input
+            ref={customerInputRef}
+            id={customerInputId}
+            type="text"
+            required
+            aria-invalid={showCustomerError ? "true" : "false"}
+            aria-describedby={showCustomerError ? customerErrorId : undefined}
+            className="text-input"
+            placeholder="例如：北美五金-张总"
+            value={customerName}
+            onBlur={() => setCustomerTouched(true)}
+            onChange={(e) => {
+              setCustomerName(e.target.value);
+              setQuoteError(null);
+            }}
+          />
+          {showCustomerError && (
+            <div id={customerErrorId} className="field-error field-error-visible">
+              <IconAlert size={16} />
+              <span>请先填写客户名称。</span>
+            </div>
+          )}
+        </div>
+
+        <div className="field-group">
+          <label htmlFor={currencySelectId} className="field-label">
+            报价币种
+          </label>
+          <div className="select-wrap">
+            <select
+              id={currencySelectId}
+              className="select-control"
+              value={currency}
+              onChange={(e) => setCurrency(e.target.value as "CNY" | "USD" | "EUR")}
+            >
+              <option value="CNY">人民币（CNY）</option>
+              <option value="USD">美元（USD）</option>
+              <option value="EUR">欧元（EUR）</option>
+            </select>
+            <IconChevronDown size={16} className="select-chevron" />
+          </div>
+        </div>
+      </div>
+
+      <div className="inline-form-grid">
+        <div className="field-group">
+          <label htmlFor={fxInputId} className="field-label">
+            美元汇率（自动带入设置，留空不折算）
+          </label>
+          <input
+            id={fxInputId}
+            type="number"
+            min={0.01}
+            max={100}
+            step="0.01"
+            className="text-input mono"
+            placeholder="例如 7.25"
+            value={fxRateDraft}
+            onChange={(e) => setFxRateDraft(e.target.value)}
+          />
+        </div>
+
+        <div className="field-group">
+          <label htmlFor={taxInputId} className="field-label">
+            税率（%，默认 0 不加税）
+          </label>
+          <input
+            id={taxInputId}
+            type="number"
+            min={0}
+            max={100}
+            step="0.1"
+            className="text-input mono"
+            placeholder="0"
+            value={taxPercentDraft}
+            onChange={(e) => setTaxPercentDraft(e.target.value)}
+          />
+        </div>
+      </div>
+
+      <div className="field-group">
+        <div className="card-header">
+          <span className="field-label">产品明细（共 {rows.length} 项）</span>
+          <button
+            type="button"
+            className="btn btn-compact"
+            data-testid="quote-add-row-btn"
+            onClick={handleAddRow}
+          >
+            <IconPlus size={16} />
+            <span>添加一行产品</span>
+          </button>
+        </div>
+
+        {rows.map((row, idx) => {
+          const rowSub =
+            (Number.isFinite(Number(row.qty)) ? Number(row.qty) : 0) *
+            (Number.isFinite(Number(row.unitPrice)) ? Number(row.unitPrice) : 0);
+          return (
+            <div key={row.id} className="quote-item-card" data-testid={`quote-row-${idx}`}>
+              <div className="card-header">
+                <span className="muted-copy">
+                  第 {idx + 1} 项 · 预计小计 {currency} {formatMoney(Math.max(0, rowSub))}
+                </span>
+                {rows.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    aria-label={`删除第 ${idx + 1} 行产品`}
+                    onClick={() => handleRemoveRow(row.id)}
+                  >
+                    <IconTrash size={16} />
+                    <span>删除</span>
+                  </button>
+                )}
+              </div>
+              <div className="quote-item-grid">
+                <input
+                  type="text"
+                  required
+                  className="text-input"
+                  aria-label={`第 ${idx + 1} 项产品名称`}
+                  placeholder="品名 / 规格（必填）"
+                  value={row.name}
+                  onChange={(e) => handleUpdateRow(row.id, "name", e.target.value)}
+                />
+                <input
+                  type="number"
+                  min={0.01}
+                  step="any"
+                  required
+                  className="text-input mono"
+                  aria-label={`第 ${idx + 1} 项数量`}
+                  placeholder="数量"
+                  value={row.qty}
+                  onChange={(e) => handleUpdateRow(row.id, "qty", e.target.value)}
+                />
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  required
+                  className="text-input mono"
+                  aria-label={`第 ${idx + 1} 项单价`}
+                  placeholder={`单价 (${currency})`}
+                  value={row.unitPrice}
+                  onChange={(e) => handleUpdateRow(row.id, "unitPrice", e.target.value)}
+                />
+                <input
+                  type="text"
+                  className="text-input"
+                  aria-label={`第 ${idx + 1} 项备注`}
+                  placeholder="备注（选填，如交期/包装）"
+                  value={row.note}
+                  onChange={(e) => handleUpdateRow(row.id, "note", e.target.value)}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="field-group">
+        <label htmlFor={notesInputId} className="field-label">
+          报价说明 / 交期条款（选填）
+        </label>
+        <input
+          id={notesInputId}
+          type="text"
+          className="text-input"
+          placeholder="例如：报价有效期 15 天，款到后 7 个工作日发货"
+          value={quoteNotes}
+          onChange={(e) => setQuoteNotes(e.target.value)}
+        />
+      </div>
+
+      <div className="quote-summary-strip" aria-live="polite">
+        <span className="field-label">
+          实时试算合计：{currency} {formatMoney(quotePreview.grand)}
+        </span>
+        <span className="muted-copy mono">
+          小计 {formatMoney(quotePreview.subtotal)}
+          {quotePreview.tax > 0 ? ` + 税额 ${formatMoney(quotePreview.tax)}` : ""}
+          {quotePreview.convertedLabel ? ` · ${quotePreview.convertedLabel}` : ""}
+        </span>
+      </div>
+
+      {quoteError && (
+        <div className="status-banner status-banner-error" role="alert">
+          <div className="banner-title-row">
+            <IconAlert size={16} />
+            <span>暂时没能生成报价单</span>
+          </div>
+          <p className="body-copy">{quoteError}</p>
+        </div>
+      )}
+
+      <div className="deliverable-actions">
+        <button
+          type="submit"
+          className="btn btn-primary"
+          data-testid="quote-submit-btn"
+          disabled={quoteBusy}
+        >
+          <IconCheck size={16} />
+          <span>{quoteBusy ? "正在生成 Excel 报价单…" : "一键生成 Excel 报价单"}</span>
+        </button>
+      </div>
+
+      {quoteReceipt && (
+        <section
+          className="status-banner status-banner-success"
+          aria-live="polite"
+          data-testid="quote-result-card"
+        >
+          <div className="banner-title-row">
+            <IconCheck size={16} />
+            <span>含自动汇总公式 · 已保存到导出目录</span>
+          </div>
+          <p className="body-copy">
+            已保存副本，可打开预览或拖入微信 · {quoteReceipt.customer_name} · 共{" "}
+            {quoteReceipt.item_count} 项产品 · 合计 {quoteReceipt.currency}{" "}
+            {formatMoney(quoteReceipt.grand_total)}
+            {quoteReceipt.converted_currency && quoteReceipt.converted_total != null
+              ? `（折合 ${quoteReceipt.converted_currency} ${formatMoney(quoteReceipt.converted_total)}）`
+              : ""}
+            · 内含 {quoteReceipt.formula_count} 条实时公式
+          </p>
+          {quoteReceipt.template_used && (
+            <p className="muted-copy">已只读参考模板夹命名，原模板完好未改动。</p>
+          )}
+          <p className="muted-copy mono">{quoteReceipt.output_path}</p>
+          <div className="deliverable-actions">
+            <button
+              type="button"
+              className="btn btn-compact"
+              data-testid="quote-open-file-btn"
+              onClick={() => void onRevealOrOpen(quoteReceipt.output_path, true)}
+            >
+              <IconFile size={16} />
+              <span>打开报价单</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-compact"
+              data-testid="quote-reveal-finder-btn"
+              onClick={() => void onRevealOrOpen(quoteReceipt.output_path, false)}
+            >
+              <IconFolder size={16} />
+              <span>在访达中显示</span>
+            </button>
+          </div>
+        </section>
+      )}
+    </form>
+  );
+});

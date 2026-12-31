@@ -1372,6 +1372,7 @@ export interface WatermarkDeliverableReceipt {
   source_sha256_before: string;
   source_sha256_after: string;
   original_untouched: boolean;
+  source_unchanged?: boolean;
   output_sha256: string;
   output_bytes: number;
   backend: string;

@@ -1,5 +1,5 @@
-import { memo, useState, type ReactElement } from "react";
-import { IconFolder, IconSendExternal } from "../components/Icons";
+import { memo, useRef, useState, type ReactElement } from "react";
+import { IconFolder } from "../components/Icons";
 import { pickDirectory, revealInFinder } from "../lib/bridge";
 import type { AppSettings } from "../types";
 
@@ -15,6 +15,8 @@ export const SalesWorkspaceSettingsSection = memo(function SalesWorkspaceSetting
   onNotify,
 }: SalesWorkspaceSettingsSectionProps): ReactElement {
   const [pickingField, setPickingField] = useState<string | null>(null);
+  const latestSettingsRef = useRef<AppSettings>(settings);
+  latestSettingsRef.current = settings;
   const rateValue =
     typeof settings.usd_cny_rate === "number" && Number.isFinite(settings.usd_cny_rate)
       ? String(settings.usd_cny_rate)
@@ -31,30 +33,42 @@ export const SalesWorkspaceSettingsSection = memo(function SalesWorkspaceSetting
     currentVal: string,
   ) => {
     setPickingField(field);
-    const res = await pickDirectory(title, currentVal);
-    setPickingField(null);
-    if (!res.supported) {
-      onNotify?.("网页预览模式可直接输入路径；在桌面版点此按钮会弹出系统文件夹窗口。");
-      return;
-    }
-    if (res.error) {
-      onNotify?.(`打开文件夹窗口失败：${res.error}，请重试或直接输入路径。`);
-      return;
-    }
-    if (res.path) {
-      onSettingsChange({ ...settings, [field]: res.path });
-      onNotify?.("已选好文件夹，记得点底部「保存设置」生效。");
+    try {
+      const res = await pickDirectory(title, currentVal);
+      if (!res.supported) {
+        onNotify?.("网页预览模式可直接输入路径；在桌面版点此按钮会弹出系统文件夹窗口。");
+        return;
+      }
+      if (res.error) {
+        onNotify?.(`打开文件夹窗口失败：${res.error}，请重试或直接输入路径。`);
+        return;
+      }
+      if (res.path) {
+        onSettingsChange({ ...latestSettingsRef.current, [field]: res.path });
+        onNotify?.("已选好文件夹，记得点底部「保存设置」生效。");
+      }
+    } catch (err) {
+      console.error("[SalesWorkspaceSettingsSection] pickDirectory failed:", err);
+      onNotify?.("打开文件夹窗口时发生意外中断，请重试或直接输入路径。");
+    } finally {
+      setPickingField(null);
     }
   };
 
   const handleOpenExportDir = async () => {
-    const target = exportDirValue.trim() || "~/Downloads/WeSlack-Exports";
-    const res = await revealInFinder(target, true);
-    if (!res.ok) {
-      onNotify?.(res.error || "未能打开导出目录，请先检查目录路径并重试。");
-      return;
+    const target =
+      latestSettingsRef.current.export_output_dir?.trim() || "~/Downloads/WeSlack-Exports";
+    try {
+      const res = await revealInFinder(target, true);
+      if (!res.ok) {
+        onNotify?.(res.error || "未能打开导出目录，请先检查目录路径并重试。");
+        return;
+      }
+      onNotify?.(res.hint || "已在访达中打开导出目录");
+    } catch (err) {
+      console.error("[SalesWorkspaceSettingsSection] revealInFinder failed:", err);
+      onNotify?.("未能打开导出目录，请先检查目录路径并重试。");
     }
-    onNotify?.(res.hint || "已在访达中打开导出目录");
   };
 
   return (
@@ -171,7 +185,7 @@ export const SalesWorkspaceSettingsSection = memo(function SalesWorkspaceSetting
             disabled={pickingField !== null}
             onClick={() => void handleOpenExportDir()}
           >
-            <IconSendExternal size={16} />
+            <IconFolder size={16} />
             <span>打开导出目录</span>
           </button>
         </div>

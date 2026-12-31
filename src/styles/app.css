@@ -801,7 +801,8 @@ code,
   color: var(--color-danger);
 }
 
-:is(input, select, textarea):is(:user-invalid, .user-invalid-fallback) + .field-error {
+:is(input, select, textarea):is(:user-invalid, .user-invalid-fallback) + .field-error,
+.field-error.field-error-visible {
   display: flex;
 }
 
@@ -4050,6 +4051,10 @@ dialog.modal-sheet.deliverables-dialog {
   padding: var(--space-1);
   border-radius: var(--radius-md);
   background-color: var(--color-surface-subtle);
+}
+
+.form-stack[hidden] {
+  display: none;
 }
 
 .quote-item-card {

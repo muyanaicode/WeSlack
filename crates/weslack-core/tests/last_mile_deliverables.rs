@@ -1,8 +1,13 @@
-//! Track 4 · Last-Mile Novice-Visible Loop 集成测试：
-//! 1. 原件只读加水印（PNG/JPG/WebP/PDF）：输出仅落入独立导出目录、原件 SHA-256 逐字节不变、路径穿越/只读目录/覆写原件 100% 拒绝；
-//! 2. 一键生成真实公式 `.xlsx` 报价单：标准 OOXML ZIP 校验、含真实可算公式（`C*D` / `SUM` / 税额 / 合计 / 汇率）、零 `#REF!`、
-//!    XML 特殊字符严格转义、仅写导出目录且绝不改动 `quote_template_dir` 模板原件；
-//! 3. `open_export_path` 安全边界校验（阻断凭据/数据库/可执行脚本，放行导出目录与安全交付物）。
+//! Track 4 · Last-Mile Novice-Visible Loop 集成与安全回归测试：
+//! 1. 原件只读加水印（PNG/JPG/WebP/PDF）：输出仅落入独立导出目录、原件 SHA-256 前后逐字节不变
+//!    （含 `source_sha256_before == source_sha256_after` 与 `source_unchanged: true`）、路径穿越/只读目录/覆写原件 100% 拒绝；
+//! 2. ImageMagick `@file` 与 `%` 转义注入防御：传 `@/etc/hosts` 与 `@<多行秘密文件>` 绝不读取文件内容，
+//!    控制字符与 >120 字符水印均被拒绝；
+//! 3. 一键生成真实公式 `.xlsx` 报价单：标准 OOXML ZIP 校验、含真实可算公式（`C*D`/`SUM`/税额/合计/汇率）、
+//!    零 `#REF!`、防御 Excel/DDE 公式注入（`=CMD|' /C calc'!A0` 等前缀 `'`）、XML 1.0 非法字符（`U+FFFE`/`U+FFFF`）剥离、
+//!    非有限/溢出总计拒绝、仅写导出目录且绝不改动 `quote_template_dir` 模板原件；
+//! 4. `validate_reveal_or_open_path` / `open_export_path` 安全边界：先 canonicalize 阻断软链逃逸至 `.weslack`/`.ssh`/`/etc/hosts`、
+//!    阻断 `.app`/`.workflow`/`.scptd` 等 macOS bundle 目录执行、阻断非导出目录直开与可执行脚本。
 
 use serde_json::json;
 use std::collections::HashMap;
@@ -11,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use weslack_core::rpc::dispatch_rpc;
-use weslack_core::sales_deliverables::sha256_file_hex;
+use weslack_core::sales_deliverables::{
+    escape_magick_annotate_text, neutralize_excel_formula_injection, sha256_file_hex,
+    validate_reveal_or_open_path,
+};
 use weslack_core::storage::HybridStore;
 
 struct TempDirGuard {
@@ -75,9 +83,12 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
 /// 纯 Rust 解析 ZIP STORE 归档并逐条核验签名、CRC-32 与文件体。
 fn parse_and_verify_zip_store(bytes: &[u8]) -> HashMap<String, Vec<u8>> {
     assert!(bytes.len() >= 22, "ZIP too small");
-    // Locate EOCD at end (no comment)
     let eocd_off = bytes.len() - 22;
-    assert_eq!(&bytes[eocd_off..eocd_off + 4], b"PK\x05\x06", "missing EOCD signature");
+    assert_eq!(
+        &bytes[eocd_off..eocd_off + 4],
+        b"PK\x05\x06",
+        "missing EOCD signature"
+    );
     let count = u16::from_le_bytes([bytes[eocd_off + 10], bytes[eocd_off + 11]]) as usize;
     let cd_size = u32::from_le_bytes([
         bytes[eocd_off + 12],
@@ -124,10 +135,14 @@ fn parse_and_verify_zip_store(bytes: &[u8]) -> HashMap<String, Vec<u8>> {
             .expect("utf8 name")
             .to_string();
 
-        // Check local header
-        assert_eq!(&bytes[local_off..local_off + 4], b"PK\x03\x04", "missing local header");
+        assert_eq!(
+            &bytes[local_off..local_off + 4],
+            b"PK\x03\x04",
+            "missing local header"
+        );
         let l_name_len = u16::from_le_bytes([bytes[local_off + 26], bytes[local_off + 27]]) as usize;
-        let l_extra_len = u16::from_le_bytes([bytes[local_off + 28], bytes[local_off + 29]]) as usize;
+        let l_extra_len =
+            u16::from_le_bytes([bytes[local_off + 28], bytes[local_off + 29]]) as usize;
         let data_start = local_off + 30 + l_name_len + l_extra_len;
         let data = bytes[data_start..data_start + size].to_vec();
         assert_eq!(crc32_ieee(&data), crc, "CRC-32 mismatch for {name}");
@@ -158,6 +173,27 @@ fn setup_store_with_dirs(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     drop(store);
 
     (db_path, catalog_dir, template_dir, export_dir)
+}
+
+fn count_nonwhite_pixels(magick_bin: &Path, img: &Path) -> u64 {
+    let cp = Command::new(magick_bin)
+        .args([
+            img.as_os_str(),
+            std::ffi::OsStr::new("-colorspace"),
+            std::ffi::OsStr::new("Gray"),
+            std::ffi::OsStr::new("-threshold"),
+            std::ffi::OsStr::new("98%"),
+            std::ffi::OsStr::new("-format"),
+            std::ffi::OsStr::new("%[fx:int(w*h*(1-mean))]"),
+            std::ffi::OsStr::new("info:"),
+        ])
+        .output()
+        .expect("count dark pixels");
+    assert!(cp.status.success(), "pixel count failed");
+    String::from_utf8_lossy(&cp.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
 }
 
 #[test]
@@ -204,9 +240,15 @@ fn watermark_preserves_original_sha256_writes_only_to_export_dir_and_blocks_trav
                 "recipient_label": "雪潮电器 张总 13800138000"
             }),
         );
-        assert_eq!(resp["ok"], json!(true), "watermark RPC failed for {}: {resp}", src.display());
+        assert_eq!(
+            resp["ok"],
+            json!(true),
+            "watermark RPC failed for {}: {resp}",
+            src.display()
+        );
         let data = &resp["data"];
         assert_eq!(data["original_untouched"], json!(true));
+        assert_eq!(data["source_unchanged"], json!(true));
         assert_eq!(data["source_sha256_before"].as_str(), Some(before.as_str()));
         assert_eq!(data["source_sha256_after"].as_str(), Some(before.as_str()));
         assert_ne!(data["output_sha256"].as_str(), Some(before.as_str()));
@@ -220,7 +262,6 @@ fn watermark_preserves_original_sha256_writes_only_to_export_dir_and_blocks_trav
         );
         assert!(fs::metadata(&out_path).unwrap().len() > 0);
 
-        // Independently verify source file SHA-256 on disk did not change by 1 byte
         let disk_after = sha256_file_hex(src).expect("disk sha after");
         assert_eq!(disk_after, before, "original file mutated on disk!");
     }
@@ -228,7 +269,12 @@ fn watermark_preserves_original_sha256_writes_only_to_export_dir_and_blocks_trav
     // Fail-closed security checks:
     // 1. Path traversal in output_filename -> rejected
     let before_png = sha256_file_hex(&src_png).unwrap();
-    for bad_name in ["../escape.png", "sub/escape.png", "..\\escape.png", ".hidden.png"] {
+    for bad_name in [
+        "../escape.png",
+        "sub/escape.png",
+        "..\\escape.png",
+        ".hidden.png",
+    ] {
         let bad_resp = dispatch_rpc(
             &db_path,
             "export_watermarked_deliverable",
@@ -241,16 +287,18 @@ fn watermark_preserves_original_sha256_writes_only_to_export_dir_and_blocks_trav
         assert_eq!(bad_resp["ok"], json!(false), "traversal `{bad_name}` MUST fail");
     }
 
-    // 2. Empty recipient -> rejected
-    let empty_rec = dispatch_rpc(
-        &db_path,
-        "export_watermarked_deliverable",
-        &json!({
-            "source_path": src_png.to_string_lossy(),
-            "recipient_label": "   "
-        }),
-    );
-    assert_eq!(empty_rec["ok"], json!(false));
+    // 2. Empty recipient, control chars/newline, and >120-char text -> rejected
+    for bad_rec in ["   ", "客户\n注入", "客户\0空字节", &"长".repeat(121)] {
+        let bad_res = dispatch_rpc(
+            &db_path,
+            "export_watermarked_deliverable",
+            &json!({
+                "source_path": src_png.to_string_lossy(),
+                "recipient_label": bad_rec
+            }),
+        );
+        assert_eq!(bad_res["ok"], json!(false), "bad recipient must be rejected");
+    }
 
     // 3. Unsupported extension -> rejected
     let txt_file = catalog_dir.join("note.txt");
@@ -265,7 +313,7 @@ fn watermark_preserves_original_sha256_writes_only_to_export_dir_and_blocks_trav
     );
     assert_eq!(bad_ext["ok"], json!(false));
 
-    // 4. Attempting to overwrite source even if source lives inside export_dir -> rejected
+    // 4. Attempting to overwrite source even if source lives inside export_dir -> auto-dedups & never overwrites
     let src_in_export = export_dir.join("same-name.png");
     fs::copy(&src_png, &src_in_export).unwrap();
     let before_exp_src = sha256_file_hex(&src_in_export).unwrap();
@@ -278,7 +326,6 @@ fn watermark_preserves_original_sha256_writes_only_to_export_dir_and_blocks_trav
             "output_filename": "same-name.png"
         }),
     );
-    // allocate_unique_export_path auto-bumps to same-name-1.png and NEVER overwrites same-name.png
     assert_eq!(overwrite_resp["ok"], json!(true));
     let out_p = PathBuf::from(overwrite_resp["data"]["output_path"].as_str().unwrap());
     assert_ne!(
@@ -291,33 +338,100 @@ fn watermark_preserves_original_sha256_writes_only_to_export_dir_and_blocks_trav
 }
 
 #[test]
-fn formula_quote_xlsx_has_live_excel_formulas_zero_ref_escaped_xml_and_untouched_template() {
+fn watermark_neutralizes_imagemagick_at_file_and_percent_injection() {
+    let Some(magick_bin) = find_bin("magick") else {
+        panic!("test requires local ImageMagick `magick` binary");
+    };
+    assert_eq!(escape_magick_annotate_text("@/etc/hosts"), r"\@/etc/hosts");
+    assert_eq!(escape_magick_annotate_text("  @/etc/hosts"), r"\@/etc/hosts");
+    assert_eq!(escape_magick_annotate_text("%f %[width]"), "%%f %%[width]");
+    assert_eq!(escape_magick_annotate_text(r"\@/etc/hosts"), r"\\@/etc/hosts");
+
+    let tmp = TempDirGuard::new("wm-inject");
+    let (db_path, catalog_dir, _template_dir, _export_dir) = setup_store_with_dirs(&tmp.dir);
+    let src_png = catalog_dir.join("white.png");
+    let st = Command::new(&magick_bin)
+        .args(["-size", "640x480", "xc:#ffffff", &src_png.to_string_lossy()])
+        .status()
+        .expect("seed white png");
+    assert!(st.success());
+
+    // 1. Test explicit `@/etc/hosts` vs literal `#/etc/hosts`: pixel footprint MUST be nearly identical
+    // (if ImageMagick read /etc/hosts, pixel footprint jumps by 10x+!)
+    let at_hosts_resp = dispatch_rpc(
+        &db_path,
+        "export_watermarked_deliverable",
+        &json!({
+            "source_path": src_png.to_string_lossy(),
+            "recipient_label": "客户测试",
+            "watermark_text": "@/etc/hosts"
+        }),
+    );
+    assert_eq!(at_hosts_resp["ok"], json!(true), "at_hosts failed: {at_hosts_resp}");
+    assert_eq!(at_hosts_resp["data"]["source_unchanged"], json!(true));
+    let at_hosts_out = PathBuf::from(at_hosts_resp["data"]["output_path"].as_str().unwrap());
+
+    let lit_hosts_resp = dispatch_rpc(
+        &db_path,
+        "export_watermarked_deliverable",
+        &json!({
+            "source_path": src_png.to_string_lossy(),
+            "recipient_label": "客户测试",
+            "watermark_text": "#/etc/hosts"
+        }),
+    );
+    assert_eq!(lit_hosts_resp["ok"], json!(true));
+    let lit_hosts_out = PathBuf::from(lit_hosts_resp["data"]["output_path"].as_str().unwrap());
+
+    let at_px = count_nonwhite_pixels(&magick_bin, &at_hosts_out);
+    let lit_px = count_nonwhite_pixels(&magick_bin, &lit_hosts_out);
+    assert!(at_px > 100 && lit_px > 100, "watermark must actually render pixels");
+    assert!(
+        at_px < lit_px * 2,
+        "@/etc/hosts MUST render literally and NEVER read /etc/hosts (at_px={at_px}, lit_px={lit_px})"
+    );
+}
+
+#[test]
+fn formula_quote_xlsx_has_live_excel_formulas_neutralizes_injection_and_rejects_overflow() {
     let tmp = TempDirGuard::new("xlsx");
     let (db_path, _catalog_dir, template_dir, export_dir) = setup_store_with_dirs(&tmp.dir);
     let canon_export = fs::canonicalize(&export_dir).unwrap();
+
+    // Unit-check formula neutralization helper directly
+    assert_eq!(
+        neutralize_excel_formula_injection("=CMD|' /C calc'!A0"),
+        "'=CMD|' /C calc'!A0"
+    );
+    assert_eq!(neutralize_excel_formula_injection("+1+1"), "'+1+1");
+    assert_eq!(neutralize_excel_formula_injection("-2+3"), "'-2+3");
+    assert_eq!(neutralize_excel_formula_injection("@SUM(1,2)"), "'@SUM(1,2)");
+    assert_eq!(neutralize_excel_formula_injection("  =HYPERLINK()"), "'  =HYPERLINK()");
+    assert_eq!(neutralize_excel_formula_injection("Acme Corp"), "Acme Corp");
 
     // Place a read-only template in quote_template_dir and hash it
     let template_file = template_dir.join("派宝标准报价模板.xlsx");
     fs::write(&template_file, b"READONLY-TEMPLATE-SENTINEL-BYTES-2026").unwrap();
     let template_sha_before = sha256_file_hex(&template_file).unwrap();
 
+    // Include XML special chars, Excel formula/DDE injection payloads, AND disallowed XML 1.0 chars (U+FFFE/U+FFFF)
     let resp = dispatch_rpc(
         &db_path,
         "export_formula_quote_xlsx",
         &json!({
-            "customer_name": "Acme <R&D> & \"Pro\" '2026'",
+            "customer_name": "=CMD|' /C calc'!A0 <R&D> \"Pro\"\u{FFFE}\u{FFFF}",
             "currency": "CNY",
             "tax_rate_percent": 13,
-            "notes": "交期 15 天 & 含包装 <FOB>",
+            "notes": "+1+2 交期 15 天 <FOB>",
             "items": [
                 {
-                    "name": "304 不锈钢铰链 <A&B>",
+                    "name": "=HYPERLINK(\"http://evil.invalid\") 304铰链 <A&B>",
                     "qty": 500,
                     "unit_price": 18.5,
-                    "note": "激光刻字 \"Logo\""
+                    "note": "@SUM(1,2) 激光刻字 \"Logo\""
                 },
                 {
-                    "name": "包装彩盒 & 说明书",
+                    "name": "-2+3 包装彩盒 & 说明书",
                     "qty": 200,
                     "unit_price": 4.25
                 }
@@ -327,10 +441,10 @@ fn formula_quote_xlsx_has_live_excel_formulas_zero_ref_escaped_xml_and_untouched
     assert_eq!(resp["ok"], json!(true), "formula quote RPC failed: {resp}");
     let data = &resp["data"];
     assert_eq!(data["item_count"], json!(2));
-    assert_eq!(data["subtotal"], json!(10100.0)); // 500*18.5 + 200*4.25 = 9250 + 850 = 10100
-    assert_eq!(data["tax_amount"], json!(1313.0)); // 10100 * 0.13 = 1313
-    assert_eq!(data["grand_total"], json!(11413.0)); // 10100 + 1313 = 11413
-    assert_eq!(data["usd_cny_rate"], json!(7.25)); // auto-pulled from settings!
+    assert_eq!(data["subtotal"], json!(10100.0));
+    assert_eq!(data["tax_amount"], json!(1313.0));
+    assert_eq!(data["grand_total"], json!(11413.0));
+    assert_eq!(data["usd_cny_rate"], json!(7.25));
     assert_eq!(data["converted_currency"], json!("USD"));
     assert_eq!(data["template_untouched"], json!(true));
     assert!(data["template_used"]
@@ -377,11 +491,30 @@ fn formula_quote_xlsx_has_live_excel_formulas_zero_ref_escaped_xml_and_untouched
     assert!(!sheet_xml.contains("#REF!"), "sheet MUST contain ZERO #REF!");
     assert!(!sheet_xml.contains("#VALUE!"), "sheet MUST contain ZERO #VALUE!");
 
-    // Verify strict XML escaping of customer & item names
-    assert!(sheet_xml.contains("Acme &lt;R&amp;D&gt; &amp; &quot;Pro&quot; &apos;2026&apos;"));
-    assert!(sheet_xml.contains("304 不锈钢铰链 &lt;A&amp;B&gt;"));
+    // Verify Excel formula injection payloads are safely prefixed with `'` (&apos;) & XML-escaped, and U+FFFE/U+FFFF stripped!
+    assert!(
+        sheet_xml.contains("&apos;=CMD|&apos; /C calc&apos;!A0 &lt;R&amp;D&gt; &quot;Pro&quot;"),
+        "customer formula injection MUST be prefixed with single quote: {sheet_xml}"
+    );
+    assert!(
+        sheet_xml.contains("&apos;=HYPERLINK(&quot;http://evil.invalid&quot;) 304铰链 &lt;A&amp;B&gt;"),
+        "item name formula injection MUST be prefixed with single quote"
+    );
+    assert!(
+        sheet_xml.contains("&apos;@SUM(1,2) 激光刻字 &quot;Logo&quot;"),
+        "item note formula injection MUST be prefixed with single quote"
+    );
+    assert!(
+        sheet_xml.contains("&apos;-2+3 包装彩盒 &amp; 说明书"),
+        "leading minus formula injection MUST be prefixed with single quote"
+    );
+    assert!(
+        sheet_xml.contains("&apos;+1+2 交期 15 天 &lt;FOB&gt;"),
+        "notes leading plus formula injection MUST be prefixed with single quote"
+    );
+    assert!(!sheet_xml.contains('\u{FFFE}') && !sheet_xml.contains('\u{FFFF}'));
 
-    // Cross-validate ZIP & XML well-formedness via Python stdlib (zero external deps)
+    // Cross-validate ZIP & XML 1.0 well-formedness via Python stdlib (zero external deps)
     if let Some(python_bin) = find_bin("python3") {
         let py_check = Command::new(&python_bin)
             .args([
@@ -391,8 +524,12 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     assert zf.testzip() is None, 'zip CRC check failed'
     for name in zf.namelist():
         ET.fromstring(zf.read(name))
-    sheet = zf.read('xl/worksheets/sheet1.xml').decode('utf-8')
-    assert '<f>C7*D7</f>' in sheet and '<f>SUM(E7:E8)</f>' in sheet and '#REF!' not in sheet
+    root = ET.fromstring(zf.read('xl/worksheets/sheet1.xml'))
+    ns = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+    b2 = root.find('.//m:c[@r=\"B2\"]/m:is/m:t', ns)
+    assert b2 is not None and b2.text.startswith(\"'=CMD|\"), f'unexpected B2: {b2.text if b2 is not None else None}'
+    b7 = root.find('.//m:c[@r=\"B7\"]/m:is/m:t', ns)
+    assert b7 is not None and b7.text.startswith(\"'=HYPERLINK(\"), f'unexpected B7: {b7.text if b7 is not None else None}'
 ",
                 &out_path.to_string_lossy(),
             ])
@@ -424,7 +561,32 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     let usd_sheet = std::str::from_utf8(&usd_entries["xl/worksheets/sheet1.xml"]).unwrap();
     assert!(usd_sheet.contains("<f>E10*$D$3</f>"));
 
-    // Fail-closed: path traversal & invalid inputs rejected
+    // Fail-closed: non-finite / overflowing totals MUST be rejected (never serialize null!)
+    let overflow_line = dispatch_rpc(
+        &db_path,
+        "export_formula_quote_xlsx",
+        &json!({
+            "customer_name": "Overflow Test",
+            "items": [{ "name": "Huge", "qty": 1e308, "unit_price": 10.0 }]
+        }),
+    );
+    assert_eq!(overflow_line["ok"], json!(false), "line total overflow MUST fail");
+
+    let overflow_round = dispatch_rpc(
+        &db_path,
+        "export_formula_quote_xlsx",
+        &json!({
+            "customer_name": "Overflow Round Test",
+            "items": [{ "name": "Huge2", "qty": 1.0, "unit_price": 1e307 }]
+        }),
+    );
+    assert_eq!(
+        overflow_round["ok"],
+        json!(false),
+        "val*100 overflow MUST fail instead of serializing null"
+    );
+
+    // Fail-closed: path traversal & empty items rejected
     let bad_trav = dispatch_rpc(
         &db_path,
         "export_formula_quote_xlsx",
@@ -449,25 +611,38 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
 }
 
 #[test]
-fn open_export_path_blocks_secrets_and_executables_but_allows_exports() {
+fn open_export_path_blocks_symlinks_to_secrets_macos_bundles_and_non_export_dirs() {
     std::env::set_var("WESLACK_NO_OSASCRIPT", "1");
     let tmp = TempDirGuard::new("open-path");
-    let (db_path, _catalog_dir, _template_dir, export_dir) = setup_store_with_dirs(&tmp.dir);
+    let (db_path, catalog_dir, _template_dir, export_dir) = setup_store_with_dirs(&tmp.dir);
+    let export_str = export_dir.to_string_lossy().to_string();
 
     let ok_xlsx = export_dir.join("quote.xlsx");
     fs::write(&ok_xlsx, b"placeholder").unwrap();
     let bad_sh = export_dir.join("run.sh");
     fs::write(&bad_sh, b"#!/bin/sh\necho nope\n").unwrap();
 
-    // Opening export dir succeeds
+    // 1. Opening configured export_output_dir directly succeeds
     let dir_res = dispatch_rpc(
         &db_path,
         "open_export_path",
-        &json!({ "path": export_dir.to_string_lossy(), "open_file": true }),
+        &json!({ "path": export_str, "open_file": true }),
     );
     assert_eq!(dir_res["ok"], json!(true));
 
-    // Opening .xlsx deliverable succeeds
+    // 2. Opening arbitrary non-export directory with open_file=true is BLOCKED
+    let other_dir_res = dispatch_rpc(
+        &db_path,
+        "open_export_path",
+        &json!({ "path": catalog_dir.to_string_lossy(), "open_file": true }),
+    );
+    assert_eq!(
+        other_dir_res["ok"],
+        json!(false),
+        "opening arbitrary non-export directory MUST be blocked"
+    );
+
+    // 3. Opening .xlsx deliverable inside export_dir succeeds, while .xlsx outside export_dir is BLOCKED
     let file_res = dispatch_rpc(
         &db_path,
         "open_export_path",
@@ -475,7 +650,88 @@ fn open_export_path_blocks_secrets_and_executables_but_allows_exports() {
     );
     assert_eq!(file_res["ok"], json!(true));
 
-    // Opening .sh script directly is blocked
+    let outside_xlsx = catalog_dir.join("catalog.xlsx");
+    fs::write(&outside_xlsx, b"placeholder").unwrap();
+    let outside_open = validate_reveal_or_open_path(
+        &outside_xlsx.to_string_lossy(),
+        Some(&export_str),
+        true,
+    );
+    assert!(
+        outside_open.is_err(),
+        "open_file=true outside export_output_dir MUST fail"
+    );
+
+    // 4. macOS bundle directories (.app, .workflow, .scptd) inside export_dir are BLOCKED for BOTH open_file=true and false!
+    for bundle_name in ["Evil.app", "Auto.workflow", "Run.scptd"] {
+        let bundle_dir = export_dir.join(bundle_name);
+        fs::create_dir_all(&bundle_dir).unwrap();
+        assert!(
+            validate_reveal_or_open_path(&bundle_dir.to_string_lossy(), Some(&export_str), true)
+                .is_err(),
+            "{bundle_name} MUST be blocked when open_file=true"
+        );
+        assert!(
+            validate_reveal_or_open_path(&bundle_dir.to_string_lossy(), Some(&export_str), false)
+                .is_err(),
+            "{bundle_name} MUST be blocked when open_file=false"
+        );
+    }
+
+    // 5. Sensitive dirs (.weslack without trailing slash, .ssh, .pem) & symlinks pointing to them are BLOCKED after canonicalization!
+    let fake_weslack_dir = tmp.dir.join(".weslack");
+    let fake_ssh_dir = tmp.dir.join(".ssh");
+    fs::create_dir_all(&fake_weslack_dir).unwrap();
+    fs::create_dir_all(&fake_ssh_dir).unwrap();
+    let fake_cfg = fake_weslack_dir.join("config.json");
+    let fake_key = fake_ssh_dir.join("id_ed25519");
+    fs::write(&fake_cfg, b"{}").unwrap();
+    fs::write(&fake_key, b"secret").unwrap();
+
+    assert!(
+        validate_reveal_or_open_path(&fake_weslack_dir.to_string_lossy(), Some(&export_str), false)
+            .is_err(),
+        "/.weslack without trailing slash MUST be blocked"
+    );
+    assert!(
+        validate_reveal_or_open_path(&fake_ssh_dir.to_string_lossy(), Some(&export_str), false)
+            .is_err(),
+        "/.ssh MUST be blocked"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_to_weslack = export_dir.join("innocent.txt");
+        std::os::unix::fs::symlink(&fake_cfg, &sym_to_weslack).unwrap();
+        assert!(
+            validate_reveal_or_open_path(&sym_to_weslack.to_string_lossy(), Some(&export_str), true)
+                .is_err(),
+            "symlink to .weslack/config.json MUST be blocked after canonicalization"
+        );
+        assert!(
+            validate_reveal_or_open_path(&sym_to_weslack.to_string_lossy(), Some(&export_str), false)
+                .is_err(),
+            "symlink to .weslack/config.json MUST be blocked for reveal too"
+        );
+
+        let sym_to_ssh = export_dir.join("notes.txt");
+        std::os::unix::fs::symlink(&fake_key, &sym_to_ssh).unwrap();
+        assert!(
+            validate_reveal_or_open_path(&sym_to_ssh.to_string_lossy(), Some(&export_str), true)
+                .is_err(),
+            "symlink to .ssh/id_ed25519 MUST be blocked"
+        );
+
+        let sym_to_hosts = export_dir.join("hosts.txt");
+        std::os::unix::fs::symlink("/etc/hosts", &sym_to_hosts).unwrap();
+        assert!(
+            validate_reveal_or_open_path(&sym_to_hosts.to_string_lossy(), Some(&export_str), true)
+                .is_err(),
+            "symlink escaping to /etc/hosts MUST be blocked"
+        );
+    }
+
+    // 6. Executable scripts and SQLite DB files are blocked
     let sh_res = dispatch_rpc(
         &db_path,
         "open_export_path",
@@ -483,7 +739,6 @@ fn open_export_path_blocks_secrets_and_executables_but_allows_exports() {
     );
     assert_eq!(sh_res["ok"], json!(false));
 
-    // Opening sqlite db is blocked
     let db_res = dispatch_rpc(
         &db_path,
         "open_export_path",
