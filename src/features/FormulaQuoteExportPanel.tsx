@@ -164,7 +164,6 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
     if (pickingTemplateRef.current || quoteInFlightRef.current) return;
     pickingTemplateRef.current = true;
     setPickingTemplate(true);
-    setQuoteError(null);
     try {
       const res = await pickXlsxTemplateFile(
         "请选择公司报价模板或客户 Excel 询价表（只读，绝不改动原件）",
@@ -175,21 +174,25 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         return;
       }
       if (res.error) {
+        setQuoteReceipt(null);
         setQuoteError("未能打开系统文件选择窗口，请重试或直接粘贴 .xlsx 模板文件路径。");
         return;
       }
       if (res.path) {
         const picked = res.path.trim();
         if (!picked.toLowerCase().endsWith(".xlsx")) {
+          setQuoteReceipt(null);
           setQuoteError("请选择 .xlsx 格式的 Excel 模板文件后重试。");
           return;
         }
+        setQuoteError(null);
         setCustomTemplatePath(picked);
         setQuoteReceipt(null);
         onNotify?.("已选择 Excel 模板，补全明细后点下方按钮即可尝试套用生成。");
       }
     } catch (err) {
       console.error("[FormulaQuoteExportPanel] pickXlsxTemplateFile failed:", err);
+      setQuoteReceipt(null);
       setQuoteError("打开模板选择窗口时发生意外中断，请重试或直接粘贴 .xlsx 模板路径。");
     } finally {
       pickingTemplateRef.current = false;
@@ -350,7 +353,7 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
         </div>
         <p className="field-hint" data-testid="quote-template-hint">
           {customTemplatePath.trim()
-            ? `已选择模板「${extractFileName(customTemplatePath)}」，导出时将尝试以只读方式套用并保留原工作表（最终以导出核验为准）。`
+            ? `已选择模板「${extractFileName(customTemplatePath)}」，导出时将尝试以只读方式套用，最终状态以导出结果为准。`
             : "未单独选择时，导出时会尝试自动套用「模板文件夹」里的第一个 .xlsx 文件。"}
         </p>
       </div>
@@ -631,9 +634,14 @@ export const FormulaQuoteExportPanel = memo(function FormulaQuoteExportPanel({
                   : `已只读套用模板「${templateLabel}」，原模板完好未改动。`}
               </p>
             )}
-            {quoteReceipt.template_used && quoteReceipt.template_untouched === true && !templateAppliedMode && (
+            {quoteReceipt.template_used && quoteReceipt.template_untouched === true && quoteReceipt.template_mode === "built_in" && (
               <p className="muted-copy">
-                已按系统标准公式表生成报价单，原模板「{templateLabel}」完好未改动。
+                本次未套用该模板，已改用系统标准公式表生成报价单（原模板「{templateLabel}」完好未改动）。如需套用原模板排版，请确认模板为标准未加密的 .xlsx 文件后重试。
+              </p>
+            )}
+            {quoteReceipt.template_used && quoteReceipt.template_untouched === true && !templateAppliedMode && quoteReceipt.template_mode !== "built_in" && (
+              <p className="muted-copy">
+                已核验原模板「{templateLabel}」完好未改动。
               </p>
             )}
             {quoteReceipt.template_used && quoteReceipt.template_untouched !== true && (

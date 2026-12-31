@@ -1142,7 +1142,16 @@ def main():
             for f_el in ws_root.findall(f".//{{{MAIN_NS}}}f"):
                 if (f_el.attrib.get("t") or "").lower() == "shared":
                     return False
-            for dep_tag in ("conditionalFormatting", "dataValidations", "hyperlinks"):
+            for dep_tag in (
+                "conditionalFormatting",
+                "dataValidations",
+                "hyperlinks",
+                "tableParts",
+                "autoFilter",
+                "drawing",
+                "legacyDrawing",
+                "rowBreaks",
+            ):
                 if ws_root.find(f"{{{MAIN_NS}}}{dep_tag}") is not None:
                     return False
         for other_path, other_root in parsed_sheets.items():
@@ -2766,14 +2775,10 @@ fn clone_and_fill_xlsx_template(
         {
             return Err(WeSlackError::InvalidInput(msg.trim().to_string()));
         }
-        return Err(WeSlackError::InvalidInput(format!(
-            "无法解析或套用所选 Excel 模板，请确认文件为未加密的 .xlsx 格式：{}",
-            if stderr.is_empty() {
-                "未知模板错误"
-            } else {
-                stderr.as_str()
-            }
-        )));
+        return Err(WeSlackError::InvalidInput(
+            "无法解析或套用所选 Excel 模板，请确认文件为未加密的标准 .xlsx 格式后重试。"
+                .to_string(),
+        ));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -3279,12 +3284,26 @@ pub fn export_formula_quote_xlsx(
                 &staged_out,
                 &payload,
             )?;
+            let staged_out_sha = sha256_file_hex(&staged_out)?;
             let placed = place_staged_file_atomically_no_clobber(
                 &staged_out,
                 &canon_export_dir,
                 &desired_name,
                 &readonly_dirs,
             )?;
+            let placed_sha = match sha256_file_hex(&placed) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = fs::remove_file(&placed);
+                    return Err(e);
+                }
+            };
+            if placed_sha != staged_out_sha {
+                let _ = fs::remove_file(&placed);
+                return Err(WeSlackError::StorageIo(
+                    "导出文件落盘校验不一致，已自动清理，请重新生成。".to_string(),
+                ));
+            }
             cloned_result = Some((
                 placed,
                 outcome.mode,
