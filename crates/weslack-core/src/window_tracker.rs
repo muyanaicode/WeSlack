@@ -1,12 +1,84 @@
 use crate::models::{Rect, SidecarSnapPlan};
 use std::collections::HashMap;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 pub const SNAP_FOLLOW_THROTTLE_MS: u64 = 1000;
 pub const SNAP_DELTA_THRESHOLD_PX: i32 = 4;
 const SNAP_CACHE_TTL: Duration = Duration::from_millis(SNAP_FOLLOW_THROTTLE_MS);
+
+pub type NativeWeChatProbeFn = fn(i32) -> SidecarSnapPlan;
+
+static NATIVE_PROBE_HOOK: OnceLock<RwLock<Option<NativeWeChatProbeFn>>> = OnceLock::new();
+
+/// 注册桌面宿主提供的原生只读窗口探测器（如 macOS CoreGraphics + NSScreen），免去子进程与辅助功能权限。
+pub fn register_native_wechat_probe(probe: NativeWeChatProbeFn) {
+    let lock = NATIVE_PROBE_HOOK.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(probe);
+    }
+    invalidate_snap_cache();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopWindowCandidate {
+    pub owner: String,
+    pub title: String,
+    pub layer: i32,
+    pub onscreen: bool,
+    pub rect: Rect,
+}
+
+/// 严格匹配桌面微信进程名，排除「微信输入法」等无关窗口。
+pub fn is_wechat_owner_name(owner: &str) -> bool {
+    matches!(owner.trim(), "WeChat" | "微信" | "Weixin")
+}
+
+/// 从只读桌面窗口列表中挑选真实微信主窗口（过滤 500x500 无标题占位、280x380 小浮窗与菜单栏条）。
+pub fn select_wechat_main_window(
+    candidates: &[DesktopWindowCandidate],
+) -> Option<DesktopWindowCandidate> {
+    candidates
+        .iter()
+        .filter(|c| {
+            is_wechat_owner_name(&c.owner)
+                && c.layer == 0
+                && c.rect.width >= 520
+                && c.rect.height >= 420
+        })
+        .max_by_key(|c| {
+            let has_title = !c.title.trim().is_empty();
+            let area = i64::from(c.rect.width) * i64::from(c.rect.height);
+            (c.onscreen, has_title, area)
+        })
+        .cloned()
+}
+
+/// 在多屏环境下定位微信窗口中心点所属显示器的可见工作区。
+pub fn pick_display_for_rect(displays: &[Rect], target: Rect, fallback: Rect) -> Rect {
+    if displays.is_empty() {
+        return fallback;
+    }
+    let cx = target.x + target.width / 2;
+    let cy = target.y + target.height / 2;
+    if let Some(hit) = displays.iter().find(|d| {
+        cx >= d.x && cx < d.x + d.width && cy >= d.y && cy < d.y + d.height
+    }) {
+        return *hit;
+    }
+    displays
+        .iter()
+        .copied()
+        .min_by_key(|d| {
+            let dcx = i64::from(d.x) + i64::from(d.width) / 2;
+            let dcy = i64::from(d.y) + i64::from(d.height) / 2;
+            let dx = i64::from(cx) - dcx;
+            let dy = i64::from(cy) - dcy;
+            dx * dx + dy * dy
+        })
+        .unwrap_or(fallback)
+}
 
 /// 计算两个窗口矩形之间的最大坐标/尺寸偏差（像素）。
 pub fn snap_rect_delta_px(a: &Rect, b: &Rect) -> i32 {
@@ -62,6 +134,8 @@ pub fn compute_sidecar_snap(
             target_rect: wechat_rect,
             uipi_mismatch: true,
             platform_driver: platform_driver.to_string(),
+            target_title: None,
+            wechat_frontmost: false,
         };
     }
 
@@ -98,6 +172,8 @@ pub fn compute_sidecar_snap(
                 target_rect: Some(target),
                 uipi_mismatch: false,
                 platform_driver: platform_driver.to_string(),
+                target_title: None,
+                wechat_frontmost: false,
             }
         }
         Some(target) => SidecarSnapPlan {
@@ -114,6 +190,8 @@ pub fn compute_sidecar_snap(
             target_rect: Some(target),
             uipi_mismatch: false,
             platform_driver: platform_driver.to_string(),
+            target_title: None,
+            wechat_frontmost: false,
         },
         None => SidecarSnapPlan {
             target_detected: false,
@@ -129,7 +207,84 @@ pub fn compute_sidecar_snap(
             target_rect: None,
             uipi_mismatch: false,
             platform_driver: platform_driver.to_string(),
+            target_title: None,
+            wechat_frontmost: false,
         },
+    }
+}
+
+/// 自适应磁吸几何规划：
+/// 1) 优先零重叠紧贴微信右侧（完整宽度），其次左侧；
+/// 2) 窄屏剩余空间 >= min_width 时自适应收窄宽度实现零重叠紧贴；
+/// 3) 空间均不足时贴靠余量更大的一侧屏幕边缘（绝不把 WeSlack 隐藏或推到屏外）。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sidecar_snap_adaptive(
+    wechat_rect: Option<Rect>,
+    wechat_visible: bool,
+    screen_bounds: Rect,
+    desired_width: i32,
+    min_width: i32,
+    gap: i32,
+    keep_visible_when_unfocused: bool,
+    platform_driver: &str,
+) -> SidecarSnapPlan {
+    let min_w = min_width.clamp(360, 440);
+    let pref_w = desired_width.clamp(min_w, 480);
+
+    match wechat_rect {
+        Some(target) => {
+            let screen_right = screen_bounds.x + screen_bounds.width;
+            let right_x = target.x + target.width + gap;
+            let right_avail = screen_right - right_x;
+            let left_avail = target.x - gap - screen_bounds.x;
+
+            let (snapped_x, snapped_w, edge) = if right_avail >= pref_w {
+                (right_x, pref_w, "right")
+            } else if left_avail >= pref_w {
+                (target.x - gap - pref_w, pref_w, "left")
+            } else if right_avail >= min_w {
+                (right_x, right_avail, "right")
+            } else if left_avail >= min_w {
+                (target.x - gap - left_avail, left_avail, "left")
+            } else if right_avail >= left_avail {
+                ((screen_right - min_w).max(screen_bounds.x), min_w, "right-clamped")
+            } else {
+                (screen_bounds.x, min_w, "left-clamped")
+            };
+
+            let snapped_h = target
+                .height
+                .clamp(560, screen_bounds.height.max(560));
+            let max_y = (screen_bounds.y + screen_bounds.height - snapped_h).max(screen_bounds.y);
+            let snapped_y = target.y.clamp(screen_bounds.y, max_y);
+
+            SidecarSnapPlan {
+                target_detected: true,
+                target_visible: wechat_visible,
+                should_show_sidecar: wechat_visible || keep_visible_when_unfocused,
+                snapped_edge: edge.to_string(),
+                sidecar_rect: Rect {
+                    x: snapped_x,
+                    y: snapped_y,
+                    width: snapped_w,
+                    height: snapped_h,
+                },
+                target_rect: Some(target),
+                uipi_mismatch: false,
+                platform_driver: platform_driver.to_string(),
+                target_title: None,
+                wechat_frontmost: false,
+            }
+        }
+        None => compute_sidecar_snap(
+            None,
+            false,
+            screen_bounds,
+            pref_w,
+            gap,
+            false,
+            platform_driver,
+        ),
     }
 }
 
@@ -163,11 +318,19 @@ pub fn probe_desktop_wechat_snap_throttled(
 }
 
 fn probe_desktop_wechat_snap_uncached(desired_width: i32) -> SidecarSnapPlan {
+    if let Some(lock) = NATIVE_PROBE_HOOK.get() {
+        if let Ok(guard) = lock.read() {
+            if let Some(probe) = *guard {
+                return probe(desired_width);
+            }
+        }
+    }
+
     let default_screen = Rect {
         x: 0,
-        y: 25,
-        width: 1512,
-        height: 945,
+        y: 33,
+        width: 1470,
+        height: 923,
     };
 
     #[cfg(target_os = "macos")]

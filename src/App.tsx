@@ -503,13 +503,13 @@ export function App(): ReactElement {
             </button>
             <button
               type="button"
-              className="btn btn-compact"
+              className={s.shellMode === "sidecar" ? "btn btn-compact" : "btn btn-primary btn-compact"}
               data-testid="toggle-shell-mode-btn"
-              title="切换微信贴边窄栏 / 宽屏深度工作台（⌘\）"
+              title="一键磁吸到微信旁并打开话术栏 / 退回宽屏工作台（⌘\）"
               onClick={() => s.updateShellMode(s.shellMode === "sidecar" ? "studio" : "sidecar")}
             >
               <IconSidebarMode size={16} />
-              <span>{s.shellMode === "sidecar" ? "工作台" : "贴边"}</span>
+              <span>{s.shellMode === "sidecar" ? "退回宽屏" : "磁吸微信"}</span>
             </button>
             <button
               type="button"
@@ -713,6 +713,9 @@ export function App(): ReactElement {
                     agentAlwaysAllowed={s.agentAlwaysAllowed}
                     sessions={s.sessions}
                     activeSessionId={s.activeSessionId}
+                    snap={s.snap}
+                    onSyncSnap={s.snapNow}
+                    onSelectSession={cb.selectSession}
                     onAgentDraftChange={cb.agentDraftChange}
                     onSendDirectPrompt={cb.sendChiefDirectPrompt}
                     onSendPersonalTurn={cb.sendPersonalTurn}

@@ -3,9 +3,11 @@ import cloudCatalogJson from "../catalog/plans.json";
 import {
   callBackendRpc,
   isTauriRuntime,
+  subscribeMagneticSnapEvents,
   subscribeNotificationPayloads,
   subscribeProactiveEvents,
   syncSidecarBounds,
+  unsnapSidecarWindow,
 } from "../lib/bridge";
 import { copyTextWithFallback } from "../lib/clipboard";
 import {
@@ -369,16 +371,67 @@ export function useWeSlackState() {
     });
   }, []);
 
-  const updateShellMode = useCallback((next: ShellMode) => {
-    setShellMode(next);
-    window.localStorage.setItem("weslack_shell_mode_v1", next);
-    setTelemetry(recordUxSignal("sidecarModeSwitches"));
-    if (next === "sidecar" && settings?.snap_to_wechat_right) {
-      void syncSidecarBounds(440, true).then((plan) => {
-        if (plan) setSnap(plan);
+  const pendingActivateWechatRef = useRef<boolean>(false);
+
+  const snapNow = useCallback(
+    async (activateWechat = true) => {
+      if (!isTauriRuntime()) {
+        pushToast("已开启贴边话术视图（桌面客户端内将自动磁吸到微信旁）");
+        return;
+      }
+      const plan = await syncSidecarBounds(420, true, {
+        activateWechat,
+        enableFollow: true,
       });
-    }
-  }, [settings?.snap_to_wechat_right]);
+      if (plan) {
+        setSnap(plan);
+        if (plan.target_detected) {
+          pushToast(
+            plan.snapped_edge === "left" || plan.snapped_edge === "left-clamped"
+              ? "已磁吸到微信左侧，话术栏已就绪"
+              : "已磁吸到微信右侧，话术栏已就绪",
+          );
+        } else {
+          pushToast("已切至贴边话术栏；打开桌面微信后将自动磁吸贴紧");
+        }
+      }
+    },
+    [pushToast],
+  );
+
+  const updateShellMode = useCallback(
+    (next: ShellMode) => {
+      setShellMode(next);
+      window.localStorage.setItem("weslack_shell_mode_v1", next);
+      setTelemetry(recordUxSignal("sidecarModeSwitches"));
+      if (next === "sidecar") {
+        setPrimaryTab("today");
+        setAgentSubView("inbox");
+        pendingActivateWechatRef.current = true;
+        if (settings && !settings.snap_to_wechat_right) {
+          const nextSettings = {
+            ...settings,
+            snap_to_wechat_right: true,
+            auto_snap_wechat: true,
+          };
+          setSettings(nextSettings);
+          void callBackendRpc("save_settings", { settings: nextSettings }).then((res) => {
+            if (!res.ok) {
+              console.warn("[WeSlack] persist snap_to_wechat_right failed:", res.error.error_code);
+            }
+          });
+        }
+        if (!isTauriRuntime()) {
+          pendingActivateWechatRef.current = false;
+          pushToast("已开启贴边话术视图（桌面客户端内将自动磁吸到微信旁）");
+        }
+      } else {
+        pendingActivateWechatRef.current = false;
+        void unsnapSidecarWindow();
+      }
+    },
+    [settings, setPrimaryTab, pushToast],
+  );
 
   const openCommandPalette = useCallback(() => {
     setTelemetry(recordUxSignal("cmdKOpens"));
@@ -608,25 +661,55 @@ export function useWeSlackState() {
     }
   }, []);
 
-  // 磁吸微信真跟随：当开启「吸附在微信窗口右边」且运行于 Tauri 桌面端时，每 1200ms 节流同步窗口位置。
+  // 磁吸微信真跟随：单一协调入口，避免切换贴边时重复触发多次 sync_sidecar_bounds。
   useEffect(() => {
-    const enabled = Boolean(settings?.snap_to_wechat_right);
-    if (!enabled || !isTauriRuntime()) return;
+    if (!isTauriRuntime()) return;
+    const enabled = shellMode === "sidecar" && (settings?.snap_to_wechat_right ?? true);
     let disposed = false;
-    const syncOnce = (force: boolean) => {
-      if (disposed) return;
-      if (typeof document !== "undefined" && document.hidden) return;
-      void syncSidecarBounds(440, force).then((plan) => {
+    if (enabled) {
+      const shouldActivate = pendingActivateWechatRef.current;
+      pendingActivateWechatRef.current = false;
+      void syncSidecarBounds(420, true, {
+        activateWechat: shouldActivate,
+        enableFollow: true,
+      }).then((plan) => {
+        if (disposed || !plan) return;
+        setSnap(plan);
+        if (shouldActivate) {
+          if (plan.target_detected) {
+            pushToast(
+              plan.snapped_edge === "left" || plan.snapped_edge === "left-clamped"
+                ? "已磁吸到微信左侧，话术栏已就绪"
+                : "已磁吸到微信右侧，话术栏已就绪",
+            );
+          } else {
+            pushToast("已切至贴边话术栏；打开桌面微信后将自动磁吸贴紧");
+          }
+        }
+      });
+    } else if (shellMode === "sidecar" && settings && !settings.snap_to_wechat_right) {
+      pendingActivateWechatRef.current = false;
+      void syncSidecarBounds(420, false, { activateWechat: false, enableFollow: false }).then((plan) => {
         if (!disposed && plan) setSnap(plan);
       });
-    };
-    syncOnce(true);
-    const timer = window.setInterval(() => syncOnce(false), 1200);
+    }
     return () => {
       disposed = true;
-      window.clearInterval(timer);
     };
-  }, [settings?.snap_to_wechat_right, shellMode]);
+  }, [settings?.snap_to_wechat_right, shellMode, pushToast]);
+
+  useEffect(() => {
+    return subscribeMagneticSnapEvents(
+      (plan) => setSnap(plan),
+      (plan) => {
+        setSnap(plan);
+        setShellMode("sidecar");
+        window.localStorage.setItem("weslack_shell_mode_v1", "sidecar");
+        setPrimaryTab("today");
+        setAgentSubView("inbox");
+      },
+    );
+  }, [setPrimaryTab]);
 
   useEffect(() => {
     return subscribeLiveSync((domains) => {
@@ -1796,7 +1879,7 @@ export function useWeSlackState() {
     livingBrain, setLivingBrain, dailyPulse, setDailyPulse,
     personalTurns, setPersonalTurns, brainLoading, setBrainLoading,
     sleepRunning, setSleepRunning, refreshDailyPulseSilent, refreshLivingBrainSilent,
-    shellMode, updateShellMode, loading, busyAction, setBusyAction,
+    shellMode, updateShellMode, snapNow, loading, busyAction, setBusyAction,
     errorState, setErrorState, toasts, pushToast, dismissToast, confirmState, setConfirmState,
     telemetry, handleResetTelemetry, channels, setChannels, activeChannelId, setActiveChannelId,
     channelSpans, setChannelSpans, channelTodos, lastChannelOp, expandedSpanIds, setExpandedSpanIds,

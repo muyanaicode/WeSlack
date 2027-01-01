@@ -185,8 +185,11 @@ export function createWeSlackActions(s: StateHandle) {
     }
     s.setBusyAction(null);
     s.setSettings(nextSettings);
-    if (nextSettings.snap_to_wechat_right) {
-      void syncSidecarBounds(440, true);
+    if (s.shellMode === "sidecar") {
+      void syncSidecarBounds(420, Boolean(nextSettings.snap_to_wechat_right), {
+        activateWechat: false,
+        enableFollow: Boolean(nextSettings.snap_to_wechat_right),
+      });
     }
     s.settingsDialogRef.current?.close();
     s.pushToast("本地白名单、模型与工作目录设置已保存");

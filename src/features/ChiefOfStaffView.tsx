@@ -24,12 +24,13 @@ import { BrainDiffCard } from "./BrainDiffCard";
 import { DailyPulseDeck } from "./DailyPulseDeck";
 import { DualStrategyReplyDeck } from "./DualStrategyReplyDeck";
 import { EvidenceAnswerCard } from "./EvidenceAnswerCard";
+import { WeChatSidecarReplyDock } from "./WeChatSidecarReplyDock";
 import type {
   AgendaSlot, AgentChat, AgentChatTurn, AgentDeliverables, AgentExecutor, AgentSkillSummary,
   ChatSession, CommitmentsRadarReport, DailyPulseCard, DailyPulseReport, DailyRhythmBrief,
   DualStrategyReplyBundle, EvidenceReport, LivingBrainSnapshot, LivingThreadTurn, MaterialAsset,
   MemorySheetTarget, OwnerVoiceProfile, PersonalAgentPersona, PersonalBriefReport, ProactiveItem,
-  SessionDraftStateEntry, WatchSubscription,
+  SessionDraftStateEntry, SidecarSnapPlan, WatchSubscription,
 } from "../types";
 
 const STARTER_CHIPS: ReadonlyArray<string> = [
@@ -67,6 +68,9 @@ export interface ChiefOfStaffViewProps {
   agentAlwaysAllowed?: string[];
   sessions?: ChatSession[];
   activeSessionId?: string;
+  snap?: SidecarSnapPlan | null;
+  onSyncSnap?: (activateWechat: boolean) => void;
+  onSelectSession?: (sessionId: string) => void;
   onAgentDraftChange: (text: string) => void;
   onSendPersonalTurn?: (
     message: string,
@@ -669,6 +673,21 @@ export const ChiefOfStaffView = memo(function ChiefOfStaffView(props: ChiefOfSta
   if (shellMode === "sidecar") {
     return (
       <section className="sidecar-calm-stream" data-testid="chief-of-staff-cockpit">
+        <WeChatSidecarReplyDock
+          snap={props.snap ?? null}
+          sessions={sessions}
+          activeSessionId={effectiveSessionId}
+          sessionDrafts={sessionDrafts}
+          busyAction={busyAction}
+          onSelectSession={props.onSelectSession}
+          onSyncSnap={(activate) => props.onSyncSnap?.(activate)}
+          onClearSessionDraft={props.onClearSessionDraft}
+          onGenerateFollowupPreview={props.onGenerateFollowupPreview}
+          onStageHandoff={props.onStageHandoff}
+          onPickReplyToComposer={props.onAgentDraftChange}
+          onSendPersonalTurn={props.onSendPersonalTurn}
+          onOpenDeliverables={props.onOpenDeliverables}
+        />
         {pulseDeck}
         {livingThread}
         {singleComposer}

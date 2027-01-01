@@ -1,8 +1,11 @@
 mod macos_notify;
+mod macos_window;
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewWindow, WindowEvent};
@@ -12,14 +15,73 @@ use weslack_core::daemon::{
 use weslack_core::models::{Rect, SidecarSnapPlan};
 use weslack_core::proactive::NotificationPayload;
 use weslack_core::rpc::dispatch_rpc;
-use weslack_core::window_tracker::{
-    probe_desktop_wechat_snap, should_apply_snap_update, SNAP_DELTA_THRESHOLD_PX,
-};
+use weslack_core::window_tracker::{should_apply_snap_update, SNAP_DELTA_THRESHOLD_PX};
 
 pub struct SidecarAppState {
     pub db_path: Mutex<PathBuf>,
     pub daemon_handle: Mutex<Option<BackgroundDaemonHandle>>,
-    pub last_snapped_rect: Mutex<Option<Rect>>,
+    pub last_snapped_rect: Arc<Mutex<Option<Rect>>>,
+    /// 将「磁吸是否开启（bit 0）」与「单调递增代次（bits 1..63）」打包为单个原子整数，
+    /// 彻底杜绝 follow / sync / tray / unsnap 之间的标志与代次交错竞态。
+    pub snap_state: Arc<AtomicU64>,
+    pub desired_snap_width: Arc<AtomicI32>,
+    pub snap_follow_stop: Arc<(Mutex<bool>, Condvar)>,
+    pub snap_follow_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[inline]
+fn snap_state_is_active(packed: u64) -> bool {
+    (packed & 1) == 1
+}
+
+/// 原子推进代次并写入新的 active 位，返回推进后的精确打包状态。
+fn advance_snap_state(state: &AtomicU64, active: bool) -> u64 {
+    let mut cur = state.load(Ordering::SeqCst);
+    loop {
+        let next_gen = (cur >> 1).wrapping_add(1);
+        let next = (next_gen << 1) | u64::from(active);
+        match state.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+impl SidecarAppState {
+    pub fn is_magnetic_snap_active(&self) -> bool {
+        snap_state_is_active(self.snap_state.load(Ordering::SeqCst))
+    }
+
+    pub fn shutdown_workers(&self) {
+        let (stop_lock, stop_cvar) = &*self.snap_follow_stop;
+        {
+            let lock_res = stop_lock.lock();
+            if let Ok(mut stopped) = lock_res {
+                *stopped = true;
+                stop_cvar.notify_all();
+            }
+        }
+        let follow_handle = {
+            let lock_res = self.snap_follow_handle.lock();
+            lock_res.ok().and_then(|mut g| g.take())
+        };
+        if let Some(handle) = follow_handle {
+            let _ = handle.join();
+        }
+        let daemon = {
+            let lock_res = self.daemon_handle.lock();
+            lock_res.ok().and_then(|mut g| g.take())
+        };
+        if let Some(mut handle) = daemon {
+            handle.stop();
+        }
+    }
+}
+
+impl Drop for SidecarAppState {
+    fn drop(&mut self) {
+        self.shutdown_workers();
+    }
 }
 
 #[tauri::command]
@@ -46,59 +108,155 @@ async fn weslack_rpc(
     }
 }
 
+fn apply_snap_to_window(
+    window: &WebviewWindow,
+    last_snapped: &Arc<Mutex<Option<Rect>>>,
+    snap_state: &Arc<AtomicU64>,
+    expected_state: u64,
+    probe: &macos_window::NativeWeChatProbe,
+    force_apply: bool,
+    keep_side_by_side: bool,
+) {
+    if snap_state.load(Ordering::SeqCst) != expected_state {
+        return;
+    }
+    let rect = probe.plan.sidecar_rect;
+    let should_move = if probe.plan.target_detected {
+        let last_rect = last_snapped.lock().ok().and_then(|g| *g);
+        force_apply || should_apply_snap_update(last_rect.as_ref(), &rect, SNAP_DELTA_THRESHOLD_PX)
+    } else {
+        force_apply
+    };
+
+    if should_move {
+        if snap_state.load(Ordering::SeqCst) != expected_state {
+            return;
+        }
+        let win = window.clone();
+        let last_ref = Arc::clone(last_snapped);
+        let state_ref = Arc::clone(snap_state);
+        let should_float = probe.wechat_frontmost || probe.weslack_frontmost || keep_side_by_side;
+        let order_no_activate = keep_side_by_side && probe.wechat_frontmost;
+        let _ = window.run_on_main_thread(move || {
+            if state_ref.load(Ordering::SeqCst) != expected_state {
+                return;
+            }
+            let _ = win.unminimize();
+            let size_ok = win
+                .set_size(LogicalSize::new(rect.width as f64, rect.height as f64))
+                .is_ok();
+            let pos_ok = win
+                .set_position(LogicalPosition::new(rect.x as f64, rect.y as f64))
+                .is_ok();
+            if size_ok && pos_ok {
+                let lock_res = last_ref.lock();
+                if let Ok(mut guard) = lock_res {
+                    *guard = Some(rect);
+                }
+            }
+            let _ = win.set_always_on_top(should_float);
+            let _ = win.show();
+            if order_no_activate {
+                macos_window::order_window_front_no_activate(&win);
+            }
+        });
+    } else if probe.plan.target_detected {
+        let win = window.clone();
+        let state_ref = Arc::clone(snap_state);
+        let should_float = probe.wechat_frontmost || probe.weslack_frontmost;
+        let _ = window.run_on_main_thread(move || {
+            if state_ref.load(Ordering::SeqCst) != expected_state {
+                return;
+            }
+            let _ = win.set_always_on_top(should_float);
+        });
+    }
+}
+
 #[tauri::command]
 async fn sync_sidecar_bounds(
     state: State<'_, SidecarAppState>,
     window: WebviewWindow,
     desired_width: Option<i32>,
     force: Option<bool>,
+    activate_wechat: Option<bool>,
+    enable_follow: Option<bool>,
 ) -> Result<SidecarSnapPlan, String> {
-    let width = desired_width.unwrap_or(440);
+    let width = desired_width.unwrap_or(420).clamp(380, 480);
     let force_apply = force.unwrap_or(false);
-    let plan = tauri::async_runtime::spawn_blocking(move || probe_desktop_wechat_snap(width))
-        .await
-        .unwrap_or_else(|_| weslack_core::window_tracker::compute_sidecar_snap(
-            None,
-            false,
-            Rect { x: 0, y: 25, width: 1512, height: 945 },
-            width,
-            6,
-            false,
-            "macos-ax-window-observer",
-        ));
-    if plan.target_detected {
-        let last_rect = {
-            let lock_res = state.last_snapped_rect.lock();
-            lock_res.ok().and_then(|g| *g)
-        };
-        let should_move = force_apply
-            || should_apply_snap_update(
-                last_rect.as_ref(),
-                &plan.sidecar_rect,
-                SNAP_DELTA_THRESHOLD_PX,
-            );
-        if should_move {
-            {
-                let lock_res = state.last_snapped_rect.lock();
-                if let Ok(mut guard) = lock_res {
-                    *guard = Some(plan.sidecar_rect);
-                }
+    let want_activate = activate_wechat.unwrap_or(false);
+    let follow_enabled = enable_follow.unwrap_or(false);
+
+    // 原子推进 (generation, active)：若期间用户点击「退回宽屏」触发 unsnap，则旧探测自动作废
+    state.desired_snap_width.store(width, Ordering::SeqCst);
+    let my_state = advance_snap_state(&state.snap_state, follow_enabled);
+    if !follow_enabled {
+        let win = window.clone();
+        let state_ref = Arc::clone(&state.snap_state);
+        let _ = window.run_on_main_thread(move || {
+            if state_ref.load(Ordering::SeqCst) == my_state {
+                let _ = win.set_always_on_top(false);
             }
-            let win = window.clone();
-            let rect = plan.sidecar_rect;
-            let show = plan.should_show_sidecar;
-            let _ = window.run_on_main_thread(move || {
-                if show {
-                    let _ = win.set_position(LogicalPosition::new(rect.x as f64, rect.y as f64));
-                    let _ = win.set_size(LogicalSize::new(rect.width as f64, rect.height as f64));
-                    let _ = win.show();
-                } else {
-                    let _ = win.hide();
-                }
-            });
+        });
+    }
+
+    let probe = tauri::async_runtime::spawn_blocking(move || {
+        if want_activate {
+            let _ = macos_window::activate_wechat_app();
+            std::thread::sleep(Duration::from_millis(140));
+        }
+        macos_window::probe_wechat_window(width)
+    })
+    .await
+    .map_err(|e| format!("窗口探测后台任务中断：{e}"))?;
+
+    if (follow_enabled || force_apply) && state.snap_state.load(Ordering::SeqCst) == my_state {
+        apply_snap_to_window(
+            &window,
+            &state.last_snapped_rect,
+            &state.snap_state,
+            my_state,
+            &probe,
+            force_apply,
+            want_activate,
+        );
+    }
+
+    Ok(probe.plan)
+}
+
+#[tauri::command]
+async fn unsnap_sidecar_window(
+    state: State<'_, SidecarAppState>,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    let my_state = advance_snap_state(&state.snap_state, false);
+    {
+        let lock_res = state.last_snapped_rect.lock();
+        if let Ok(mut guard) = lock_res {
+            *guard = None;
         }
     }
-    Ok(plan)
+    let screen = macos_window::primary_visible_rect();
+    let target_w = 1180_i32.min((screen.width - 40).max(800));
+    let target_h = 820_i32.min((screen.height - 40).max(600));
+    let target_x = screen.x + ((screen.width - target_w) / 2).max(0);
+    let target_y = screen.y + ((screen.height - target_h) / 2).max(0);
+
+    let win = window.clone();
+    let state_ref = Arc::clone(&state.snap_state);
+    let _ = window.run_on_main_thread(move || {
+        if state_ref.load(Ordering::SeqCst) != my_state {
+            return;
+        }
+        let _ = win.set_always_on_top(false);
+        let _ = win.unminimize();
+        let _ = win.set_size(LogicalSize::new(target_w as f64, target_h as f64));
+        let _ = win.set_position(LogicalPosition::new(target_x as f64, target_y as f64));
+        let _ = win.show();
+        let _ = win.set_focus();
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -485,6 +643,7 @@ pub fn run() {
         .setup(|app| {
             let db_path = resolve_desktop_db_path(app);
             macos_notify::init(app.handle().clone(), db_path.clone());
+            macos_window::init(app.handle().clone());
 
             // 启动后台常驻守护线程：文件指纹静默防抖感知 + 15 秒墙钟提醒调度 + 原生 WeSlack 通知与实时前端推送
             let delta_handle = app.handle().clone();
@@ -504,25 +663,125 @@ pub fn run() {
                 },
             );
 
+            let last_snapped_rect = Arc::new(Mutex::new(None));
+            let snap_state = Arc::new(AtomicU64::new(0));
+            let desired_snap_width = Arc::new(AtomicI32::new(420));
+            let snap_follow_stop = Arc::new((Mutex::new(false), Condvar::new()));
+
+            // 原生 260ms 磁吸跟随线程：零子进程，单原子 (generation, active) + Condvar 即时退出
+            let follow_app = app.handle().clone();
+            let follow_last = Arc::clone(&last_snapped_rect);
+            let follow_state = Arc::clone(&snap_state);
+            let follow_width = Arc::clone(&desired_snap_width);
+            let follow_stop = Arc::clone(&snap_follow_stop);
+            let snap_follow_handle = std::thread::spawn(move || {
+                let mut prev_status: Option<(bool, String)> = None;
+                let (stop_lock, stop_cvar) = &*follow_stop;
+                loop {
+                    let wait_ms = {
+                        let expected_state = follow_state.load(Ordering::SeqCst);
+                        if !snap_state_is_active(expected_state) {
+                            prev_status = None;
+                            320
+                        } else {
+                            let width = follow_width.load(Ordering::SeqCst).clamp(380, 480);
+                            let probe = macos_window::probe_wechat_window(width);
+                            if follow_state.load(Ordering::SeqCst) == expected_state {
+                                if let Some(win) = follow_app.get_webview_window("main") {
+                                    apply_snap_to_window(
+                                        &win,
+                                        &follow_last,
+                                        &follow_state,
+                                        expected_state,
+                                        &probe,
+                                        false,
+                                        false,
+                                    );
+                                }
+                                let cur_status =
+                                    (probe.plan.target_detected, probe.plan.snapped_edge.clone());
+                                if prev_status.as_ref() != Some(&cur_status) {
+                                    prev_status = Some(cur_status);
+                                    let _ = follow_app.emit("weslack://snap-updated", &probe.plan);
+                                }
+                            }
+                            260
+                        }
+                    };
+                    let Ok(guard) = stop_lock.lock() else {
+                        break;
+                    };
+                    if *guard {
+                        break;
+                    }
+                    let Ok((guard_after, _)) =
+                        stop_cvar.wait_timeout(guard, Duration::from_millis(wait_ms))
+                    else {
+                        break;
+                    };
+                    if *guard_after {
+                        break;
+                    }
+                }
+            });
+
             app.manage(SidecarAppState {
                 db_path: Mutex::new(db_path.clone()),
                 daemon_handle: Mutex::new(Some(daemon)),
-                last_snapped_rect: Mutex::new(None),
+                last_snapped_rect,
+                snap_state,
+                desired_snap_width,
+                snap_follow_stop,
+                snap_follow_handle: Mutex::new(Some(snap_follow_handle)),
             });
 
             // 构建系统托盘 / macOS 菜单栏常驻图标、实时待拍板数字与快捷菜单
+            let snap_item = MenuItemBuilder::with_id("tray_snap_wechat", "磁吸贴紧微信旁（带话术）").build(app)?;
             let show_item = MenuItemBuilder::with_id("tray_show", "打开 WeSlack 工作台").build(app)?;
             let brief_item = MenuItemBuilder::with_id("tray_brief", "查看今日分身简报").build(app)?;
             let patrol_item = MenuItemBuilder::with_id("tray_patrol", "立即巡检新消息与提醒").build(app)?;
             let quit_item = MenuItemBuilder::with_id("tray_quit", "彻底退出 WeSlack").build(app)?;
             let tray_menu = MenuBuilder::new(app)
-                .items(&[&show_item, &brief_item, &patrol_item, &quit_item])
+                .items(&[&snap_item, &show_item, &brief_item, &patrol_item, &quit_item])
                 .build()?;
 
             let mut tray_builder = TrayIconBuilder::with_id("weslack-tray")
                 .tooltip("WeSlack 常驻守护中")
                 .menu(&tray_menu)
                 .on_menu_event(move |app_handle, event| match event.id().as_ref() {
+                    "tray_snap_wechat" => {
+                        let app_bg = app_handle.clone();
+                        let my_state = app_handle
+                            .try_state::<SidecarAppState>()
+                            .map(|s| advance_snap_state(&s.snap_state, true))
+                            .unwrap_or(0);
+                        std::thread::spawn(move || {
+                            let _ = macos_window::activate_wechat_app();
+                            std::thread::sleep(Duration::from_millis(140));
+                            let width = app_bg
+                                .try_state::<SidecarAppState>()
+                                .map(|s| s.desired_snap_width.load(Ordering::SeqCst).clamp(380, 480))
+                                .unwrap_or(420);
+                            let probe = macos_window::probe_wechat_window(width);
+                            if let (Some(state), Some(win)) = (
+                                app_bg.try_state::<SidecarAppState>(),
+                                app_bg.get_webview_window("main"),
+                            ) {
+                                apply_snap_to_window(
+                                    &win,
+                                    &state.last_snapped_rect,
+                                    &state.snap_state,
+                                    my_state,
+                                    &probe,
+                                    true,
+                                    true,
+                                );
+                                if state.snap_state.load(Ordering::SeqCst) == my_state {
+                                    let _ = app_bg.emit("weslack://enter-magnetic-sidecar", &probe.plan);
+                                }
+                            }
+                        });
+                    }
                     "tray_show" => show_main_window(app_handle),
                     "tray_brief" => {
                         show_main_window(app_handle);
@@ -561,11 +820,7 @@ pub fn run() {
                     }
                     "tray_quit" => {
                         if let Some(state) = app_handle.try_state::<SidecarAppState>() {
-                            if let Ok(mut guard) = state.daemon_handle.lock() {
-                                if let Some(mut handle) = guard.take() {
-                                    handle.stop();
-                                }
-                            }
+                            state.shutdown_workers();
                         }
                         app_handle.exit(0);
                     }
@@ -599,6 +854,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             weslack_rpc,
             sync_sidecar_bounds,
+            unsnap_sidecar_window,
             focus_main_window,
             pick_directory,
             pick_deliverable_file,

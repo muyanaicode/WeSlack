@@ -225,8 +225,9 @@ export async function focusWeSlackWindow(): Promise<void> {
 
 /** 同步侧边栏吸附到微信窗口右侧边界（非 Tauri 浏览器环境优雅降级空操作）。 */
 export async function syncSidecarBounds(
-  desiredWidth = 440,
+  desiredWidth = 420,
   force = false,
+  options?: { activateWechat?: boolean; enableFollow?: boolean },
 ): Promise<SidecarSnapPlan | null> {
   if (!isTauriRuntime()) return null;
   const tauriInvoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
@@ -235,11 +236,79 @@ export async function syncSidecarBounds(
     return await tauriInvoke<SidecarSnapPlan>("sync_sidecar_bounds", {
       desiredWidth,
       force,
+      activateWechat: options?.activateWechat ?? false,
+      enableFollow: options?.enableFollow ?? false,
     });
   } catch (err) {
     console.warn("[WeSlack Tauri] sync_sidecar_bounds failed:", err);
     return null;
   }
+}
+
+/** 退出微信磁吸贴边并恢复宽屏工作台窗口尺寸（非 Tauri 浏览器环境优雅空操作）。 */
+export async function unsnapSidecarWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const tauriInvoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  if (!tauriInvoke) return;
+  try {
+    await tauriInvoke<void>("unsnap_sidecar_window", {});
+  } catch (err) {
+    console.warn("[WeSlack Tauri] unsnap_sidecar_window failed:", err);
+  }
+}
+
+/** 订阅桌面原生磁吸状态变更与菜单栏一键「磁吸到微信右侧」事件。 */
+export function subscribeMagneticSnapEvents(
+  onSnapUpdate: (plan: SidecarSnapPlan) => void,
+  onEnterMagneticSidecar: (plan: SidecarSnapPlan) => void,
+): () => void {
+  if (typeof window === "undefined" || !isTauriRuntime()) {
+    return () => {
+      // non-tauri no-op
+    };
+  }
+  const tauriListen = window.__TAURI__?.event?.listen;
+  if (!tauriListen) {
+    return () => {
+      // event api unavailable
+    };
+  }
+
+  let disposed = false;
+  const unlisteners: Array<() => void> = [];
+
+  void tauriListen<SidecarSnapPlan>("weslack://snap-updated", (ev) => {
+    if (!disposed && ev?.payload) {
+      onSnapUpdate(ev.payload);
+    }
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    })
+    .catch((err) => {
+      console.warn("[WeSlack Tauri] snap-updated listen failed:", err);
+    });
+
+  void tauriListen<SidecarSnapPlan>("weslack://enter-magnetic-sidecar", (ev) => {
+    if (!disposed && ev?.payload) {
+      onEnterMagneticSidecar(ev.payload);
+    }
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    })
+    .catch((err) => {
+      console.warn("[WeSlack Tauri] enter-magnetic-sidecar listen failed:", err);
+    });
+
+  return () => {
+    disposed = true;
+    for (const fn of unlisteners) {
+      fn();
+    }
+  };
 }
 
 /** 打开原生 macOS 文件夹选择对话框（非 Tauri 浏览器预览模式返回 supported: false 供降级手填）。 */

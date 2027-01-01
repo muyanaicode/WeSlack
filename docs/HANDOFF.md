@@ -2,6 +2,12 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 🟢 2027-01-01 · 原生 macOS 微信磁吸跟随 + 贴边顶部实时双策略话术栏正式交付与签名安装
+
+- **做了什么**：① 彻底替换在微信 4.x 下报 `-1719` 的 `osascript System Events` 方案，新增原生 Objective-C/CoreGraphics 模块（`src-tauri/src/macos_window.m` / `macos_window.rs`），基于 `CGWindowListCopyWindowInfo` + `NSScreen.visibleFrame` + `NSWorkspaceDidActivateApplicationNotification` 实现零辅助功能权限、多显示器半开边界精确定位、`微信输入法`/占位窗过滤、单原子 `AtomicU64 (generation, active)` 260ms 磁吸跟随（仅在微信或 WeSlack 前台时置顶，切换其他应用自动让位，退出时 `Drop` + `Condvar` 回收线程）及菜单栏「磁吸贴紧微信旁（带话术）」与「退回宽屏」`unsnap_sidecar_window` 还原；② 新增 `window_tracker.rs` 自适应磁吸规划与 4 项单测（`crates/weslack-core/tests/magnetic_sidecar_snap.rs`），并修复 `models.rs` 历史配置缺 `snap_to_wechat_right` 默认被置 `false` 的回归；③ 新增纯令牌组件 `src/features/WeChatSidecarReplyDock.tsx` 挂于贴边模式顶部，顶栏升级为一键「磁吸微信 / 退回宽屏」主按钮，打开即展示磁吸状态、最近活跃微信会话切换器、内联 `DualStrategyReplyDeck` 双策略回复（含报价矛盾/承诺风控警告、1 键「复制并切回微信」、防重入「换一版」与「清除话术」）及 3 键快捷栏。
+- **验证与盲审**：Rust 全仓 release 测试通过（含 `magnetic_sidecar_snap` 4/4、`p1_1_sidecar_dirs_and_token_cap` 5/5、`personal_agent_100x_ops` 7/7、`perf_100x_budget` 1/1）、`src-tauri` release 构建 0 警告；`npm test`（16/16 E2E + `lint-invariants` 0 违规 + 19/19 自测 + D-041 36/36）、`npm run build`、`design doctor --strict`（0/0）、`verify-modern-web --changed-only`（0 发现）、D-044 `verify-novice-readiness`（`100/100/100`，0 P0/0 P1）、`factory-guard`（exit 0）全绿；跨模型盲审（`auto/claude-haiku-5-5` + `auto/gpt-6-luna` 多轮收敛至 **0 P0 / 0 P1 `VERDICT: PASS`**）。
+- **真机实测与桌面交付**：`WeSlack Local Signer` 重签安装 `/Applications/WeSlack.app`（`arm64` v0.4.0，`codesign --verify --deep --strict` PASS）并重启常驻；编译探针实测命中真实微信主窗 `wechat=(196,33,1020x834)`、`screen=(0,33,1470x923)`；`weslack-cli rpc generate_dual_strategy_replies` 在真实 583 会话库返回 2 套双策略回复并自动检出 `#91` vs `#114` 报价冲突；`ego-browser` 420×834 贴边实测一键切换、双卡渲染、0 溢出、清除防死循环与退回宽屏全通过。回滚：`git revert HEAD --no-edit && node scripts/bundle-macos-app.mjs --install`。
+
 ## 🟢 2027-01-01 · Sprint100 Track C 正式推送 `origin/main`、签名安装 `/Applications/WeSlack.app` 并通过编译产物实测（`06db544`）
 
 - **交付与验收**：盲审 Critic 双路 `VERDICT: PASS`（`task-2676`、`task-2793`）、全仓 `npm test`（16/16 E2E + 19/19 不变量 + 36/36 D-041）+ Rust 173/173 + `factory-guard` exit 0 + AGOS `RUN-019` `ALLOW` 推至 `github.com/muyanaicode/WeSlack` `main`（`06db544`，`gh` 已恢复 `iPythoning`）；已离线打包并通过 `WeSlack Local Signer` 重签安装 `/Applications/WeSlack.app`（`arm64` v0.4.0，`codesign --verify --deep --strict` PASS）。

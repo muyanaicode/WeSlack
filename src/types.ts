@@ -244,6 +244,8 @@ export interface SidecarSnapPlan {
   target_rect: Rect | null;
   uipi_mismatch: boolean;
   platform_driver: string;
+  target_title?: string | null;
+  wechat_frontmost?: boolean;
 }
 
 export interface AppSettings {

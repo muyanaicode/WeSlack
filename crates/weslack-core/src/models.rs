@@ -317,6 +317,10 @@ pub struct SidecarSnapPlan {
     pub target_rect: Option<Rect>,
     pub uipi_mismatch: bool,
     pub platform_driver: String,
+    #[serde(default)]
+    pub target_title: Option<String>,
+    #[serde(default)]
+    pub wechat_frontmost: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,7 +349,7 @@ pub struct AppSettings {
     pub dingtalk_webhook_url: String,
     pub always_on_top: bool,
     pub auto_snap_wechat: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub snap_to_wechat_right: bool,
     #[serde(default)]
     pub product_catalog_dir: String,
@@ -396,7 +400,7 @@ impl Default for AppSettings {
             dingtalk_webhook_url: String::new(),
             always_on_top: true,
             auto_snap_wechat: true,
-            snap_to_wechat_right: false,
+            snap_to_wechat_right: true,
             product_catalog_dir: String::new(),
             quote_template_dir: String::new(),
             export_output_dir: default_export_output_dir(),

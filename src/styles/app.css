@@ -4096,6 +4096,70 @@ dialog.modal-sheet.deliverables-dialog {
   min-inline-size: 0;
 }
 
+/* 微信贴边磁吸实时话术栏（100% design/tokens.css 语义变量，零裸像素/零裸色值） */
+.sidecar-reply-dock {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2-5);
+  min-inline-size: 0;
+}
+
+.sidecar-snap-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.snap-idle-dot {
+  inline-size: var(--size-dot);
+  block-size: var(--size-dot);
+  border-radius: 50%;
+  background-color: var(--color-text-whisper);
+  flex-shrink: 0;
+}
+
+.sidecar-chat-picker-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  min-inline-size: 0;
+}
+
+.sidecar-chat-select {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.sidecar-dock-details {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+
+.sidecar-dock-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+
+.sidecar-dock-quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: var(--space-1-5);
+  padding-block-start: var(--space-1-5);
+  border-block-start: var(--border-hairline) solid var(--color-border-hairline);
+  min-inline-size: 0;
+}
+
 /* Progressive superellipse curvature (modern WebKit/Chromium; graceful border-radius fallback) */
 @supports (corner-shape: squircle) {
   .topbar,
