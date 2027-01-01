@@ -2,6 +2,11 @@
 
 > 唯一权威任务交接账本。每次收工或换智能体前更新当前任务段（3–8 行），只提交本任务涉及文件。
 
+## 🟢 2027-01-01 · Sprint100 Track C 正式推送 `origin/main`、签名安装 `/Applications/WeSlack.app` 并通过编译产物实测（`06db544`）
+
+- **交付与验收**：盲审 Critic 双路 `VERDICT: PASS`（`task-2676`、`task-2793`）、全仓 `npm test`（16/16 E2E + 19/19 不变量 + 36/36 D-041）+ Rust 173/173 + `factory-guard` exit 0 + AGOS `RUN-019` `ALLOW` 推至 `github.com/muyanaicode/WeSlack` `main`（`06db544`，`gh` 已恢复 `iPythoning`）；已离线打包并通过 `WeSlack Local Signer` 重签安装 `/Applications/WeSlack.app`（`arm64` v0.4.0，`codesign --verify --deep --strict` PASS）。
+- **编译后二进制真机实测**：直接调用 `target/release/weslack-cli rpc` 实测通过：① `export_watermarked_deliverable` 对 128×128 PNG 加水印输出 `5041 B`（`backend=magick`，原图 SHA-256 未变）；② `export_formula_quote_xlsx` 对双页含 `A1*1.2` 公式 `.xlsx` 模板无损追加报价页（`template_sheet_append`，`preserved_sheet_count=3`，原公式与原模板 SHA-256 100% 保持不变）。回滚：`git revert 06db544`。
+
 ## 2026-12-31 · Sprint100 Track C · 真实多工作表 `.xlsx` 模板克隆与实时公式自动填充（`[checkpoint]` 本地已提交待集成）
 
 - **做了什么**：① Rust 后端（`sales_deliverables.rs`）：`FormulaQuoteExportRequest` 新增可选 `template_path`，`FormulaQuoteExportReceipt` 扩展 `template_mode` 与 `preserved_sheet_count`；对显式与自动发现模板统一执行符号链接/敏感路径/应用包/`..` 拦截 + `O_NOFOLLOW` 单句柄 `(dev, ino)` 锁定 + 10 MB 上限隔离 `0o700` 暂存；在隔离工作区内以 `python3 -I` 零第三方依赖完成 OOXML 克隆（120 条目 / 24 MB / 50x 压缩比 / XXE `<!DOCTYPE`/`<!ENTITY` / ZIP 路径穿越硬拦截），支持 `template_placeholder_fill`（解析 `sharedStrings` 占位符并扩展明细行、移位公式与合并单元格、保留样式 `s` 与其余工作表逐字节不变）与 `template_sheet_append`（100% 保留原工作表并追加唯一名 `自动算价明细` 实时公式表），无 `python3` 时回退纯 Rust 内置生成器，落盘后复核 `(dev, ino)` + `sha256_before == sha256_after`；② Tauri/前端（`src-tauri/src/lib.rs` / `bridge.ts` / `types.ts` / `FormulaQuoteExportPanel.tsx`）：新增 `/usr/bin/osascript` 显式 argv `.xlsx` 模板选择器 `pick_xlsx_template_file` 与防重入「选择 .xlsx 模板 / 清除」控件，结果卡如实展示保留工作表数与未改动状态。
